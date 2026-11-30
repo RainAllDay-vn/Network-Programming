@@ -2,8 +2,10 @@ package com.fileshare.server.storage;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
@@ -150,6 +152,209 @@ public final class FileMetadataStore {
             return new FileEntryRecord(groupId, resolved.virtualPath(), false, size, sha256, "unknown", modified);
         } catch (IOException e) {
             throw new FileStoreException("INTERNAL_ERROR", "Failed to inspect file: " + e.getMessage());
+        }
+    }
+
+    public RenameResult renameFile(long groupId, String rawFilePath, String rawNewName) throws FileStoreException {
+        return renameEntry(groupId, rawFilePath, rawNewName, false);
+    }
+
+    public RenameResult renameDirectory(long groupId, String rawDirPath, String rawNewName) throws FileStoreException {
+        return renameEntry(groupId, rawDirPath, rawNewName, true);
+    }
+
+    public DeleteResult deleteFile(long groupId, String rawFilePath) throws FileStoreException {
+        ResolvedPath resolved = resolveNonRootTarget(groupId, rawFilePath, false);
+        synchronized (lock) {
+            try {
+                Files.delete(resolved.diskPath());
+            } catch (IOException e) {
+                throw new FileStoreException("INTERNAL_ERROR", "Failed to delete file: " + e.getMessage());
+            }
+            Map<String, FileEntryRecord> groupMap = entriesByGroup.get(groupId);
+            if (groupMap != null) {
+                FileEntryRecord removed = groupMap.remove(resolved.virtualPath());
+                try {
+                    persistLocked();
+                } catch (IOException e) {
+                    if (removed != null) {
+                        groupMap.put(resolved.virtualPath(), removed);
+                    }
+                    throw new FileStoreException(
+                            "INTERNAL_ERROR", "Deleted file on disk but failed persisting metadata: " + e.getMessage());
+                }
+            }
+            return new DeleteResult(resolved.virtualPath(), 1);
+        }
+    }
+
+    public DeleteResult deleteDirectory(long groupId, String rawDirPath, boolean recursive)
+            throws FileStoreException {
+        ResolvedPath resolved = resolveNonRootTarget(groupId, rawDirPath, true);
+
+        synchronized (lock) {
+            boolean hasChildren;
+            try (Stream<Path> children = Files.list(resolved.diskPath())) {
+                hasChildren = children.findAny().isPresent();
+            } catch (IOException e) {
+                throw new FileStoreException("INTERNAL_ERROR", "Failed to inspect directory: " + e.getMessage());
+            }
+            if (hasChildren && !recursive) {
+                throw new FileStoreException(
+                        "BAD_REQUEST",
+                        "Directory is not empty; set recursive=true to delete.");
+            }
+
+            try (Stream<Path> walk = Files.walk(resolved.diskPath())) {
+                for (Path p : walk.sorted(Comparator.reverseOrder()).toList()) {
+                    Files.deleteIfExists(p);
+                }
+            } catch (IOException e) {
+                throw new FileStoreException("INTERNAL_ERROR", "Failed to delete directory: " + e.getMessage());
+            }
+
+            String prefix = resolved.virtualPath() + "/";
+            int removedCount = 0;
+            Map<String, FileEntryRecord> groupMap = entriesByGroup.get(groupId);
+            if (groupMap != null) {
+                Map<String, FileEntryRecord> snapshot = new HashMap<>(groupMap);
+                for (String pathKey : new ArrayList<>(groupMap.keySet())) {
+                    if (pathKey.equals(resolved.virtualPath()) || pathKey.startsWith(prefix)) {
+                        groupMap.remove(pathKey);
+                        removedCount++;
+                    }
+                }
+                try {
+                    persistLocked();
+                } catch (IOException e) {
+                    groupMap.clear();
+                    groupMap.putAll(snapshot);
+                    throw new FileStoreException(
+                            "INTERNAL_ERROR",
+                            "Deleted directory on disk but failed persisting metadata: " + e.getMessage());
+                }
+            }
+            return new DeleteResult(resolved.virtualPath(), Math.max(1, removedCount));
+        }
+    }
+
+    private RenameResult renameEntry(long groupId, String rawPath, String rawNewName, boolean expectDir)
+            throws FileStoreException {
+        String newName = validateSegmentName(rawNewName, "newName");
+        ResolvedPath source = resolveNonRootTarget(groupId, rawPath, expectDir);
+
+        String parentVirtual = parentVirtualPath(source.virtualPath());
+        String newVirtual = childVirtualPath(parentVirtual, newName);
+        ResolvedPath dest = resolveSafePath(groupId, newVirtual);
+
+        synchronized (lock) {
+            if (Files.exists(dest.diskPath())) {
+                throw new FileStoreException("ALREADY_EXISTS", "Target already exists: " + newVirtual);
+            }
+            try {
+                moveAtomically(source.diskPath(), dest.diskPath());
+            } catch (IOException e) {
+                throw new FileStoreException("INTERNAL_ERROR", "Failed to rename entry: " + e.getMessage());
+            }
+
+            long now = System.currentTimeMillis();
+            Map<String, FileEntryRecord> groupMap =
+                    entriesByGroup.computeIfAbsent(groupId, id -> new HashMap<>());
+            Map<String, FileEntryRecord> previousSnapshot = new HashMap<>(groupMap);
+
+            if (!expectDir) {
+                FileEntryRecord oldMeta = groupMap.remove(source.virtualPath());
+                FileEntryRecord updated = oldMeta != null
+                        ? new FileEntryRecord(
+                                groupId, newVirtual, false, oldMeta.size(), oldMeta.sha256(), oldMeta.author(), now)
+                        : buildDiskFileRecord(groupId, newVirtual, dest.diskPath(), now);
+                groupMap.put(newVirtual, updated);
+            } else {
+                String oldPrefix = source.virtualPath() + "/";
+                String newPrefix = newVirtual + "/";
+                List<String> matchingKeys = new ArrayList<>();
+                for (String key : groupMap.keySet()) {
+                    if (key.equals(source.virtualPath()) || key.startsWith(oldPrefix)) {
+                        matchingKeys.add(key);
+                    }
+                }
+                for (String key : matchingKeys) {
+                    FileEntryRecord oldRec = groupMap.remove(key);
+                    String updatedPath = key.equals(source.virtualPath())
+                            ? newVirtual
+                            : newPrefix + key.substring(oldPrefix.length());
+                    long updatedTime = key.equals(source.virtualPath()) ? now : oldRec.modifiedAt();
+                    groupMap.put(updatedPath, new FileEntryRecord(
+                            groupId,
+                            updatedPath,
+                            oldRec.isDir(),
+                            oldRec.size(),
+                            oldRec.sha256(),
+                            oldRec.author(),
+                            updatedTime));
+                }
+                if (!groupMap.containsKey(newVirtual)) {
+                    groupMap.put(newVirtual, new FileEntryRecord(groupId, newVirtual, true, 0L, "", "unknown", now));
+                }
+            }
+
+            try {
+                persistLocked();
+            } catch (IOException e) {
+                groupMap.clear();
+                groupMap.putAll(previousSnapshot);
+                try {
+                    moveAtomically(dest.diskPath(), source.diskPath());
+                } catch (IOException ignoredRollback) {
+                }
+                throw new FileStoreException("INTERNAL_ERROR", "Failed to persist rename metadata: " + e.getMessage());
+            }
+            return new RenameResult(source.virtualPath(), newVirtual, now);
+        }
+    }
+
+    private ResolvedPath resolveNonRootTarget(long groupId, String rawPath, boolean expectDir)
+            throws FileStoreException {
+        ResolvedPath resolved = resolveSafePath(groupId, rawPath);
+        if ("/".equals(resolved.virtualPath())) {
+            throw new FileStoreException("BAD_REQUEST", "Cannot rename or delete group root '/'.");
+        }
+        if (!Files.exists(resolved.diskPath())) {
+            throw new FileStoreException(
+                    "NOT_FOUND", (expectDir ? "Directory" : "File") + " not found: " + resolved.virtualPath());
+        }
+        boolean actualDir = Files.isDirectory(resolved.diskPath());
+        if (expectDir != actualDir) {
+            throw new FileStoreException(
+                    "BAD_REQUEST",
+                    expectDir
+                            ? "Path is a file, not a directory: " + resolved.virtualPath()
+                            : "Path is a directory, not a file: " + resolved.virtualPath());
+        }
+        return resolved;
+    }
+
+    private static FileEntryRecord buildDiskFileRecord(long groupId, String virtualPath, Path diskPath, long modified)
+            throws FileStoreException {
+        try {
+            long size = Files.size(diskPath);
+            String sha = computeSha256Hex(diskPath);
+            return new FileEntryRecord(groupId, virtualPath, false, size, sha, "unknown", modified);
+        } catch (IOException e) {
+            throw new FileStoreException("INTERNAL_ERROR", "Failed reading file attributes: " + e.getMessage());
+        }
+    }
+
+    private static String parentVirtualPath(String virtualPath) {
+        int lastSlash = virtualPath.lastIndexOf('/');
+        return lastSlash <= 0 ? "/" : virtualPath.substring(0, lastSlash);
+    }
+
+    private static void moveAtomically(Path src, Path dest) throws IOException {
+        try {
+            Files.move(src, dest, StandardCopyOption.ATOMIC_MOVE);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(src, dest);
         }
     }
 
@@ -313,6 +518,12 @@ public final class FileMetadataStore {
     }
 
     public record CreateDirResult(String relativePath, String dirName, FileEntryRecord record) {
+    }
+
+    public record RenameResult(String oldPath, String newPath, long modifiedAt) {
+    }
+
+    public record DeleteResult(String deletedPath, int removedEntries) {
     }
 
     public static final class FileStoreException extends Exception {
