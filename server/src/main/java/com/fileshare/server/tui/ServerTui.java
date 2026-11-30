@@ -4,6 +4,7 @@ import com.fileshare.server.concurrency.GroupLockManager;
 import com.fileshare.server.net.ClientSession;
 import com.fileshare.server.net.TcpServer;
 import com.fileshare.server.net.WireLogger;
+import com.fileshare.server.storage.UploadStagingManager;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -30,11 +31,12 @@ public final class ServerTui {
     private final TcpServer server;
     private final Path storageRoot;
     private final GroupLockManager lockManager;
+    private final UploadStagingManager uploadStagingManager;
     private final BufferedReader reader;
     private final CountDownLatch stopLatch;
 
     public ServerTui(TcpServer server, Path storageRoot, CountDownLatch stopLatch) {
-        this(server, storageRoot, null, stopLatch);
+        this(server, storageRoot, null, (UploadStagingManager) null, stopLatch);
     }
 
     public ServerTui(
@@ -42,10 +44,20 @@ public final class ServerTui {
             Path storageRoot,
             GroupLockManager lockManager,
             CountDownLatch stopLatch) {
+        this(server, storageRoot, lockManager, (UploadStagingManager) null, stopLatch);
+    }
+
+    public ServerTui(
+            TcpServer server,
+            Path storageRoot,
+            GroupLockManager lockManager,
+            UploadStagingManager uploadStagingManager,
+            CountDownLatch stopLatch) {
         this(
                 server,
                 storageRoot,
                 lockManager,
+                uploadStagingManager,
                 new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)),
                 stopLatch);
     }
@@ -56,9 +68,20 @@ public final class ServerTui {
             GroupLockManager lockManager,
             BufferedReader reader,
             CountDownLatch stopLatch) {
+        this(server, storageRoot, lockManager, null, reader, stopLatch);
+    }
+
+    public ServerTui(
+            TcpServer server,
+            Path storageRoot,
+            GroupLockManager lockManager,
+            UploadStagingManager uploadStagingManager,
+            BufferedReader reader,
+            CountDownLatch stopLatch) {
         this.server = Objects.requireNonNull(server, "server");
         this.storageRoot = Objects.requireNonNull(storageRoot, "storageRoot");
         this.lockManager = lockManager;
+        this.uploadStagingManager = uploadStagingManager;
         this.reader = Objects.requireNonNull(reader, "reader");
         this.stopLatch = Objects.requireNonNull(stopLatch, "stopLatch");
     }
@@ -84,10 +107,14 @@ public final class ServerTui {
             switch (cmd.toLowerCase()) {
                 case "sessions", "s" -> printSessions();
                 case "locks", "l" -> printLocks();
+                case "transfers", "t" -> printTransfers();
                 case "help", "h", "?" -> printHelp();
                 case "quit", "exit", "q" -> {
                     printLine("[SERVER TUI] Shutting down server...");
                     server.close();
+                    if (uploadStagingManager != null) {
+                        uploadStagingManager.close();
+                    }
                     stopLatch.countDown();
                     return;
                 }
@@ -111,8 +138,36 @@ public final class ServerTui {
             System.out.println("Operator Commands:");
             System.out.println("  sessions (s)  - List active client connections");
             System.out.println("  locks (l)     - Show active group read/write locks");
+            System.out.println("  transfers (t) - Show active staged uploads");
             System.out.println("  help (h, ?)   - Show this command list");
             System.out.println("  quit (q)      - Disconnect all clients and stop server");
+            System.out.flush();
+        }
+    }
+
+    private void printTransfers() {
+        List<UploadStagingManager.ActiveUploadSummary> active =
+                uploadStagingManager == null ? List.of() : uploadStagingManager.activeUploads();
+        synchronized (WireLogger.CONSOLE_LOCK) {
+            System.out.println("----------------------------------------------------------------------------");
+            System.out.println(" Active Staged Uploads (" + active.size() + ")");
+            System.out.println("----------------------------------------------------------------------------");
+            if (active.isEmpty()) {
+                System.out.println(" (no active uploads)");
+            } else {
+                for (UploadStagingManager.ActiveUploadSummary u : active) {
+                    System.out.printf(
+                            " conn=%-7s user=%-12s group=#%-3d %s (%d/%d bytes, idle=%d ms)%n",
+                            u.connId(),
+                            u.username(),
+                            u.groupId(),
+                            u.relativePath(),
+                            u.receivedBytes(),
+                            u.declaredFileSize(),
+                            u.idleMs());
+                }
+            }
+            System.out.println("----------------------------------------------------------------------------");
             System.out.flush();
         }
     }

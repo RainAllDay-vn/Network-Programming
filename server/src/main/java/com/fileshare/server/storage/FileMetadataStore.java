@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -27,19 +28,146 @@ public final class FileMetadataStore {
             "groupId", "relativePath", "isDir", "size", "sha256", "author", "modifiedAt");
     private static final int MAX_NAME_LEN = 128;
 
+    private final Path storageRoot;
+    private final Path dbDir;
     private final Path entriesCsvPath;
     private final GroupStore groupStore;
     private final Object lock = new Object();
     private final Map<Long, Map<String, FileEntryRecord>> entriesByGroup = new HashMap<>();
+    private volatile ReconciliationReport lastReconciliationReport = new ReconciliationReport(0, 0, 0);
 
     public FileMetadataStore(Path storageRoot, GroupStore groupStore) throws IOException {
-        Objects.requireNonNull(storageRoot, "storageRoot");
+        this.storageRoot = Objects.requireNonNull(storageRoot, "storageRoot").toAbsolutePath().normalize();
         this.groupStore = Objects.requireNonNull(groupStore, "groupStore");
 
-        Path dbDir = storageRoot.resolve("db");
-        Files.createDirectories(dbDir);
+        this.dbDir = this.storageRoot.resolve("db");
+        Files.createDirectories(this.dbDir);
         this.entriesCsvPath = dbDir.resolve("entries.csv");
         loadFromDisk();
+        this.lastReconciliationReport = reconcileStartupState();
+    }
+
+    public ReconciliationReport lastReconciliationReport() {
+        return lastReconciliationReport;
+    }
+
+    /**
+     * Reconciles {@code db/*.tmp}, {@code entries.csv}, and committed files under {@code groups/} on boot
+     * (Slide 13 of Slide_HUST.tex).
+     */
+    public ReconciliationReport reconcileStartupState() throws IOException {
+        int purgedDbTmp = purgeOrphanedDbTempFiles();
+        int pruned = 0;
+        int recovered = 0;
+
+        synchronized (lock) {
+            for (Iterator<Map.Entry<Long, Map<String, FileEntryRecord>>> groupIt =
+                         entriesByGroup.entrySet().iterator();
+                 groupIt.hasNext(); ) {
+                Map.Entry<Long, Map<String, FileEntryRecord>> groupEntry = groupIt.next();
+                long groupId = groupEntry.getKey();
+                boolean groupExists = groupStore.findGroup(groupId).isPresent()
+                        && Files.isDirectory(groupStore.groupDirectory(groupId));
+                if (!groupExists) {
+                    pruned += groupEntry.getValue().size();
+                    groupIt.remove();
+                    continue;
+                }
+
+                Map<String, FileEntryRecord> groupMap = groupEntry.getValue();
+                for (Iterator<Map.Entry<String, FileEntryRecord>> entryIt = groupMap.entrySet().iterator();
+                     entryIt.hasNext(); ) {
+                    Map.Entry<String, FileEntryRecord> entry = entryIt.next();
+                    String virtualPath = entry.getKey();
+                    FileEntryRecord meta = entry.getValue();
+                    try {
+                        Path diskPath = resolveSafePath(groupId, virtualPath).diskPath();
+                        if (!Files.exists(diskPath) || Files.isDirectory(diskPath) != meta.isDir()) {
+                            entryIt.remove();
+                            pruned++;
+                        }
+                    } catch (FileStoreException e) {
+                        entryIt.remove();
+                        pruned++;
+                    }
+                }
+                if (groupMap.isEmpty()) {
+                    groupIt.remove();
+                }
+            }
+
+            Path groupsRoot = storageRoot.resolve("groups");
+            if (Files.isDirectory(groupsRoot)) {
+                List<Path> groupDirs;
+                try (Stream<Path> s = Files.list(groupsRoot)) {
+                    groupDirs = s.filter(Files::isDirectory).toList();
+                }
+                for (Path groupDir : groupDirs) {
+                    long groupId;
+                    try {
+                        groupId = Long.parseLong(groupDir.getFileName().toString());
+                    } catch (NumberFormatException ignored) {
+                        continue;
+                    }
+                    if (groupStore.findGroup(groupId).isEmpty()) {
+                        continue;
+                    }
+
+                    Path normalizedRoot = groupDir.toAbsolutePath().normalize();
+                    List<Path> diskEntries;
+                    try (Stream<Path> walk = Files.walk(normalizedRoot)) {
+                        diskEntries = walk.filter(p -> !p.equals(normalizedRoot)).toList();
+                    }
+
+                    Map<String, FileEntryRecord> groupMap =
+                            entriesByGroup.computeIfAbsent(groupId, id -> new HashMap<>());
+                    for (Path diskPath : diskEntries) {
+                        Path rel = normalizedRoot.relativize(diskPath);
+                        StringBuilder vp = new StringBuilder();
+                        for (int i = 0; i < rel.getNameCount(); i++) {
+                            vp.append('/').append(rel.getName(i));
+                        }
+                        String virtualPath = vp.toString();
+                        boolean isDir = Files.isDirectory(diskPath);
+                        FileEntryRecord existing = groupMap.get(virtualPath);
+                        if (existing != null && existing.isDir() == isDir) {
+                            continue;
+                        }
+                        long size = isDir ? 0L : Files.size(diskPath);
+                        String sha256 = isDir ? "" : computeSha256Hex(diskPath);
+                        long modified = Files.getLastModifiedTime(diskPath).toMillis();
+                        groupMap.put(virtualPath, new FileEntryRecord(
+                                groupId, virtualPath, isDir, size, sha256, "recovered", modified));
+                        recovered++;
+                    }
+                }
+            }
+
+            if (pruned > 0 || recovered > 0) {
+                persistLocked();
+            }
+        }
+
+        ReconciliationReport report = new ReconciliationReport(purgedDbTmp, pruned, recovered);
+        this.lastReconciliationReport = report;
+        return report;
+    }
+
+    private int purgeOrphanedDbTempFiles() throws IOException {
+        if (!Files.isDirectory(dbDir)) {
+            return 0;
+        }
+        int count = 0;
+        try (Stream<Path> s = Files.list(dbDir)) {
+            for (Path p : s.toList()) {
+                String name = p.getFileName().toString();
+                if (Files.isRegularFile(p) && name.endsWith(".tmp")) {
+                    Files.deleteIfExists(p);
+                    count++;
+                }
+            }
+        }
+        return count;
     }
 
     public List<DirectoryEntry> listDirectory(long groupId, String rawDirPath) throws FileStoreException {
@@ -524,6 +652,12 @@ public final class FileMetadataStore {
     }
 
     public record DeleteResult(String deletedPath, int removedEntries) {
+    }
+
+    public record ReconciliationReport(int purgedDbTmpFiles, int prunedMetadata, int recoveredDiskEntries) {
+        public boolean hasChanges() {
+            return purgedDbTmpFiles > 0 || prunedMetadata > 0 || recoveredDiskEntries > 0;
+        }
     }
 
     public static final class FileStoreException extends Exception {

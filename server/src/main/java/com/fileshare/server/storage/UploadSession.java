@@ -30,6 +30,7 @@ public final class UploadSession {
     private OutputStream stagingOut;
     private long nextOffset;
     private boolean closed;
+    private volatile long lastActivityMillis;
 
     UploadSession(
             UUID transferId,
@@ -54,6 +55,7 @@ public final class UploadSession {
         this.stagingOut = new BufferedOutputStream(Files.newOutputStream(stagingPath));
         this.nextOffset = 0L;
         this.closed = false;
+        this.lastActivityMillis = System.currentTimeMillis();
     }
 
     public UUID transferId() {
@@ -96,6 +98,10 @@ public final class UploadSession {
         return nextOffset;
     }
 
+    public long lastActivityMillis() {
+        return lastActivityMillis;
+    }
+
     synchronized void appendChunk(long offset, byte[] data)
             throws FileMetadataStore.FileStoreException, IOException {
         if (closed) {
@@ -114,6 +120,7 @@ public final class UploadSession {
         stagingOut.write(data);
         sha256.update(data);
         nextOffset += data.length;
+        lastActivityMillis = System.currentTimeMillis();
     }
 
     synchronized String finalizeAndCloseStream() throws IOException {

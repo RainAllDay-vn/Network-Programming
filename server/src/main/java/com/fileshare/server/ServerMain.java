@@ -36,6 +36,15 @@ public final class ServerMain {
         GroupLockManager lockManager = new GroupLockManager();
         UploadStagingManager uploadStagingManager =
                 new UploadStagingManager(storageRoot, groupStore, fileMetadataStore, lockManager);
+        FileMetadataStore.ReconciliationReport report = fileMetadataStore.lastReconciliationReport();
+        if (report.hasChanges() || uploadStagingManager.purgedStartupTempCount() > 0) {
+            System.out.printf(
+                    "[RECOVERY] Startup reconciliation: purgedStagingTmp=%d purgedDbTmp=%d prunedMeta=%d recoveredDisk=%d%n",
+                    uploadStagingManager.purgedStartupTempCount(),
+                    report.purgedDbTmpFiles(),
+                    report.prunedMetadata(),
+                    report.recoveredDiskEntries());
+        }
         DownloadStreamer downloadStreamer =
                 new DownloadStreamer(fileMetadataStore, lockManager, uploadStagingManager);
         SessionRegistry registry = new SessionRegistry();
@@ -47,11 +56,13 @@ public final class ServerMain {
         CountDownLatch stopLatch = new CountDownLatch(1);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             server.close();
+            uploadStagingManager.close();
             stopLatch.countDown();
         }, "server-shutdown"));
 
-        ServerTui tui = new ServerTui(server, storageRoot, lockManager, stopLatch);
+        ServerTui tui = new ServerTui(server, storageRoot, lockManager, uploadStagingManager, stopLatch);
         tui.run();
+        uploadStagingManager.close();
     }
 
     static int parsePort(String[] args) {
