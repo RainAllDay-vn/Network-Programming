@@ -1,5 +1,6 @@
 package com.fileshare.client.net;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonPropertyOrder;
@@ -145,6 +146,7 @@ public final class Envelope {
         return ok;
     }
 
+    @JsonIgnore
     public boolean isOk() {
         return Boolean.TRUE.equals(ok);
     }

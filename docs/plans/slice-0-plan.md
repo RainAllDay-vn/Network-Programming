@@ -157,11 +157,11 @@ Implement pure-Java console TUIs with synchronized `System.out` access so TX/RX 
 ---
 
 ## Deliverable Checklist for Slice 0
-- [ ] `pom.xml`, `server/pom.xml`, `client/pom.xml` compiling cleanly offline with `mvn -o compile`
-- [ ] `LtvFrame` + `LtvCodec` (`0x00` & `0x01`, `1 <= N <= 1_048_576`) in both `server` and `client`
-- [ ] `Envelope` + `JsonCodec` (Jackson `2.18.2`) matching Slide 8 schema verbatim
-- [ ] `WireLogger` printing pre-send `[TX ->]` and post-receive `[RX <-]` in both `server` and `client`
-- [ ] `ServerMain` + `ClientSession` + `RequestRouter` handling `HEARTBEAT_PING`
-- [ ] `ClientMain` + `ServerConnection` with async `ReaderThread` + `reqId` correlation
-- [ ] `ServerTui` + `ClientTui` interactive consoles
-- [ ] Passing fragmentation, concatenation, invalid-length, and `HEARTBEAT_PING` tests
+- [x] `pom.xml`, `server/pom.xml`, `client/pom.xml` compiling cleanly offline with `mvn -o compile`
+- [x] `LtvFrame` + `LtvCodec` (`0x00` & `0x01`, `1 <= N <= 1_048_576`) in both `server` and `client`
+- [x] `Envelope` + `JsonCodec` (Jackson `2.18.2`) matching Slide 8 schema verbatim
+- [x] `WireLogger` printing pre-send `[TX ->]` and post-receive `[RX <-]` in both `server` and `client`
+- [x] `ServerMain` + `ClientSession` + `RequestRouter` handling `HEARTBEAT_PING`
+- [x] `ClientMain` + `ServerConnection` with async `ReaderThread` + `reqId` correlation
+- [x] `ServerTui` + `ClientTui` interactive consoles
+- [x] Passing fragmentation, concatenation, invalid-length, and `HEARTBEAT_PING` tests
