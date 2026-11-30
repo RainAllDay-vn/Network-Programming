@@ -1,6 +1,5 @@
 package com.fileshare.server;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fileshare.server.concurrency.GroupLockManager;
 import com.fileshare.server.net.Envelope;
@@ -28,8 +27,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
-import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
@@ -592,6 +589,7 @@ public final class Slice7VerificationRunner {
 
     private static int safeReadExpectDisconnect(InputStream in) {
         try {
+            @SuppressWarnings("unused")
             int r;
             while ((r = in.read()) != -1) {
                 // Drain until EOF/reset
