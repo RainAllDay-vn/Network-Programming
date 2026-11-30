@@ -4,6 +4,11 @@ This master plan translates the protocol and architecture specification in [Slid
 
 ---
 
+> [!IMPORTANT]
+> [protocol.md](../protocol.md) defines the current messages and replaces this plan where they differ:
+> the hash is sent once after the data, downloads resume, and the wire log prints every byte
+> (no 16-byte preview).
+
 ## 1. Non-Negotiable Constraints & Design Alignment
 
 | Constraint | Implementation Approach | Alignment with `Slide_HUST.tex` |

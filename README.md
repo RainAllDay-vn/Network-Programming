@@ -7,3 +7,8 @@ The program must  include the following functionalities:
 - Only the group admin has the authority to delete files, subfolders, rename files, and folders.
 - Upload files.
 - Download files.
+
+## Documentation
+
+- [Build, run and demo](docs/usage.md)
+- [Protocol messages](docs/protocol.md)
