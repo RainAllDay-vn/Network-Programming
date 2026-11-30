@@ -50,6 +50,7 @@ public final class AccountVerificationRunner {
                 });
                 test("activity log records actions without passwords", () -> {
                     String log = Files.readString(server.router.activity().file());
+                    check(log.contains("\tguest\tCONNECT\tOK\t"), "connection entry");
                     check(log.contains("\talice\tACCOUNT_UPDATE\tOK\t"), "success entry");
                     check(log.contains("\talice\tACCOUNT_CHANGE_PASSWORD\tINVALID_CREDENTIALS\t"), "failure entry");
                     check(!log.contains("pass1234") && !log.contains("secret99"), "password leaked into log");

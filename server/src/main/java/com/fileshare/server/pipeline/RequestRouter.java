@@ -49,6 +49,7 @@ public final class RequestRouter {
         new AccountCommands(userStore).register(this);
         new GroupCommands(groups, userStore, access, locks, notifier, groupFolders).register(this);
         new FileCommands(files, userStore, access, locks, paths, notifier).register(this);
+        new TransferCommands(files, access, locks, paths, notifier, activity).register(this);
     }
 
     public ActivityLog activity() {

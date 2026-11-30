@@ -58,6 +58,7 @@ final class AccountCommands {
     }
 
     private ObjectNode logout(ClientSession session, Payload payload) {
+        session.discardUpload();
         session.clearUser();
         return JsonCodec.newObject().put("loggedOut", true);
     }

@@ -3,6 +3,7 @@ package com.fileshare.client.tui;
 import com.fileshare.client.net.ConnectionState;
 import com.fileshare.client.net.ServerConnection;
 import com.fileshare.client.net.WireLogger;
+import com.fileshare.client.transfer.TransferManager;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -52,8 +53,11 @@ public final class ClientTui {
         this.defaultPort = defaultPort;
         this.reader = Objects.requireNonNull(reader, "reader");
 
-        this.connection.setEventListener(env -> printLine(
-                "[EVENT <-] " + env.event() + " payload=" + env.payload()));
+        TransferManager transfers = new TransferManager(connection, message -> printLine("[TRANSFER] " + message));
+        this.connection.setEventListener(env -> {
+            printLine("[EVENT <-] " + env.event() + " payload=" + env.payload());
+            transfers.onEvent(env);
+        });
         this.connection.setDisconnectListener(reason -> {
             clientState.clear();
             printLine("[CLIENT] Disconnected from server (" + reason + ")");
@@ -68,6 +72,7 @@ public final class ClientTui {
         new AccountCommands(console, clientState).register(this);
         new GroupCommands(console, clientState).register(this);
         new FileCommands(console, clientState).register(this);
+        new TransferCommands(console, clientState, transfers).register(this);
     }
 
     void section(String title) {

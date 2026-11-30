@@ -6,15 +6,19 @@ import java.io.IOException;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
+import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
 /**
  * Pure TCP socket server accepting client connections and dispatching each to a {@link ClientSession} worker.
  */
 public final class TcpServer implements AutoCloseable {
+
+    private static final Duration DEFAULT_STALL_LIMIT = Duration.ofSeconds(60);
 
     private final int requestedPort;
     private final SessionRegistry registry;
@@ -24,6 +28,8 @@ public final class TcpServer implements AutoCloseable {
     private volatile ServerSocket serverSocket;
     private volatile Thread acceptThread;
     private volatile boolean running = false;
+    private volatile Duration stallLimit = DEFAULT_STALL_LIMIT;
+    private ScheduledExecutorService watchdog;
 
     public TcpServer(int port, SessionRegistry registry, RequestRouter router) {
         if (port < 0 || port > 65535) {
@@ -50,6 +56,20 @@ public final class TcpServer implements AutoCloseable {
         Thread acceptor = new Thread(this::acceptLoop, "server-acceptor");
         this.acceptThread = acceptor;
         acceptor.start();
+
+        watchdog = Executors.newSingleThreadScheduledExecutor(task -> {
+            Thread thread = new Thread(task, "server-watchdog");
+            thread.setDaemon(true);
+            return thread;
+        });
+        watchdog.scheduleWithFixedDelay(
+                () -> registry.snapshot().forEach(session -> session.expireStalled(stallLimit)),
+                500, 500, TimeUnit.MILLISECONDS);
+    }
+
+    /** How long a transfer may make no progress before it is ended. */
+    public void setStallLimit(Duration limit) {
+        this.stallLimit = Objects.requireNonNull(limit, "limit");
     }
 
     public int actualPort() {
@@ -92,6 +112,7 @@ public final class TcpServer implements AutoCloseable {
             return;
         }
         running = false;
+        watchdog.shutdownNow();
         ServerSocket ss = serverSocket;
         if (ss != null) {
             try {

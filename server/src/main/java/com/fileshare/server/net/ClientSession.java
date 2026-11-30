@@ -2,6 +2,9 @@ package com.fileshare.server.net;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fileshare.server.pipeline.RequestRouter;
+import com.fileshare.server.transfer.FollowUp;
+import com.fileshare.server.transfer.Upload;
+import com.fileshare.server.transfer.UploadSlot;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -12,12 +15,14 @@ import java.io.OutputStream;
 import java.net.ProtocolException;
 import java.net.Socket;
 import java.net.SocketException;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
-import java.util.HashSet;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -30,6 +35,13 @@ public final class ClientSession implements Runnable, AutoCloseable {
     private static final int DRAIN_TIMEOUT_MS = 200;
     private static final int MAX_DRAIN_BYTES = 2 * LtvFrame.MAX_FRAME_LENGTH;
     private static final int MAX_REMEMBERED_TRANSFERS = 100;
+    private static final Map<String, String> ABORT_MESSAGES = Map.of(
+            "TRANSFER_NOT_FOUND", "Transfer does not exist.",
+            "OFFSET_MISMATCH", "Unexpected chunk offset.",
+            "SIZE_EXCEEDED", "Chunk exceeds declared file size.",
+            "STORAGE_FULL", "Server storage is full.",
+            "INTERNAL_ERROR", "Cannot write the file.",
+            "TRANSFER_TIMEOUT", "Transfer timed out.");
 
     private final String connId;
     private final Socket socket;
@@ -38,7 +50,10 @@ public final class ClientSession implements Runnable, AutoCloseable {
     private final SessionRegistry registry;
     private final RequestRouter router;
     private final Object sendLock = new Object();
-    private final Set<UUID> rejectedTransfers = new HashSet<>();
+    private final Set<UUID> rejectedTransfers = ConcurrentHashMap.newKeySet();
+    private final UploadSlot uploads = new UploadSlot();
+    private FollowUp followUp;
+    private volatile long sendingSince;
     private final ExecutorService events = Executors.newSingleThreadExecutor(task -> {
         Thread thread = new Thread(task, "session-events");
         thread.setDaemon(true);
@@ -169,6 +184,7 @@ public final class ClientSession implements Runnable, AutoCloseable {
             InputStream in = new BufferedInputStream(s.getInputStream());
             this.out = new BufferedOutputStream(s.getOutputStream());
             registry.register(this);
+            router.activity().record(connId, null, "CONNECT", "OK", remoteAddress);
 
             try {
                 while (!closed) {
@@ -179,7 +195,7 @@ public final class ClientSession implements Runnable, AutoCloseable {
                     }
 
                     if (!frame.isJson()) {
-                        rejectChunk(frame.transferId());
+                        receiveChunk(frame);
                         continue;
                     }
 
@@ -189,7 +205,7 @@ public final class ClientSession implements Runnable, AutoCloseable {
                                 "INVALID_ENVELOPE", "Expected REQUEST from client, got: " + request.kind());
                     }
 
-                    sendEnvelope(execute(request));
+                    reply(execute(request));
                 }
             } catch (ProtocolViolation e) {
                 closeReason = "protocol error: " + e.getMessage();
@@ -219,21 +235,90 @@ public final class ClientSession implements Runnable, AutoCloseable {
         }
     }
 
-    /**
-     * No transfer can be active yet, so every chunk is refused once per transfer id.
-     */
-    private void rejectChunk(UUID transferId) throws IOException {
+    /** Sends the response, then runs any streaming the command asked for. */
+    private void reply(Envelope response) throws IOException {
+        FollowUp next = followUp;
+        followUp = null;
+        if (next == null) {
+            sendEnvelope(response);
+            return;
+        }
+        try (next) {
+            sendEnvelope(response);
+            next.run();
+        }
+    }
+
+    /** Called by a command handler to continue after its response. */
+    public void continueWith(FollowUp next) {
+        this.followUp = next;
+    }
+
+    public boolean hasUpload() {
+        return uploads.isBusy();
+    }
+
+    public void beginUpload(Upload upload) {
+        uploads.put(upload);
+    }
+
+    public Upload takeUpload(UUID transferId) {
+        return uploads.take(transferId);
+    }
+
+    public void discardUpload() {
+        uploads.discard();
+    }
+
+    /** A bad chunk is reported once; later chunks of the same transfer are ignored. */
+    private void receiveChunk(LtvFrame frame) throws IOException {
+        UUID transferId = frame.transferId();
+        if (!uploads.owns(transferId) && rejectedTransfers.contains(transferId)) {
+            return;
+        }
+        UploadSlot.Aborted aborted = uploads.append(transferId, frame.offset(), frame.chunkBytesCopy());
+        if (aborted != null) {
+            sendEnvelope(abortEvent(aborted));
+        }
+    }
+
+    private Envelope abortEvent(UploadSlot.Aborted aborted) {
         if (rejectedTransfers.size() >= MAX_REMEMBERED_TRANSFERS) {
             rejectedTransfers.clear();
         }
-        if (!rejectedTransfers.add(transferId)) {
-            return;
-        }
+        rejectedTransfers.add(aborted.transferId());
         ObjectNode payload = JsonCodec.newObject();
-        payload.put("transferId", transferId.toString());
-        payload.put("code", "TRANSFER_NOT_FOUND");
-        payload.put("message", "Transfer does not exist.");
-        sendEnvelope(Envelope.event("TRANSFER_ABORTED", payload));
+        payload.put("transferId", aborted.transferId().toString());
+        payload.put("code", aborted.code());
+        payload.put("message", ABORT_MESSAGES.get(aborted.code()));
+        return Envelope.event("TRANSFER_ABORTED", payload);
+    }
+
+    public void sendingStarted() {
+        sendingSince = System.nanoTime();
+    }
+
+    public void sendingProgressed() {
+        sendingSince = System.nanoTime();
+    }
+
+    public void sendingStopped() {
+        sendingSince = 0;
+    }
+
+    /**
+     * Called by the watchdog: an idle upload is discarded, and a download that cannot make
+     * progress closes the connection, which releases its group lock.
+     */
+    void expireStalled(Duration limit) {
+        UploadSlot.Aborted aborted = uploads.expire(limit);
+        if (aborted != null) {
+            push(abortEvent(aborted));
+        }
+        long since = sendingSince;
+        if (since != 0 && System.nanoTime() - since > limit.toNanos()) {
+            closeWithReason("download stalled");
+        }
     }
 
     /**
@@ -267,13 +352,15 @@ public final class ClientSession implements Runnable, AutoCloseable {
         closeWithReason("server shutdown");
     }
 
-    private void closeWithReason(String reason) {
+    private synchronized void closeWithReason(String reason) {
         if (closed) {
             return;
         }
         String labelBeforeClear = peerLabel();
+        router.activity().record(connId, username, "DISCONNECT", "OK", reason);
         closed = true;
         events.shutdown();
+        uploads.discard();
         clearUser();
         state = ConnectionState.DISCONNECTED;
         registry.unregister(this);
