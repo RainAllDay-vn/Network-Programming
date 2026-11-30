@@ -28,6 +28,9 @@ public final class ClientSession implements Runnable, AutoCloseable {
     private final Object sendLock = new Object();
 
     private volatile ConnectionState state = ConnectionState.CONNECTED;
+    private volatile Long userId;
+    private volatile String username;
+    private volatile String fullName;
     private volatile boolean closed = false;
     private volatile OutputStream out;
 
@@ -62,8 +65,45 @@ public final class ClientSession implements Runnable, AutoCloseable {
         return state;
     }
 
+    public Long userId() {
+        return userId;
+    }
+
+    public String username() {
+        return username;
+    }
+
+    public String fullName() {
+        return fullName;
+    }
+
+    public boolean isAuthenticated() {
+        return state == ConnectionState.AUTHENTICATED && userId != null;
+    }
+
+    public synchronized void bindUser(long userId, String username, String fullName) {
+        if (closed || state == ConnectionState.DISCONNECTED) {
+            return;
+        }
+        this.userId = userId;
+        this.username = Objects.requireNonNull(username, "username");
+        this.fullName = Objects.requireNonNull(fullName, "fullName");
+        this.state = ConnectionState.AUTHENTICATED;
+    }
+
+    public synchronized void clearUser() {
+        this.userId = null;
+        this.username = null;
+        this.fullName = null;
+        if (!closed && state != ConnectionState.DISCONNECTED) {
+            this.state = ConnectionState.CONNECTED;
+        }
+    }
+
     public String peerLabel() {
-        return connId + " " + remoteAddress;
+        String base = connId + " " + remoteAddress;
+        String currentUser = this.username;
+        return currentUser != null ? base + " user=" + currentUser : base;
     }
 
     /**
@@ -141,13 +181,15 @@ public final class ClientSession implements Runnable, AutoCloseable {
         if (closed) {
             return;
         }
+        String labelBeforeClear = peerLabel();
         closed = true;
+        clearUser();
         state = ConnectionState.DISCONNECTED;
         registry.unregister(this);
         try {
             socket.close();
         } catch (IOException ignored) {
         }
-        WireLogger.logClose(peerLabel(), reason);
+        WireLogger.logClose(labelBeforeClear, reason);
     }
 }

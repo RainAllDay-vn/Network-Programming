@@ -36,6 +36,18 @@ public final class SessionRegistry {
         return list;
     }
 
+    public List<ClientSession> findByUserId(long userId) {
+        List<ClientSession> matches = new ArrayList<>();
+        for (ClientSession session : sessions.values()) {
+            Long boundId = session.userId();
+            if (session.isAuthenticated() && boundId != null && boundId == userId) {
+                matches.add(session);
+            }
+        }
+        matches.sort(Comparator.comparing(ClientSession::connectedAt));
+        return matches;
+    }
+
     public void closeAll() {
         for (ClientSession session : snapshot()) {
             session.close();
