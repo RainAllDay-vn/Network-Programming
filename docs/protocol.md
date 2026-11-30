@@ -5,7 +5,7 @@ Transport: TCP. Frame: `Length N (4B, big-endian) | Type (1B) | Payload (N-1 B)`
 
 ## Paths and names
 
-- Paths are absolute inside a group, `/` is the group root, no trailing slash, no empty, `.` or `..` segment.
+- Paths are absolute inside a group, `/` is the group root, no trailing slash, no empty, `.` or `..` segment, at most 768 UTF-8 bytes (else `INVALID_PATH`).
 - A name is 1..255 UTF-8 bytes without `/`, `\` or control characters, normalized to Unicode NFC.
 - Names are unique within a folder ignoring letter case; lookups use the exact name.
 
@@ -69,6 +69,7 @@ Success:
 
 | Error code | Returned when |
 | --- | --- |
+| `BAD_REQUEST` | Missing field, wrong type, or value outside its constraint |
 | `INTERNAL_ERROR` | Unexpected server or disk failure; nothing was changed |
 
 Error example:
@@ -76,7 +77,7 @@ Error example:
 ```json
 {
  "v": 1, "kind": "RESPONSE", "reqId": "r17", "cmd": "HEARTBEAT_PING", "ok": false,
- "error": {"code": "INTERNAL_ERROR", "message": "Internal server error."}
+ "error": {"code": "BAD_REQUEST", "message": "Field 'timestamp' is missing or invalid."}
 }
 ```
 
@@ -782,6 +783,7 @@ Success:
 
 | Error code | Returned when |
 | --- | --- |
+| `BAD_REQUEST` | Missing field, wrong type, or value outside its constraint |
 | `UNAUTHENTICATED` | Command needs a logged-in connection |
 | `INTERNAL_ERROR` | Unexpected server or disk failure; nothing was changed |
 
