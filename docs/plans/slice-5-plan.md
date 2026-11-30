@@ -59,8 +59,8 @@
 ---
 
 ## Deliverable Checklist for Slice 5
-- [ ] `DownloadStreamer` with shared `ReadLock` lifecycle and `offset`-based streaming
-- [ ] `RequestRouter` + `ClientSession` post-response `Type 0x01` streaming for `FILE_DOWNLOAD_INIT`
-- [ ] `ServerConnection` race-free binary chunk queue & `TransferManager.downloadFile` with `.part` resume
-- [ ] `ClientTui` `21 | download` command with progress bar & SHA-256 verification
-- [ ] Passing `Slice0`–`Slice5` verification suites and live 2-process TUI verification
+- [x] `DownloadStreamer` with shared `ReadLock` lifecycle and `offset`-based streaming
+- [x] `RequestRouter` + `ClientSession` post-response `Type 0x01` streaming for `FILE_DOWNLOAD_INIT`
+- [x] `ServerConnection` race-free binary chunk queue & `TransferManager.downloadFile` with `.part` resume
+- [x] `ClientTui` `21 | download` command with progress bar & SHA-256 verification
+- [x] Passing `Slice0`–`Slice5` verification suites and live 2-process TUI verification
