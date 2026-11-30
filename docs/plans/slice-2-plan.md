@@ -64,8 +64,8 @@ Create `GroupRecord`, `MembershipRecord`, `JoinRequestRecord`, `GroupRole` (`ADM
 ---
 
 ## Deliverable Checklist for Slice 2
-- [ ] `GroupStore` + CSV tables (`groups.csv`, `memberships.csv`, `join_requests.csv`) + group root directories
-- [ ] `RbacGuard` + `RequestRouter` handlers for all `GROUP_*` commands
-- [ ] Server push events (`JOIN_REQUESTED`, `JOIN_ACCEPTED`, `JOIN_REJECTED`) to online users via `SessionRegistry`
-- [ ] `ClientTui` group lobby commands and event display
-- [ ] Passing `Slice0VerificationRunner`, `Slice1VerificationRunner`, `Slice2VerificationRunner`, and multi-client TUI verification
+- [x] `GroupStore` + CSV tables (`groups.csv`, `memberships.csv`, `join_requests.csv`) + group root directories
+- [x] `RbacGuard` + `RequestRouter` handlers for all `GROUP_*` commands
+- [x] Server push events (`JOIN_REQUESTED`, `JOIN_ACCEPTED`, `JOIN_REJECTED`) to online users via `SessionRegistry`
+- [x] `ClientTui` group lobby commands and event display
+- [x] Passing `Slice0VerificationRunner`, `Slice1VerificationRunner`, `Slice2VerificationRunner`, and multi-client TUI verification

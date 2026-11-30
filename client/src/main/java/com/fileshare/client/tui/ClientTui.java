@@ -48,8 +48,7 @@ public final class ClientTui {
         this.defaultPort = defaultPort;
         this.reader = Objects.requireNonNull(reader, "reader");
 
-        this.connection.setEventListener(env -> printLine(
-                "[EVENT <-] " + env.event() + " payload=" + env.payload()));
+        this.connection.setEventListener(this::handleServerEvent);
         this.connection.setDisconnectListener(reason -> {
             clientState.clear();
             printLine("[CLIENT] Disconnected from server (" + reason + ")");
@@ -82,6 +81,13 @@ public final class ClientTui {
                 case "5", "ping" -> handlePing();
                 case "6", "unknown" -> handleUnknownCommand(parts);
                 case "7", "disconnect" -> handleDisconnect();
+                case "8", "groups" -> handleGroupList(parts);
+                case "9", "gcreate" -> handleGroupCreate(parts);
+                case "10", "gjoin" -> handleGroupJoinReq(parts);
+                case "11", "gpending" -> handleGroupPending(parts);
+                case "12", "greview" -> handleGroupReview(parts);
+                case "13", "gmembers" -> handleGroupMembers(parts);
+                case "14", "gleave" -> handleGroupLeave(parts);
                 case "help", "h", "?" -> printMenu();
                 case "0", "quit", "exit", "q" -> {
                     if (connection.isConnected()) {
@@ -92,6 +98,31 @@ public final class ClientTui {
                 }
                 default -> printLine("[CLIENT] Unknown option '" + trimmed + "'. Type 'help' for menu.");
             }
+        }
+    }
+
+    private void handleServerEvent(Envelope env) {
+        JsonNode p = env.payload();
+        String eventName = env.event();
+        switch (eventName) {
+            case "JOIN_REQUESTED" -> printLine(String.format(
+                    "[NOTIFICATION] New join request #%d for group #%d (%s) from %s: \"%s\"",
+                    p.path("joinRequestId").asLong(),
+                    p.path("groupId").asLong(),
+                    p.path("groupName").asText(),
+                    p.path("applicantUsername").asText(),
+                    p.path("message").asText("")));
+            case "JOIN_ACCEPTED" -> printLine(String.format(
+                    "[NOTIFICATION] Your join request #%d for group #%d (%s) was ACCEPTED!",
+                    p.path("joinRequestId").asLong(),
+                    p.path("groupId").asLong(),
+                    p.path("groupName").asText()));
+            case "JOIN_REJECTED" -> printLine(String.format(
+                    "[NOTIFICATION] Your join request #%d for group #%d (%s) was REJECTED.",
+                    p.path("joinRequestId").asLong(),
+                    p.path("groupId").asLong(),
+                    p.path("groupName").asText()));
+            default -> printLine("[EVENT <-] " + eventName + " payload=" + p);
         }
     }
 
@@ -107,7 +138,7 @@ public final class ClientTui {
         if (parts.length >= 2) {
             host = parts[1];
             if (parts.length >= 3) {
-                port = parsePortOrInvalid(parts[2]);
+                port = parsePositiveIntOrInvalid(parts[2], "port", 65535);
                 if (port < 0) {
                     return;
                 }
@@ -126,7 +157,7 @@ public final class ClientTui {
                 return;
             }
             if (!portInput.isBlank()) {
-                port = parsePortOrInvalid(portInput.trim());
+                port = parsePositiveIntOrInvalid(portInput.trim(), "port", 65535);
                 if (port < 0) {
                     return;
                 }
@@ -174,16 +205,9 @@ public final class ClientTui {
         payload.put("password", password);
         payload.put("fullName", fullName.trim());
 
-        try {
-            long startNanos = System.nanoTime();
-            Envelope response = connection.sendRequest("AUTH_REGISTER", payload);
-            double rttMs = (System.nanoTime() - startNanos) / 1_000_000.0;
-            printResponseSummary(response, rttMs);
-            if (response.isOk()) {
-                printLine("[CLIENT] Account created. Use 'login' to sign in.");
-            }
-        } catch (IOException e) {
-            printLine("[CLIENT ERROR] AUTH_REGISTER failed: " + e.getMessage());
+        Envelope response = sendAndPrint("AUTH_REGISTER", payload);
+        if (response != null && response.isOk()) {
+            printLine("[CLIENT] Account created. Use 'login' to sign in.");
         }
     }
 
@@ -213,21 +237,14 @@ public final class ClientTui {
         payload.put("username", username.trim());
         payload.put("password", password);
 
-        try {
-            long startNanos = System.nanoTime();
-            Envelope response = connection.sendRequest("AUTH_LOGIN", payload);
-            double rttMs = (System.nanoTime() - startNanos) / 1_000_000.0;
-            printResponseSummary(response, rttMs);
-            if (response.isOk() && response.payload() != null) {
-                JsonNode p = response.payload();
-                long userId = p.path("userId").asLong(-1L);
-                String respUser = p.path("username").asText(username.trim());
-                String respFullName = p.path("fullName").asText("");
-                clientState.setUser(userId, respUser, respFullName);
-                connection.setAuthenticated(true);
-            }
-        } catch (IOException e) {
-            printLine("[CLIENT ERROR] AUTH_LOGIN failed: " + e.getMessage());
+        Envelope response = sendAndPrint("AUTH_LOGIN", payload);
+        if (response != null && response.isOk() && response.payload() != null) {
+            JsonNode p = response.payload();
+            long userId = p.path("userId").asLong(-1L);
+            String respUser = p.path("username").asText(username.trim());
+            String respFullName = p.path("fullName").asText("");
+            clientState.setUser(userId, respUser, respFullName);
+            connection.setAuthenticated(true);
         }
     }
 
@@ -235,17 +252,10 @@ public final class ClientTui {
         if (!requireConnected()) {
             return;
         }
-        try {
-            long startNanos = System.nanoTime();
-            Envelope response = connection.sendRequest("AUTH_LOGOUT", JsonCodec.newObject());
-            double rttMs = (System.nanoTime() - startNanos) / 1_000_000.0;
-            printResponseSummary(response, rttMs);
-            if (response.isOk()) {
-                clientState.clear();
-                connection.setAuthenticated(false);
-            }
-        } catch (IOException e) {
-            printLine("[CLIENT ERROR] AUTH_LOGOUT failed: " + e.getMessage());
+        Envelope response = sendAndPrint("AUTH_LOGOUT", JsonCodec.newObject());
+        if (response != null && response.isOk()) {
+            clientState.clear();
+            connection.setAuthenticated(false);
         }
     }
 
@@ -253,17 +263,9 @@ public final class ClientTui {
         if (!requireConnected()) {
             return;
         }
-        try {
-            long startNanos = System.nanoTime();
-            ObjectNode payload = JsonCodec.newObject();
-            payload.put("timestamp", System.currentTimeMillis());
-
-            Envelope response = connection.sendRequest("HEARTBEAT_PING", payload);
-            double rttMs = (System.nanoTime() - startNanos) / 1_000_000.0;
-            printResponseSummary(response, rttMs);
-        } catch (IOException e) {
-            printLine("[CLIENT ERROR] HEARTBEAT_PING failed: " + e.getMessage());
-        }
+        ObjectNode payload = JsonCodec.newObject();
+        payload.put("timestamp", System.currentTimeMillis());
+        sendAndPrint("HEARTBEAT_PING", payload);
     }
 
     private void handleUnknownCommand(String[] parts) {
@@ -271,14 +273,7 @@ public final class ClientTui {
             return;
         }
         String cmdName = parts.length >= 2 ? parts[1] : "NOOP_TEST";
-        try {
-            long startNanos = System.nanoTime();
-            Envelope response = connection.sendRequest(cmdName, JsonCodec.newObject());
-            double rttMs = (System.nanoTime() - startNanos) / 1_000_000.0;
-            printResponseSummary(response, rttMs);
-        } catch (IOException e) {
-            printLine("[CLIENT ERROR] Request failed: " + e.getMessage());
-        }
+        sendAndPrint(cmdName, JsonCodec.newObject());
     }
 
     private void handleDisconnect() {
@@ -289,6 +284,239 @@ public final class ClientTui {
         connection.disconnect();
     }
 
+    private void handleGroupList(String[] parts) {
+        if (!requireConnected()) {
+            return;
+        }
+        String filter = parts.length >= 2 ? parts[1].toUpperCase() : "ALL";
+        ObjectNode payload = JsonCodec.newObject();
+        payload.put("filter", filter);
+
+        Envelope response = sendAndPrint("GROUP_LIST", payload);
+        if (response != null && response.isOk() && response.payload() != null) {
+            JsonNode groups = response.payload().path("groups");
+            synchronized (WireLogger.CONSOLE_LOCK) {
+                System.out.println("----------------------------------------------------------------------------");
+                System.out.println(" Groups (" + filter + "): " + groups.size());
+                System.out.println("----------------------------------------------------------------------------");
+                if (groups.isEmpty()) {
+                    System.out.println(" (none)");
+                } else {
+                    System.out.printf(" %-5s %-22s %-10s %-16s %s%n", "ID", "NAME", "ROLE", "ADMIN", "DESCRIPTION");
+                    for (JsonNode g : groups) {
+                        System.out.printf(
+                                " %-5d %-22s %-10s %-16s %s%n",
+                                g.path("groupId").asLong(),
+                                g.path("name").asText(),
+                                g.path("role").asText(),
+                                g.path("adminName").asText(),
+                                g.path("description").asText(""));
+                    }
+                }
+                System.out.println("----------------------------------------------------------------------------");
+                System.out.flush();
+            }
+        }
+    }
+
+    private void handleGroupCreate(String[] parts) throws IOException {
+        if (!requireConnected()) {
+            return;
+        }
+        String groupName;
+        String description;
+        if (parts.length >= 2) {
+            groupName = parts[1];
+            description = parts.length >= 3
+                    ? String.join(" ", Arrays.copyOfRange(parts, 2, parts.length))
+                    : "";
+        } else {
+            groupName = promptInput("Group name (3-64 chars): ");
+            if (groupName == null) {
+                return;
+            }
+            description = promptInput("Description (optional): ");
+            if (description == null) {
+                return;
+            }
+        }
+
+        ObjectNode payload = JsonCodec.newObject();
+        payload.put("groupName", groupName.trim());
+        payload.put("description", description.trim());
+        sendAndPrint("GROUP_CREATE", payload);
+    }
+
+    private void handleGroupJoinReq(String[] parts) throws IOException {
+        if (!requireConnected()) {
+            return;
+        }
+        long groupId = resolvePositiveId(parts, 1, "Group ID: ");
+        if (groupId < 0) {
+            return;
+        }
+        String message;
+        if (parts.length >= 3) {
+            message = String.join(" ", Arrays.copyOfRange(parts, 2, parts.length));
+        } else if (parts.length == 2) {
+            message = "";
+        } else {
+            message = promptInput("Join message (optional): ");
+            if (message == null) {
+                return;
+            }
+        }
+
+        ObjectNode payload = JsonCodec.newObject();
+        payload.put("groupId", groupId);
+        payload.put("message", message.trim());
+        sendAndPrint("GROUP_JOIN_REQ", payload);
+    }
+
+    private void handleGroupPending(String[] parts) throws IOException {
+        if (!requireConnected()) {
+            return;
+        }
+        long groupId = resolvePositiveId(parts, 1, "Group ID: ");
+        if (groupId < 0) {
+            return;
+        }
+
+        ObjectNode payload = JsonCodec.newObject();
+        payload.put("groupId", groupId);
+        Envelope response = sendAndPrint("GROUP_JOIN_LIST", payload);
+        if (response != null && response.isOk() && response.payload() != null) {
+            JsonNode requests = response.payload().path("requests");
+            synchronized (WireLogger.CONSOLE_LOCK) {
+                System.out.println("----------------------------------------------------------------------------");
+                System.out.println(" Pending Join Requests for Group #" + groupId + " (" + requests.size() + ")");
+                System.out.println("----------------------------------------------------------------------------");
+                if (requests.isEmpty()) {
+                    System.out.println(" (no pending requests)");
+                } else {
+                    System.out.printf(" %-7s %-8s %-16s %-20s %s%n", "REQ_ID", "USER_ID", "USERNAME", "FULL_NAME", "MESSAGE");
+                    for (JsonNode r : requests) {
+                        System.out.printf(
+                                " %-7d %-8d %-16s %-20s %s%n",
+                                r.path("joinRequestId").asLong(),
+                                r.path("userId").asLong(),
+                                r.path("username").asText(),
+                                r.path("fullName").asText(),
+                                r.path("message").asText(""));
+                    }
+                }
+                System.out.println("----------------------------------------------------------------------------");
+                System.out.flush();
+            }
+        }
+    }
+
+    private void handleGroupReview(String[] parts) throws IOException {
+        if (!requireConnected()) {
+            return;
+        }
+        long joinRequestId = resolvePositiveId(parts, 1, "Join request ID: ");
+        if (joinRequestId < 0) {
+            return;
+        }
+        String decision;
+        if (parts.length >= 3) {
+            decision = parts[2];
+        } else {
+            decision = promptInput("Decision (ACCEPT / REJECT): ");
+            if (decision == null) {
+                return;
+            }
+        }
+
+        ObjectNode payload = JsonCodec.newObject();
+        payload.put("joinRequestId", joinRequestId);
+        payload.put("decision", decision.trim().toUpperCase());
+        sendAndPrint("GROUP_JOIN_REVIEW", payload);
+    }
+
+    private void handleGroupMembers(String[] parts) throws IOException {
+        if (!requireConnected()) {
+            return;
+        }
+        long groupId = resolvePositiveId(parts, 1, "Group ID: ");
+        if (groupId < 0) {
+            return;
+        }
+
+        ObjectNode payload = JsonCodec.newObject();
+        payload.put("groupId", groupId);
+        Envelope response = sendAndPrint("GROUP_MEMBERS", payload);
+        if (response != null && response.isOk() && response.payload() != null) {
+            JsonNode members = response.payload().path("members");
+            synchronized (WireLogger.CONSOLE_LOCK) {
+                System.out.println("----------------------------------------------------------------------------");
+                System.out.println(" Group #" + groupId + " Members (" + members.size() + ")");
+                System.out.println("----------------------------------------------------------------------------");
+                System.out.printf(" %-8s %-18s %-22s %s%n", "USER_ID", "USERNAME", "FULL_NAME", "ROLE");
+                for (JsonNode m : members) {
+                    System.out.printf(
+                            " %-8d %-18s %-22s %s%n",
+                            m.path("userId").asLong(),
+                            m.path("username").asText(),
+                            m.path("fullName").asText(),
+                            m.path("role").asText());
+                }
+                System.out.println("----------------------------------------------------------------------------");
+                System.out.flush();
+            }
+        }
+    }
+
+    private void handleGroupLeave(String[] parts) throws IOException {
+        if (!requireConnected()) {
+            return;
+        }
+        long groupId = resolvePositiveId(parts, 1, "Group ID: ");
+        if (groupId < 0) {
+            return;
+        }
+        ObjectNode payload = JsonCodec.newObject();
+        payload.put("groupId", groupId);
+        sendAndPrint("GROUP_LEAVE", payload);
+    }
+
+    private Envelope sendAndPrint(String cmd, ObjectNode payload) {
+        try {
+            long startNanos = System.nanoTime();
+            Envelope response = connection.sendRequest(cmd, payload);
+            double rttMs = (System.nanoTime() - startNanos) / 1_000_000.0;
+            printResponseSummary(response, rttMs);
+            return response;
+        } catch (IOException e) {
+            printLine("[CLIENT ERROR] " + cmd + " failed: " + e.getMessage());
+            return null;
+        }
+    }
+
+    private long resolvePositiveId(String[] parts, int argIndex, String prompt) throws IOException {
+        String raw;
+        if (parts.length > argIndex) {
+            raw = parts[argIndex];
+        } else {
+            raw = promptInput(prompt);
+            if (raw == null) {
+                return -1L;
+            }
+        }
+        try {
+            long id = Long.parseLong(raw.trim());
+            if (id <= 0) {
+                printLine("[CLIENT ERROR] ID must be positive.");
+                return -1L;
+            }
+            return id;
+        } catch (NumberFormatException e) {
+            printLine("[CLIENT ERROR] Invalid numeric ID: " + raw);
+            return -1L;
+        }
+    }
+
     private boolean requireConnected() {
         if (!connection.isConnected()) {
             printLine("[CLIENT] Not connected. Run '1' or 'connect' first.");
@@ -297,16 +525,16 @@ public final class ClientTui {
         return true;
     }
 
-    private int parsePortOrInvalid(String rawPort) {
+    private int parsePositiveIntOrInvalid(String raw, String label, int max) {
         try {
-            int p = Integer.parseInt(rawPort);
-            if (p < 1 || p > 65535) {
-                printLine("[CLIENT ERROR] Port must be between 1 and 65535.");
+            int p = Integer.parseInt(raw);
+            if (p < 1 || p > max) {
+                printLine("[CLIENT ERROR] " + label + " must be between 1 and " + max + ".");
                 return -1;
             }
             return p;
         } catch (NumberFormatException e) {
-            printLine("[CLIENT ERROR] Invalid port number: " + rawPort);
+            printLine("[CLIENT ERROR] Invalid " + label + ": " + raw);
             return -1;
         }
     }
@@ -340,16 +568,23 @@ public final class ClientTui {
     private void printMenu() {
         synchronized (WireLogger.CONSOLE_LOCK) {
             System.out.println("Menu:");
-            System.out.println("  1 | connect [host] [port]                - Connect (default "
+            System.out.println("  1  | connect [host] [port]                - Connect (default "
                     + defaultHost + ":" + defaultPort + ")");
-            System.out.println("  2 | register [user] [pass] [fullName]    - Register a new account");
-            System.out.println("  3 | login [user] [pass]                  - Log in to account");
-            System.out.println("  4 | logout                               - Log out of current session");
-            System.out.println("  5 | ping                                 - Send HEARTBEAT_PING");
-            System.out.println("  6 | unknown [cmd]                        - Test unsupported command error");
-            System.out.println("  7 | disconnect                           - Close TCP connection");
-            System.out.println("  help                                     - Show this menu");
-            System.out.println("  0 | quit                                 - Exit client");
+            System.out.println("  2  | register [user] [pass] [fullName]    - Register a new account");
+            System.out.println("  3  | login [user] [pass]                  - Log in to account");
+            System.out.println("  4  | logout                               - Log out of current session");
+            System.out.println("  5  | ping                                 - Send HEARTBEAT_PING");
+            System.out.println("  6  | unknown [cmd]                        - Test unsupported command error");
+            System.out.println("  7  | disconnect                           - Close TCP connection");
+            System.out.println("  8  | groups [ALL|MY_GROUPS]               - List sharing groups");
+            System.out.println("  9  | gcreate [name] [description]         - Create a group (become Admin)");
+            System.out.println("  10 | gjoin [groupId] [message]            - Request to join a group");
+            System.out.println("  11 | gpending [groupId]                   - View pending requests (Admin)");
+            System.out.println("  12 | greview [reqId] [ACCEPT|REJECT]      - Review join request (Admin)");
+            System.out.println("  13 | gmembers [groupId]                   - List group members");
+            System.out.println("  14 | gleave [groupId]                     - Leave a group");
+            System.out.println("  help                                      - Show this menu");
+            System.out.println("  0  | quit                                 - Exit client");
             System.out.flush();
         }
     }
