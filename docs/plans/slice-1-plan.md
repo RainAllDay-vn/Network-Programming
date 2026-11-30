@@ -110,9 +110,9 @@ Update `com.fileshare.server.pipeline` and `ServerMain`:
 ---
 
 ## Deliverable Checklist for Slice 1
-- [ ] `CsvCodec`, `PasswordHasher`, `UserRecord`, `UserStore` with atomic `users.csv` persistence
-- [ ] `ClientSession` user binding (`CONNECTED` $\leftrightarrow$ `AUTHENTICATED`) and `SessionRegistry.findByUserId`
-- [ ] `RbacGuard` + `RequestRouter` handling `AUTH_REGISTER`, `AUTH_LOGIN`, `AUTH_LOGOUT`
-- [ ] `ServerTui` session table showing bound user identity
-- [ ] `ClientTui` interactive `register`, `login`, `logout` flows and updated status bar
-- [ ] Passing `Slice0VerificationRunner`, `Slice1VerificationRunner`, and 2-process TUI verification
+- [x] `CsvCodec`, `PasswordHasher`, `UserRecord`, `UserStore` with atomic `users.csv` persistence
+- [x] `ClientSession` user binding (`CONNECTED` $\leftrightarrow$ `AUTHENTICATED`) and `SessionRegistry.findByUserId`
+- [x] `RbacGuard` + `RequestRouter` handling `AUTH_REGISTER`, `AUTH_LOGIN`, `AUTH_LOGOUT`
+- [x] `ServerTui` session table showing bound user identity
+- [x] `ClientTui` interactive `register`, `login`, `logout` flows and updated status bar
+- [x] Passing `Slice0VerificationRunner`, `Slice1VerificationRunner`, and 2-process TUI verification
