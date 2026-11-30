@@ -68,7 +68,7 @@
 ---
 
 ## Deliverable Checklist for Slice 4
-- [ ] `UploadSession` & `UploadStagingManager` (`.tmp` staging, rolling SHA-256, atomic commit, disconnect cleanup)
-- [ ] `RequestRouter` + `ClientSession` handling `FILE_UPLOAD_INIT`, `Type 0x01` chunks, `FILE_UPLOAD_FINISH`, `FILE_UPLOAD_ABORT`, and `GROUP_FILE_ADDED`
-- [ ] Client `TransferManager` + `ClientTui` `upload` command & notification handling
-- [ ] Passing `Slice0`–`Slice4` verification suites and live 2-process TUI upload verification
+- [x] `UploadSession` & `UploadStagingManager` (`.tmp` staging, rolling SHA-256, atomic commit, disconnect cleanup)
+- [x] `RequestRouter` + `ClientSession` handling `FILE_UPLOAD_INIT`, `Type 0x01` chunks, `FILE_UPLOAD_FINISH`, `FILE_UPLOAD_ABORT`, and `GROUP_FILE_ADDED`
+- [x] Client `TransferManager` + `ClientTui` `upload` command & notification handling
+- [x] Passing `Slice0`–`Slice4` verification suites and live 2-process TUI upload verification

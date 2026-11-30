@@ -7,11 +7,13 @@ import com.fileshare.client.net.Envelope;
 import com.fileshare.client.net.JsonCodec;
 import com.fileshare.client.net.ServerConnection;
 import com.fileshare.client.net.WireLogger;
+import com.fileshare.client.transfer.TransferManager;
 
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -33,6 +35,7 @@ public final class ClientTui {
 
     private final ServerConnection connection;
     private final ClientState clientState;
+    private final TransferManager transferManager;
     private final String defaultHost;
     private final int defaultPort;
     private final BufferedReader reader;
@@ -52,6 +55,7 @@ public final class ClientTui {
             BufferedReader reader) {
         this.connection = Objects.requireNonNull(connection, "connection");
         this.clientState = new ClientState();
+        this.transferManager = new TransferManager();
         this.defaultHost = Objects.requireNonNull(defaultHost, "defaultHost");
         this.defaultPort = defaultPort;
         this.reader = Objects.requireNonNull(reader, "reader");
@@ -101,6 +105,7 @@ public final class ClientTui {
                 case "17", "cd" -> handleChangeDir(parts);
                 case "18", "mkdir" -> handleDirCreate(parts);
                 case "19", "info" -> handleFileInfo(parts);
+                case "20", "upload" -> handleUpload(parts);
                 case "help", "h", "?" -> printMenu();
                 case "0", "quit", "exit", "q" -> {
                     if (connection.isConnected()) {
@@ -139,6 +144,12 @@ public final class ClientTui {
                     "[NOTIFICATION] Group #%d new folder '%s' created by %s.",
                     p.path("groupId").asLong(),
                     p.path("path").asText(),
+                    p.path("byUser").asText()));
+            case "GROUP_FILE_ADDED" -> printLine(String.format(
+                    "[NOTIFICATION] Group #%d new file '%s' (%d bytes) uploaded by %s.",
+                    p.path("groupId").asLong(),
+                    p.path("path").asText(),
+                    p.path("size").asLong(),
                     p.path("byUser").asText()));
             default -> printLine("[EVENT <-] " + eventName + " payload=" + p);
         }
@@ -607,6 +618,67 @@ public final class ClientTui {
         }
     }
 
+    private void handleUpload(String[] parts) throws IOException {
+        if (!requireActiveGroup()) {
+            return;
+        }
+        String rawLocal;
+        String rawRemote;
+        if (parts.length >= 2) {
+            rawLocal = parts[1];
+            rawRemote = parts.length >= 3 ? parts[2] : "";
+        } else {
+            rawLocal = promptInput("Local file path: ");
+            if (rawLocal == null || rawLocal.isBlank()) {
+                return;
+            }
+            rawRemote = promptInput("Remote path in group (Enter = current dir + filename): ");
+            if (rawRemote == null) {
+                return;
+            }
+        }
+
+        Path localPath = Path.of(rawLocal.trim()).toAbsolutePath().normalize();
+        String remotePath = rawRemote.isBlank()
+                ? resolveClientPath(localPath.getFileName().toString(), false)
+                : resolveClientPath(rawRemote.trim(), false);
+
+        final int[] lastMilestone = {-1};
+        try {
+            TransferManager.UploadResult res = transferManager.uploadFile(
+                    connection,
+                    clientState.activeGroupId(),
+                    localPath,
+                    remotePath,
+                    (sent, total) -> {
+                        int pct = total <= 0 ? 100 : (int) ((sent * 100L) / total);
+                        int bucket = pct / 25;
+                        if (bucket > lastMilestone[0]) {
+                            lastMilestone[0] = bucket;
+                            printLine(String.format(
+                                    "[UPLOAD] %s %d%% (%d/%d bytes)",
+                                    renderProgressBar(pct), pct, sent, total));
+                        }
+                    });
+            if (res.ok()) {
+                printLine(String.format(
+                        "[CLIENT] UPLOAD OK (%.2f ms) path=%s size=%d chunks=%d sha256=%s",
+                        res.elapsedMs(), res.remotePath(), res.size(), res.chunksSent(), res.sha256()));
+            } else {
+                printLine(String.format(
+                        "[CLIENT] UPLOAD ERROR (%.2f ms) code=%s message=%s",
+                        res.elapsedMs(), res.errorCode(), res.errorMessage()));
+            }
+        } catch (IOException e) {
+            printLine("[CLIENT ERROR] Upload failed: " + e.getMessage());
+        }
+    }
+
+    private static String renderProgressBar(int pct) {
+        int filled = Math.max(0, Math.min(10, pct / 10));
+        return "[" + "#".repeat(filled) + "-".repeat(10 - filled) + "]";
+    }
+
     private Envelope listDirectoryAndPrint(long groupId, String dirPath) {
         ObjectNode payload = JsonCodec.newObject();
         payload.put("groupId", groupId);
@@ -793,6 +865,7 @@ public final class ClientTui {
             System.out.println("  17 | cd <path|..|/>                       - Navigate directory");
             System.out.println("  18 | mkdir <dirName> [parentPath]         - Create subfolder");
             System.out.println("  19 | info <filePath>                      - Show file metadata & SHA-256");
+            System.out.println("  20 | upload <localPath> [remotePath]      - Upload file via Type 0x01 chunks");
             System.out.println("  help                                      - Show this menu");
             System.out.println("  0  | quit                                 - Exit client");
             System.out.flush();
