@@ -1,5 +1,6 @@
 package com.fileshare.server.net;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fileshare.server.pipeline.RequestRouter;
 
 import java.io.BufferedInputStream;
@@ -12,12 +13,20 @@ import java.net.ProtocolException;
 import java.net.Socket;
 import java.net.SocketException;
 import java.time.Instant;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
 
 /**
  * Per-connection server worker that reads LTV frames sequentially and serializes outbound writes.
  */
 public final class ClientSession implements Runnable, AutoCloseable {
+
+    private static final int DRAIN_TIMEOUT_MS = 200;
+    private static final int MAX_DRAIN_BYTES = 2 * LtvFrame.MAX_FRAME_LENGTH;
+    private static final int MAX_REMEMBERED_TRANSFERS = 100;
 
     private final String connId;
     private final Socket socket;
@@ -26,6 +35,7 @@ public final class ClientSession implements Runnable, AutoCloseable {
     private final SessionRegistry registry;
     private final RequestRouter router;
     private final Object sendLock = new Object();
+    private final Set<UUID> rejectedTransfers = new HashSet<>();
 
     private volatile ConnectionState state = ConnectionState.CONNECTED;
     private volatile Long userId;
@@ -115,8 +125,10 @@ public final class ClientSession implements Runnable, AutoCloseable {
             if (closed || out == null) {
                 throw new IOException("Session closed: " + connId);
             }
-            WireLogger.logTx(peerLabel(), frame);
-            LtvCodec.writeFrame(out, frame);
+            byte[] wire = LtvCodec.encode(frame);
+            WireLogger.logTx(peerLabel(), wire);
+            out.write(wire);
+            out.flush();
         }
     }
 
@@ -132,32 +144,30 @@ public final class ClientSession implements Runnable, AutoCloseable {
             this.out = new BufferedOutputStream(s.getOutputStream());
             registry.register(this);
 
-            while (!closed) {
-                LtvFrame frame = LtvCodec.readFrame(in);
-                if (frame == null) {
-                    closeReason = "client EOF";
-                    break;
+            try {
+                while (!closed) {
+                    LtvFrame frame = LtvCodec.readFrame(in, bytes -> WireLogger.logRx(peerLabel(), bytes));
+                    if (frame == null) {
+                        closeReason = "client EOF";
+                        break;
+                    }
+
+                    if (!frame.isJson()) {
+                        rejectChunk(frame.transferId());
+                        continue;
+                    }
+
+                    Envelope request = JsonCodec.fromFrame(frame);
+                    if (!Envelope.KIND_REQUEST.equals(request.kind())) {
+                        throw new ProtocolViolation(
+                                "INVALID_ENVELOPE", "Expected REQUEST from client, got: " + request.kind());
+                    }
+
+                    sendEnvelope(execute(request));
                 }
-
-                WireLogger.logRx(peerLabel(), frame);
-
-                if (!frame.isJson()) {
-                    Envelope err = Envelope.error(
-                            "n/a",
-                            "BINARY_CHUNK",
-                            "BAD_REQUEST",
-                            "Unexpected Type 0x01 binary chunk without an active transfer");
-                    sendEnvelope(err);
-                    continue;
-                }
-
-                Envelope request = JsonCodec.fromFrame(frame);
-                if (!Envelope.KIND_REQUEST.equals(request.kind())) {
-                    throw new ProtocolException("Expected REQUEST from client, got: " + request.kind());
-                }
-
-                Envelope response = router.route(this, request);
-                sendEnvelope(response);
+            } catch (ProtocolViolation e) {
+                closeReason = "protocol error: " + e.getMessage();
+                reportViolation(e, s, in);
             }
         } catch (ProtocolException e) {
             closeReason = "protocol error: " + e.getMessage();
@@ -169,6 +179,60 @@ public final class ClientSession implements Runnable, AutoCloseable {
             closeReason = "I/O error: " + e.getMessage();
         } finally {
             closeWithReason(closeReason);
+        }
+    }
+
+    private Envelope execute(Envelope request) {
+        try {
+            return router.route(this, request);
+        } catch (RuntimeException e) {
+            synchronized (WireLogger.CONSOLE_LOCK) {
+                System.err.println("[SERVER ERROR] " + request.cmd() + " failed: " + e);
+            }
+            return Envelope.error(request.reqId(), request.cmd(), "INTERNAL_ERROR", "Internal server error.");
+        }
+    }
+
+    /**
+     * No transfer can be active yet, so every chunk is refused once per transfer id.
+     */
+    private void rejectChunk(UUID transferId) throws IOException {
+        if (rejectedTransfers.size() >= MAX_REMEMBERED_TRANSFERS) {
+            rejectedTransfers.clear();
+        }
+        if (!rejectedTransfers.add(transferId)) {
+            return;
+        }
+        ObjectNode payload = JsonCodec.newObject();
+        payload.put("transferId", transferId.toString());
+        payload.put("code", "TRANSFER_NOT_FOUND");
+        payload.put("message", "Transfer does not exist.");
+        sendEnvelope(Envelope.event("TRANSFER_ABORTED", payload));
+    }
+
+    /**
+     * Sends {@code PROTOCOL_ERROR}, then reads and logs what the peer already sent so that closing
+     * the socket does not reset the connection before the event is delivered.
+     */
+    private void reportViolation(ProtocolViolation violation, Socket s, InputStream in) {
+        try {
+            ObjectNode payload = JsonCodec.newObject();
+            payload.put("code", violation.code());
+            payload.put("message", violation.getMessage());
+            sendEnvelope(Envelope.event("PROTOCOL_ERROR", payload));
+            s.shutdownOutput();
+            s.setSoTimeout(DRAIN_TIMEOUT_MS);
+
+            long deadline = System.nanoTime() + DRAIN_TIMEOUT_MS * 5_000_000L;
+            byte[] buffer = new byte[8192];
+            int total = 0;
+            int n;
+            while (total < MAX_DRAIN_BYTES && System.nanoTime() < deadline && (n = in.read(buffer)) != -1) {
+                total += n;
+                WireLogger.logRx(peerLabel() + " unparsed", Arrays.copyOf(buffer, n));
+            }
+        } catch (IOException ignored) {
+            // The peer is gone or silent; the connection is closed either way.
         }
     }
 

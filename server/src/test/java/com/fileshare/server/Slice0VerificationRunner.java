@@ -162,7 +162,7 @@ public final class Slice0VerificationRunner {
             OutputStream out = s.getOutputStream();
             out.write(new byte[]{0, 0, 0, 0}); // N = 0 (< 1)
             out.flush();
-            assertExpectServerClosed(s.getInputStream(), "N=0");
+            assertProtocolErrorThenClose(s.getInputStream(), "INVALID_LENGTH", "N=0");
         }
         System.out.println("[PASS] Test 4: Invalid LTV length N=0 closes connection");
     }
@@ -180,7 +180,7 @@ public final class Slice0VerificationRunner {
                     0x00
             });
             out.flush();
-            assertExpectServerClosed(s.getInputStream(), "N=1_048_577");
+            assertProtocolErrorThenClose(s.getInputStream(), "INVALID_LENGTH", "N=1_048_577");
         }
         System.out.println("[PASS] Test 5: Oversized LTV length N=1,048,577 closes connection");
     }
@@ -191,7 +191,7 @@ public final class Slice0VerificationRunner {
             OutputStream out = s.getOutputStream();
             out.write(new byte[]{0, 0, 0, 5, 0x02, 1, 2, 3, 4}); // Type 0x02 invalid
             out.flush();
-            assertExpectServerClosed(s.getInputStream(), "Type=0x02");
+            assertProtocolErrorThenClose(s.getInputStream(), "UNKNOWN_FRAME_TYPE", "Type=0x02");
         }
         System.out.println("[PASS] Test 6: Unknown frame type 0x02 closes connection");
     }
@@ -219,10 +219,10 @@ public final class Slice0VerificationRunner {
             LtvCodec.writeFrame(s.getOutputStream(), bin);
 
             Envelope resp = JsonCodec.fromFrame(LtvCodec.readFrame(s.getInputStream()));
-            assertTrue(!resp.isOk(), "Expected ok=false for unexpected binary chunk");
-            assertEquals("BAD_REQUEST", resp.error().code(), "Expected BAD_REQUEST");
+            assertEquals("TRANSFER_ABORTED", resp.event(), "Expected event for unexpected binary chunk");
+            assertEquals("TRANSFER_NOT_FOUND", resp.payload().get("code").asText(), "Abort code");
         }
-        System.out.println("[PASS] Test 8: Unexpected Type 0x01 returns BAD_REQUEST");
+        System.out.println("[PASS] Test 8: Unexpected Type 0x01 returns TRANSFER_ABORTED");
     }
 
     private static byte[] toRawWireBytes(LtvFrame frame) throws IOException {
@@ -231,13 +231,11 @@ public final class Slice0VerificationRunner {
         return baos.toByteArray();
     }
 
-    private static void assertExpectServerClosed(InputStream in, String label) throws IOException {
-        try {
-            int b = in.read();
-            assertEquals(-1, b, "Expected server to close socket on " + label);
-        } catch (IOException expectedOnClose) {
-            // Connection reset by peer also confirms server closed the socket immediately.
-        }
+    private static void assertProtocolErrorThenClose(InputStream in, String code, String label) throws IOException {
+        Envelope event = JsonCodec.fromFrame(LtvCodec.readFrame(in));
+        assertEquals("PROTOCOL_ERROR", event.event(), "Event on " + label);
+        assertEquals(code, event.payload().get("code").asText(), "Error code on " + label);
+        assertEquals(-1, in.read(), "Expected server to close socket on " + label);
     }
 
     private static void waitForZeroSessions(SessionRegistry registry) throws InterruptedException {

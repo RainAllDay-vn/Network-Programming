@@ -13,6 +13,7 @@ import java.net.ProtocolException;
 import java.net.Socket;
 import java.net.SocketException;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
@@ -32,6 +33,9 @@ public final class ServerConnection implements AutoCloseable {
 
     private static final int CONNECT_TIMEOUT_MS = 5_000;
     private static final Duration DEFAULT_REQUEST_TIMEOUT = Duration.ofSeconds(10);
+
+    private static final int DRAIN_TIMEOUT_MS = 200;
+    private static final int MAX_DRAIN_BYTES = 2 * LtvFrame.MAX_FRAME_LENGTH;
 
     private final Object sendLock = new Object();
     private final Object lifecycleLock = new Object();
@@ -158,6 +162,7 @@ public final class ServerConnection implements AutoCloseable {
             sendFrame(frame);
             return future.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
+            closeWithReason("response timeout");
             throw new IOException("Request timed out (" + cmd + ", reqId=" + reqId + ")", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -182,8 +187,10 @@ public final class ServerConnection implements AutoCloseable {
             if (!isConnected() || out == null) {
                 throw new IOException("Not connected to server");
             }
-            WireLogger.logTx(peerLabel, frame);
-            LtvCodec.writeFrame(out, frame);
+            byte[] wire = LtvCodec.encode(frame);
+            WireLogger.logTx(peerLabel, wire);
+            out.write(wire);
+            out.flush();
         }
     }
 
@@ -200,13 +207,11 @@ public final class ServerConnection implements AutoCloseable {
         String closeReason = "disconnected";
         try {
             while (isConnected()) {
-                LtvFrame frame = LtvCodec.readFrame(in);
+                LtvFrame frame = LtvCodec.readFrame(in, bytes -> WireLogger.logRx(peerLabel, bytes));
                 if (frame == null) {
                     closeReason = "server EOF";
                     break;
                 }
-
-                WireLogger.logRx(peerLabel, frame);
 
                 if (frame.isBinaryChunk()) {
                     safeNotify(binaryChunkListener, frame);
@@ -228,6 +233,7 @@ public final class ServerConnection implements AutoCloseable {
             }
         } catch (ProtocolException e) {
             closeReason = "protocol error: " + e.getMessage();
+            logUnparsedBytes();
         } catch (EOFException e) {
             closeReason = "truncated frame: " + e.getMessage();
         } catch (SocketException e) {
@@ -236,6 +242,30 @@ public final class ServerConnection implements AutoCloseable {
             closeReason = "I/O error: " + e.getMessage();
         } finally {
             closeWithReason(closeReason);
+        }
+    }
+
+    /**
+     * Prints whatever else the server already sent before the broken connection is closed.
+     */
+    private void logUnparsedBytes() {
+        Socket sock = this.socket;
+        InputStream stream = this.in;
+        if (sock == null || stream == null) {
+            return;
+        }
+        try {
+            sock.setSoTimeout(DRAIN_TIMEOUT_MS);
+            long deadline = System.nanoTime() + DRAIN_TIMEOUT_MS * 5_000_000L;
+            byte[] buffer = new byte[8192];
+            int total = 0;
+            int n;
+            while (total < MAX_DRAIN_BYTES && System.nanoTime() < deadline && (n = stream.read(buffer)) != -1) {
+                total += n;
+                WireLogger.logRx(peerLabel + " unparsed", Arrays.copyOf(buffer, n));
+            }
+        } catch (IOException ignored) {
+            // Nothing more to read.
         }
     }
 

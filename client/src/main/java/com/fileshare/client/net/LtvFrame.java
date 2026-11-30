@@ -111,7 +111,7 @@ public final class LtvFrame {
         }
         if (type == TYPE_BINARY_CHUNK) {
             if (payload.length < BINARY_SUBHEADER_BYTES + 1) {
-                throw new ProtocolException("Type 0x01 payload too short: " + payload.length);
+                throw new ProtocolViolation("MALFORMED_CHUNK", "Type 0x01 payload too short: " + payload.length);
             }
             ByteBuffer buf = ByteBuffer.wrap(payload);
             long msb = buf.getLong();
@@ -121,24 +121,26 @@ public final class LtvFrame {
             int chunkLen = buf.getInt();
 
             if (offset < 0) {
-                throw new ProtocolException("Type 0x01 negative offset: " + offset);
+                throw new ProtocolViolation("MALFORMED_CHUNK", "Type 0x01 negative offset: " + offset);
             }
             if (chunkLen < 1 || chunkLen > MAX_CHUNK_LEN) {
-                throw new ProtocolException("Type 0x01 chunkLen out of range [1, " + MAX_CHUNK_LEN + "]: " + chunkLen);
+                throw new ProtocolViolation("MALFORMED_CHUNK", "Type 0x01 chunkLen out of range [1, " + MAX_CHUNK_LEN + "]: " + chunkLen);
             }
             if (payload.length != BINARY_SUBHEADER_BYTES + chunkLen) {
-                throw new ProtocolException(
+                throw new ProtocolViolation(
+                        "MALFORMED_CHUNK",
                         "Type 0x01 payload length mismatch: expected " + (BINARY_SUBHEADER_BYTES + chunkLen)
                                 + ", got " + payload.length);
             }
             return new LtvFrame(TYPE_BINARY_CHUNK, payload, transferId, offset, chunkLen);
         }
-        throw new ProtocolException(String.format("Unknown LTV frame type: 0x%02X", type));
+        throw new ProtocolViolation("UNKNOWN_FRAME_TYPE", String.format("Unknown LTV frame type: 0x%02X", type));
     }
 
     public static void validateFrameLength(int length) throws ProtocolException {
         if (length < MIN_FRAME_LENGTH || length > MAX_FRAME_LENGTH) {
-            throw new ProtocolException(
+            throw new ProtocolViolation(
+                    "INVALID_LENGTH",
                     "LTV length N out of bounds [" + MIN_FRAME_LENGTH + ", " + MAX_FRAME_LENGTH + "]: " + length);
         }
     }
