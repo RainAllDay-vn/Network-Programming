@@ -47,7 +47,7 @@
 ---
 
 ## Deliverable Checklist for Slice 7
-- [ ] Startup reconciliation (`FileMetadataStore` & `UploadStagingManager`)
-- [ ] Stalled upload watchdog + clean lifecycle shutdown (`UploadSession`, `UploadStagingManager`, `ServerMain`, `ServerTui`)
-- [ ] Non-blocking live event feed & auto-refreshing workspace cache (`ClientState`, `ClientTui`)
-- [ ] Passing `Slice0`–`Slice7` suites, `ClientDownloadResumeRunner`, and live TUI demo
+- [x] Startup reconciliation (`FileMetadataStore` & `UploadStagingManager`)
+- [x] Stalled upload watchdog + clean lifecycle shutdown (`UploadSession`, `UploadStagingManager`, `ServerMain`, `ServerTui`)
+- [x] Non-blocking live event feed & auto-refreshing workspace cache (`ClientState`, `ClientTui`)
+- [x] Passing `Slice0`–`Slice7` suites, `ClientLiveEventFeedRunner`, `ClientDownloadResumeRunner`, and live recovery/TUI demo
