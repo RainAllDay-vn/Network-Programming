@@ -99,7 +99,7 @@ Tran Le Minh}
     \item \textbf{Identity \& Session (UC1)}: Account registration, credential authentication, and persistent session binding.
     \item \textbf{Group Lifecycle (UC2--UC3)}: Create group (auto-assigns Admin), browse groups, and review pending member requests.
     \item \textbf{Workspace Navigation (UC4, UC7)}: Hierarchical subfolder navigation and directory creation.
-    \item \textbf{Streamed File Transfer (UC5--UC6)}: Chunked uploads and downloads with SHA-256 verification. Interrupted transfers restart in v1.
+    \item \textbf{Streamed File Transfer (UC5--UC6)}: Chunked uploads and downloads with SHA-256 verification; interrupted downloads resume by offset.
     \item \textbf{Administrative Protection (UC8)}: Exclusive admin controls for folder/file deletion and renaming.
     \item \textbf{Real-Time Notifications (UC9)}: Server push events for member joins, uploads, and modifications.
 \end{itemize}
@@ -334,7 +334,7 @@ Carries file bytes directly, avoiding Base64 encoding.
 \begin{itemize}
     \scriptsize
     \item \textbf{Transfer UUID (16 Bytes)}: Identifies the active upload/download staging session.
-    \item \textbf{Offset (8 Bytes)}: Must match the next expected byte; starts at zero.
+    \item \textbf{Offset (8 Bytes)}: Must match the next expected byte (starts at zero, or the resumed download offset).
     \item \textbf{ChunkLen (4 Bytes)}: 1 to 32 KiB of raw bytes; $N = 29 + \texttt{ChunkLen}$. Integers use big-endian encoding.
 \end{itemize}
 \end{frame}
@@ -488,8 +488,8 @@ Carries file bytes directly, avoiding Base64 encoding.
 \texttt{FILE\_UPLOAD\_FINISH} & Member / Admin & \texttt{transferId}, \texttt{sha256} & Verifies size and final hash; commits file and metadata before success \\
 \texttt{FILE\_UPLOAD\_ABORT} & Member / Admin & \texttt{transferId} & Discards staging file and ends transfer \\
 \midrule
-\texttt{FILE\_DOWNLOAD\_INIT} & Member / Admin & \texttt{groupId}, \texttt{filePath} & Takes group read lock; replies with \texttt{transferId}, \texttt{fileSize}, \texttt{sha256} \\
-\texttt{Type 0x01 Stream} & Server $\to$ Client & \texttt{UUID}, \texttt{offset}, \texttt{chunkLen}, \texttt{rawBytes} & Streams from byte zero; releases lock after last write or failure \\
+\texttt{FILE\_DOWNLOAD\_INIT} & Member / Admin & \texttt{groupId}, \texttt{filePath}, [\texttt{offset}] & Takes group read lock; replies with \texttt{transferId}, \texttt{fileSize}, \texttt{sha256}, \texttt{offset} \\
+\texttt{Type 0x01 Stream} & Server $\to$ Client & \texttt{UUID}, \texttt{offset}, \texttt{chunkLen}, \texttt{rawBytes} & Streams from \texttt{offset} (default 0); releases lock after last write or failure \\
 \bottomrule
 \end{tabularx}
 \par\smallskip
@@ -766,7 +766,7 @@ Directly resolves the challenge of broken TCP connections leaving partial ghost 
         \setlength{\itemsep}{0.5pt}
         \item Type 0x01 chunk streaming (32 KiB) \& \texttt{.tmp} staging.
         \item Streaming SHA-256 verification and file commit.
-        \item Timeout and disconnect cleanup; restart failed transfers.
+        \item Timeout and disconnect cleanup; download resume via offset.
     \end{itemize}
     \item \textbf{Phase 5: JavaFX GUI \& QA (W9--10)}:
     \begin{itemize}
@@ -805,7 +805,7 @@ Directly resolves the challenge of broken TCP connections leaving partial ghost 
 \begin{itemize}
     \setlength{\itemsep}{2.5pt}
     \item Is one lock per group sufficient for the first version?
-    \item Should interrupted transfers restart in v1, or is resume required?
+    \item Should interrupted uploads also support resume later (downloads already resume by offset)?
     \item Next: revise the protocol based on feedback, then test split frames, forbidden actions, and interrupted transfers.
 \end{itemize}
 \end{block}

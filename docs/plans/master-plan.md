@@ -210,18 +210,19 @@ Each slice builds vertically from **Client TUI $\to$ Wire Codec + TX/RX Logging 
 
 ---
 
-### Slice 5 (UC6): Streamed Download & Concurrency Conflict Arbitration
-- **Goal**: Stream files from server to client using `Type 0x01` frames under a shared group ReadLock, verify integrity on client, and demonstrate `LOCK_CONFLICT` with concurrent writes.
+### Slice 5 (UC6): Streamed Download (with Resume) & Concurrency Conflict Arbitration
+- **Goal**: Stream files from server to client using `Type 0x01` frames under a shared group ReadLock (supporting resume from a partial `.part` offset), verify integrity on client, and demonstrate `LOCK_CONFLICT` with concurrent writes.
 - **Commands**: `FILE_DOWNLOAD_INIT`, `Type 0x01` Stream (Server $\to$ Client).
 - **Key `.tex` Rules (Slides 11, 14, 17)**:
-  - `FILE_DOWNLOAD_INIT` checks membership, acquires **group shared ReadLock**, replies with `transferId`, `fileSize`, `sha256`, and immediately streams `Type 0x01` chunks (32 KiB) from `offset = 0` to EOF.
+  - `FILE_DOWNLOAD_INIT` (`groupId`, `filePath`, optional `offset` defaulting to `0`) checks membership, validates `0 <= offset <= fileSize` (`INVALID_OFFSET` otherwise), acquires **group shared ReadLock**, replies with `transferId`, `fileSize`, `sha256`, `offset`, and immediately streams `Type 0x01` chunks (`32 KiB`) from `offset` to EOF (0 chunks if `offset == fileSize`).
   - Server releases ReadLock immediately after the last chunk write completes or on socket failure.
-  - Client writes to local `.part` file, computes SHA-256 + total bytes, and saves final file only when verified (no application ACK sent, per Slide 11).
+  - Client retains partial `.part` files on disconnect; on resume (`offset = Files.size(partPath)`), hashes existing bytes `0..offset` from `.part`, appends incoming `Type 0x01` chunks while updating SHA-256, and renames `.part` to the final file only when total bytes and full-file `sha256` verify (deleting `.part` to restart from `0` if `offset > fileSize` or `HASH_MISMATCH`, no application ACK sent per Slide 11).
   - **Concurrency Arbitration (Slide 17)**: While a ReadLock is held by a downloading client, a write command (`DIR_CREATE` / Slice 6 `DIR_DELETE` / `FILE_DELETE` / `FILE_RENAME` / `DIR_RENAME`) using `writeLock.tryLock()` immediately fails with `LOCK_CONFLICT`.
 - **TUI UX**:
-  - Client TUI download prompt (`remoteFilePath`, `localSaveDir`), progress bar, SHA-256 verification status (`VERIFIED OK`).
+  - Client TUI download prompt (`remoteFilePath`, `localSaveDir`, auto-detect or confirm resuming existing `.part` file), progress bar, SHA-256 verification status (`VERIFIED OK`).
 - **Verification**:
   - Two clients download simultaneously (both succeed concurrently via shared ReadLock).
+  - Interrupted download leaves `.part`; resuming from non-zero `offset` completes and passes full-file SHA-256 verification.
   - Downloaded file SHA-256 matches original byte-for-byte.
 
 ---

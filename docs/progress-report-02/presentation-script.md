@@ -261,7 +261,7 @@
 > - The client then streams successive Type 0x01 binary chunks across the socket while computing a rolling SHA-256 digest.  
 > - Once all bytes are sent, the client issues `FILE_UPLOAD_FINISH` with the final SHA-256 hash. The server verifies the complete SHA-256 hash and atomically moves the file into the active group repository.  
 > - If an upload is aborted or interrupted, `FILE_UPLOAD_ABORT` cleans up the temporary file immediately.  
-> - Downloads operate symmetrically: `FILE_DOWNLOAD_INIT` acquires a shared ReadLock on the file, the server streams Type 0x01 chunks back to the client, and `FILE_DOWNLOAD_ACK` releases the lock."*
+> - Downloads support resume: `FILE_DOWNLOAD_INIT` accepts an optional starting `offset` (defaulting to `0`), acquires a shared ReadLock on the file, and replies with `transferId`, `fileSize`, `sha256`, and `offset`. The server streams Type 0x01 chunks from that offset and releases the lock as soon as streaming finishes or fails, while the client verifies the full-file SHA-256 before saving."*
 
 > **[Transition]**  
 > *"I will now hand over to Minh to present our state machines, concurrency control, and interaction sequences."*
