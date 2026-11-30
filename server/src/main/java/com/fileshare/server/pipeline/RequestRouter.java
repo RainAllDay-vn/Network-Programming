@@ -51,7 +51,11 @@ public final class RequestRouter {
             "FILE_UPLOAD_INIT",
             "FILE_UPLOAD_FINISH",
             "FILE_UPLOAD_ABORT",
-            "FILE_DOWNLOAD_INIT");
+            "FILE_DOWNLOAD_INIT",
+            "FILE_RENAME",
+            "DIR_RENAME",
+            "FILE_DELETE",
+            "DIR_DELETE");
 
     private final UserStore userStore;
     private final GroupStore groupStore;
@@ -152,6 +156,10 @@ public final class RequestRouter {
             case "FILE_UPLOAD_FINISH" -> handleUploadFinish(session, reqId, request.payload());
             case "FILE_UPLOAD_ABORT" -> RouteResult.replyOnly(handleUploadAbort(session, reqId, request.payload()));
             case "FILE_DOWNLOAD_INIT" -> handleDownloadInit(session, reqId, request.payload());
+            case "FILE_RENAME" -> handleAdminRename(session, reqId, "FILE_RENAME", request.payload(), false, "GROUP_FILE_RENAMED");
+            case "DIR_RENAME" -> handleAdminRename(session, reqId, "DIR_RENAME", request.payload(), true, "GROUP_DIR_RENAMED");
+            case "FILE_DELETE" -> handleFileDelete(session, reqId, request.payload());
+            case "DIR_DELETE" -> handleDirDelete(session, reqId, request.payload());
             default -> RouteResult.replyOnly(
                     Envelope.error(reqId, cmd, "UNKNOWN_COMMAND", "Unsupported command: " + cmd));
         };
@@ -697,6 +705,150 @@ public final class RequestRouter {
                     prep);
         } catch (FileMetadataStore.FileStoreException e) {
             return RouteResult.replyOnly(Envelope.error(reqId, "FILE_DOWNLOAD_INIT", e.errorCode(), e.getMessage()));
+        }
+    }
+
+    private RouteResult handleAdminRename(
+            ClientSession session,
+            String reqId,
+            String cmd,
+            JsonNode payload,
+            boolean isDir,
+            String eventName) {
+        String pathField = isDir ? "path" : "filePath";
+        Long groupId = readPositiveLongField(payload, "groupId");
+        String targetPath = readTextField(payload, pathField);
+        String newName = readTextField(payload, "newName");
+        if (groupId == null || targetPath == null || newName == null) {
+            return RouteResult.replyOnly(Envelope.error(
+                    reqId, cmd, "BAD_REQUEST", cmd + " requires 'groupId', '" + pathField + "', and 'newName'."));
+        }
+
+        Optional<Envelope> denied = rbacGuard.requireGroupAdmin(session, groupStore, reqId, cmd, groupId);
+        if (denied.isPresent()) {
+            return RouteResult.replyOnly(denied.get());
+        }
+
+        Optional<GroupLockManager.LockLease> writeLock = lockManager.tryWriteLock(groupId);
+        if (writeLock.isEmpty()) {
+            return RouteResult.replyOnly(Envelope.error(
+                    reqId, cmd, "LOCK_CONFLICT", "Group is busy with another active operation."));
+        }
+
+        try (GroupLockManager.LockLease ignored = writeLock.get()) {
+            FileMetadataStore.RenameResult res = isDir
+                    ? fileMetadataStore.renameDirectory(groupId, targetPath, newName)
+                    : fileMetadataStore.renameFile(groupId, targetPath, newName);
+
+            ObjectNode resp = JsonCodec.newObject();
+            resp.put("groupId", groupId);
+            resp.put("oldPath", res.oldPath());
+            resp.put("newPath", res.newPath());
+            resp.put("modified", res.modifiedAt());
+
+            ObjectNode eventPayload = JsonCodec.newObject();
+            eventPayload.put("groupId", groupId);
+            eventPayload.put("oldPath", res.oldPath());
+            eventPayload.put("newPath", res.newPath());
+            eventPayload.put("byUser", session.username());
+
+            Envelope push = Envelope.event(eventName, eventPayload);
+            return new RouteResult(Envelope.ok(reqId, cmd, resp), broadcastToOtherMembers(groupId, session.userId(), push));
+        } catch (FileMetadataStore.FileStoreException e) {
+            return RouteResult.replyOnly(Envelope.error(reqId, cmd, e.errorCode(), e.getMessage()));
+        }
+    }
+
+    private RouteResult handleFileDelete(ClientSession session, String reqId, JsonNode payload) {
+        Long groupId = readPositiveLongField(payload, "groupId");
+        String filePath = readTextField(payload, "filePath");
+        if (groupId == null || filePath == null) {
+            return RouteResult.replyOnly(Envelope.error(
+                    reqId, "FILE_DELETE", "BAD_REQUEST", "FILE_DELETE requires 'groupId' and 'filePath'."));
+        }
+
+        Optional<Envelope> denied = rbacGuard.requireGroupAdmin(session, groupStore, reqId, "FILE_DELETE", groupId);
+        if (denied.isPresent()) {
+            return RouteResult.replyOnly(denied.get());
+        }
+
+        Optional<GroupLockManager.LockLease> writeLock = lockManager.tryWriteLock(groupId);
+        if (writeLock.isEmpty()) {
+            return RouteResult.replyOnly(Envelope.error(
+                    reqId, "FILE_DELETE", "LOCK_CONFLICT", "Group is busy with another active operation."));
+        }
+
+        try (GroupLockManager.LockLease ignored = writeLock.get()) {
+            FileMetadataStore.DeleteResult res = fileMetadataStore.deleteFile(groupId, filePath);
+
+            ObjectNode resp = JsonCodec.newObject();
+            resp.put("groupId", groupId);
+            resp.put("path", res.deletedPath());
+            resp.put("deleted", true);
+
+            ObjectNode eventPayload = JsonCodec.newObject();
+            eventPayload.put("groupId", groupId);
+            eventPayload.put("path", res.deletedPath());
+            eventPayload.put("byUser", session.username());
+
+            Envelope push = Envelope.event("GROUP_FILE_DELETED", eventPayload);
+            return new RouteResult(
+                    Envelope.ok(reqId, "FILE_DELETE", resp),
+                    broadcastToOtherMembers(groupId, session.userId(), push));
+        } catch (FileMetadataStore.FileStoreException e) {
+            return RouteResult.replyOnly(Envelope.error(reqId, "FILE_DELETE", e.errorCode(), e.getMessage()));
+        }
+    }
+
+    private RouteResult handleDirDelete(ClientSession session, String reqId, JsonNode payload) {
+        Long groupId = readPositiveLongField(payload, "groupId");
+        String path = readTextField(payload, "path");
+        if (groupId == null || path == null) {
+            return RouteResult.replyOnly(Envelope.error(
+                    reqId, "DIR_DELETE", "BAD_REQUEST", "DIR_DELETE requires 'groupId' and 'path'."));
+        }
+
+        boolean recursive = false;
+        if (payload != null && payload.has("recursive") && !payload.get("recursive").isNull()) {
+            if (!payload.get("recursive").isBoolean()) {
+                return RouteResult.replyOnly(Envelope.error(
+                        reqId, "DIR_DELETE", "BAD_REQUEST", "'recursive' must be a boolean."));
+            }
+            recursive = payload.get("recursive").asBoolean();
+        }
+
+        Optional<Envelope> denied = rbacGuard.requireGroupAdmin(session, groupStore, reqId, "DIR_DELETE", groupId);
+        if (denied.isPresent()) {
+            return RouteResult.replyOnly(denied.get());
+        }
+
+        Optional<GroupLockManager.LockLease> writeLock = lockManager.tryWriteLock(groupId);
+        if (writeLock.isEmpty()) {
+            return RouteResult.replyOnly(Envelope.error(
+                    reqId, "DIR_DELETE", "LOCK_CONFLICT", "Group is busy with another active operation."));
+        }
+
+        try (GroupLockManager.LockLease ignored = writeLock.get()) {
+            FileMetadataStore.DeleteResult res = fileMetadataStore.deleteDirectory(groupId, path, recursive);
+
+            ObjectNode resp = JsonCodec.newObject();
+            resp.put("groupId", groupId);
+            resp.put("path", res.deletedPath());
+            resp.put("deleted", true);
+            resp.put("removedEntries", res.removedEntries());
+
+            ObjectNode eventPayload = JsonCodec.newObject();
+            eventPayload.put("groupId", groupId);
+            eventPayload.put("path", res.deletedPath());
+            eventPayload.put("recursive", recursive);
+            eventPayload.put("byUser", session.username());
+
+            Envelope push = Envelope.event("GROUP_DIR_DELETED", eventPayload);
+            return new RouteResult(
+                    Envelope.ok(reqId, "DIR_DELETE", resp),
+                    broadcastToOtherMembers(groupId, session.userId(), push));
+        } catch (FileMetadataStore.FileStoreException e) {
+            return RouteResult.replyOnly(Envelope.error(reqId, "DIR_DELETE", e.errorCode(), e.getMessage()));
         }
     }
 

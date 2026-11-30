@@ -29,7 +29,11 @@ public final class RbacGuard {
             "FILE_UPLOAD_INIT",
             "FILE_UPLOAD_FINISH",
             "FILE_UPLOAD_ABORT",
-            "FILE_DOWNLOAD_INIT");
+            "FILE_DOWNLOAD_INIT",
+            "FILE_RENAME",
+            "DIR_RENAME",
+            "FILE_DELETE",
+            "DIR_DELETE");
 
     /**
      * Checks whether the session is permitted to invoke a known command.
@@ -85,6 +89,29 @@ public final class RbacGuard {
                     cmd,
                     "FORBIDDEN_NOT_MEMBER",
                     "Only approved members of group " + groupId + " can perform " + cmd + "."));
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * Verifies group existence and Group Admin role (Slide 3 & Slide 8).
+     */
+    public Optional<Envelope> requireGroupAdmin(
+            ClientSession session,
+            GroupStore groupStore,
+            String reqId,
+            String cmd,
+            long groupId) {
+        if (groupStore.findGroup(groupId).isEmpty()) {
+            return Optional.of(Envelope.error(reqId, cmd, "NOT_FOUND", "Group not found: " + groupId));
+        }
+        Optional<GroupRole> role = groupStore.getRole(groupId, session.userId());
+        if (role.isEmpty() || role.get() != GroupRole.ADMIN) {
+            return Optional.of(Envelope.error(
+                    reqId,
+                    cmd,
+                    "FORBIDDEN_NOT_ADMIN",
+                    "Only Group Admin can perform " + cmd + "."));
         }
         return Optional.empty();
     }
