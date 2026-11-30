@@ -197,9 +197,9 @@ Each slice builds vertically from **Client TUI $\to$ Wire Codec + TX/RX Logging 
 - **Server Push Event**: `GROUP_FILE_ADDED` broadcast to online members of the group upon commit (Slide 8).
 - **Key `.tex` Rules (Slides 11, 13, 16)**:
   - Upload is **new items only; no overwrite** (Slide 3: reject if target path already exists).
-  - `FILE_UPLOAD_INIT` allocates `/storage/.tmp/.upload_{transferId}.tmp`, enforces **1 active transfer per connection** (`v1`), returns `transferId`, `chunkSize: 32768`, `nextOffset: 0`.
-  - Each `Type 0x01` chunk validates: active transfer ownership, `offset == nextOffset`, `1 <= chunkLen <= 32768`, `nextOffset + chunkLen <= declaredFileSize`. Server appends bytes and updates streaming `MessageDigest("SHA-256")`.
-  - `FILE_UPLOAD_FINISH` verifies `receivedBytes == fileSize` and `computedSha256.equals(declaredSha256)`. Then under **group write lock**, rechecks permissions and destination absence, performs atomic move (`Files.move(..., ATOMIC_MOVE)`) into `/storage/groups/{groupId}/...`, persists file metadata, and broadcasts `GROUP_FILE_ADDED`.
+  - `FILE_UPLOAD_INIT` (`groupId`, `path`, `fileSize`) allocates `/storage/.tmp/.upload_{transferId}.tmp`, enforces **1 active transfer per connection** (`v1`), returns `transferId`, `chunkSize: 32768`, `nextOffset: 0` (no upfront hash required).
+  - Each `Type 0x01` chunk validates: active transfer ownership, `offset == nextOffset`, `1 <= chunkLen <= 32768`, `nextOffset + chunkLen <= declaredFileSize`. Client computes rolling SHA-256 while reading/streaming chunks; server appends bytes and updates its streaming `MessageDigest("SHA-256")`.
+  - `FILE_UPLOAD_FINISH` (`transferId`, `sha256`) sends the client's final SHA-256 once after all chunks are transmitted; server verifies `receivedBytes == fileSize` and `computedSha256.equals(sha256)`. Then under **group write lock**, rechecks permissions and destination absence, performs atomic move (`Files.move(..., ATOMIC_MOVE)`) into `/storage/groups/{groupId}/...`, persists file metadata, and broadcasts `GROUP_FILE_ADDED`.
   - `FILE_UPLOAD_ABORT`, verification failure, stalled transfer timeout, or **socket disconnect** transitions to `ABORTED` and deletes the `.tmp` file immediately.
 - **TUI UX**:
   - Client TUI upload prompt (local file path $\to$ remote group path), live progress bar (`[####------] 40%`), plus TX/RX summary for init, each `0x01` chunk, and finish.

@@ -257,9 +257,9 @@
 
 > **[Spoken Script]**  
 > *"Slide 11 shows how uploads and downloads are managed across both frame types:  
-> - Uploading begins with a Type 0x00 `FILE_UPLOAD_INIT` request specifying the file path, total size, and target SHA-256 hash. The server validates quota and creates a hidden temporary staging file.  
-> - The client then streams successive Type 0x01 binary chunks across the socket.  
-> - Once all bytes are sent, the client issues `FILE_UPLOAD_FINISH`. The server verifies the complete SHA-256 hash and atomically moves the file into the active group repository.  
+> - Uploading begins with a Type 0x00 `FILE_UPLOAD_INIT` request specifying the file path and total size. The server validates quota and creates a hidden temporary staging file.  
+> - The client then streams successive Type 0x01 binary chunks across the socket while computing a rolling SHA-256 digest.  
+> - Once all bytes are sent, the client issues `FILE_UPLOAD_FINISH` with the final SHA-256 hash. The server verifies the complete SHA-256 hash and atomically moves the file into the active group repository.  
 > - If an upload is aborted or interrupted, `FILE_UPLOAD_ABORT` cleans up the temporary file immediately.  
 > - Downloads operate symmetrically: `FILE_DOWNLOAD_INIT` acquires a shared ReadLock on the file, the server streams Type 0x01 chunks back to the client, and `FILE_DOWNLOAD_ACK` releases the lock."*
 
@@ -303,7 +303,7 @@
 > Slide 13 presents our architectural solution:  
 > - When `UPLOAD_INIT` is received, the server does **not** write to the destination directory. Instead, it enters `UPLOAD STAGING`, allocating a temporary staging file under `/storage/.tmp/.upload_{UUID}.tmp`.  
 > - As Type 0x01 frames arrive in `RECEIVING CHUNKS`, the server verifies sequential offsets and computes a rolling SHA-256 digest on the fly.  
-> - Once all bytes arrive, it enters `VERIFY INTEGRITY`, comparing the computed digest against the client's declared hash.  
+> - Once all bytes arrive and the client sends the final SHA-256 hash in `FILE_UPLOAD_FINISH`, it enters `VERIFY INTEGRITY`, comparing the server's computed digest against the client's final hash.  
 > - Only if the checksum matches 100% does the server transition to `COMMITTED`, performing an **atomic filesystem rename** from `.tmp` into the active group folder and registering the metadata in SQLite.  
 > - If an error occurs—such as disk full, socket disconnection, or a checksum mismatch—the system branches immediately to `ROLLBACK & ABORT`. The temporary staging file is deleted immediately.  
 >  
@@ -364,11 +364,11 @@
 
 > **[Spoken Script]**  
 > *"Slide 16 details the full upload pipeline:  
-> 1. The client sends a Type 0 `UPLOAD_INIT` frame with file size and hash.  
+> 1. The client sends a Type 0 `UPLOAD_INIT` frame with the target path and file size.  
 > 2. The server prepares a temporary file `.upload_UUID.tmp` and replies with `ok`, granting an upload session token and chunk size.  
-> 3. The client streams Type 1 binary frames: Chunk 0 at offset 0, Chunk 1, and so on. The server appends bytes and updates its rolling SHA-256 digest.  
-> 4. When streaming finishes, the client sends a Type 0 `UPLOAD_FINISH` frame.  
-> 5. The server verifies the final digest against the declared hash, atomically renames the temporary file into the group repository, and acknowledges success.  
+> 3. The client streams Type 1 binary frames: Chunk 0 at offset 0, Chunk 1, and so on, while both client and server update their rolling SHA-256 digests.  
+> 4. When streaming finishes, the client sends a Type 0 `UPLOAD_FINISH` frame carrying the final SHA-256 hash.  
+> 5. The server verifies the final digest against the client's hash, atomically renames the temporary file into the group repository, and acknowledges success.  
 >  
 > Notice that binary chunk streaming happens with zero base64 overhead, and disk commitment is strictly atomic."*
 

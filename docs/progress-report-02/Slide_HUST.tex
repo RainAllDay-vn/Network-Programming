@@ -355,7 +355,7 @@ Carries file bytes directly, avoiding Base64 encoding.
   "cmd": "FILE_UPLOAD_INIT",
   "payload": {
     "groupId": 4, "path": "/reports/final.pdf",
-    "fileSize": 1048576, "sha256": "e3b0c442..."
+    "fileSize": 1048576
   }
 }
 \end{verbatim}
@@ -483,9 +483,9 @@ Carries file bytes directly, avoiding Base64 encoding.
 \toprule
 \textbf{Command} & \textbf{Caller Role} & \textbf{Key Request Parameters} & \textbf{Key Response / Protocol Behavior} \\
 \midrule
-\texttt{FILE\_UPLOAD\_INIT} & Member / Admin & \texttt{groupId}, \texttt{path}, \texttt{fileSize}, \texttt{sha256} & Allocates \texttt{.tmp} file; returns \texttt{transferId}, \texttt{chunkSize} \\
+\texttt{FILE\_UPLOAD\_INIT} & Member / Admin & \texttt{groupId}, \texttt{path}, \texttt{fileSize} & Allocates \texttt{.tmp} file; returns \texttt{transferId}, \texttt{chunkSize} \\
 \texttt{Type 0x01 Chunk} & Member / Admin & \texttt{UUID}, \texttt{offset}, \texttt{chunkLen}, \texttt{rawBytes} & Ingests binary chunk; advances staging offset \\
-\texttt{FILE\_UPLOAD\_FINISH} & Member / Admin & \texttt{transferId} & Verifies size and hash; commits file and metadata before success \\
+\texttt{FILE\_UPLOAD\_FINISH} & Member / Admin & \texttt{transferId}, \texttt{sha256} & Verifies size and final hash; commits file and metadata before success \\
 \texttt{FILE\_UPLOAD\_ABORT} & Member / Admin & \texttt{transferId} & Discards staging file and ends transfer \\
 \midrule
 \texttt{FILE\_DOWNLOAD\_INIT} & Member / Admin & \texttt{groupId}, \texttt{filePath} & Takes group read lock; replies with \texttt{transferId}, \texttt{fileSize}, \texttt{sha256} \\
@@ -694,7 +694,7 @@ Directly resolves the challenge of broken TCP connections leaving partial ghost 
 \draw[binmsg] ($(demux)+(0,-2.55)$) -- node[above=1pt] {Append bytes; update hash} ($(stg)+(0,-2.55)$);
 \draw[binmsg] ($(client)+(0,-3.00)$) -- node[above=1pt] {\texttt{Type 0x01: offset=32768, ...}} ($(demux)+(0,-3.00)$);
 
-\draw[msg] ($(client)+(0,-3.45)$) -- node[above=1pt] {\texttt{FILE\_UPLOAD\_FINISH(transferId)}} ($(demux)+(0,-3.45)$);
+\draw[msg] ($(client)+(0,-3.45)$) -- node[above=1pt] {\texttt{FILE\_UPLOAD\_FINISH(transferId, sha256)}} ($(demux)+(0,-3.45)$);
 \draw[msg] ($(demux)+(0,-3.90)$) -- node[above=1pt] {Verify size and hash, then commit file and metadata} ($(repo)+(0,-3.90)$);
 \draw[msg] ($(demux)+(0,-4.35)$) -- node[above=1pt] {\texttt{RESPONSE: ok}} ($(client)+(0,-4.35)$);
 \end{tikzpicture}
