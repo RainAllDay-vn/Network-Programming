@@ -2,8 +2,8 @@ package com.fileshare.server;
 
 import com.fileshare.server.net.SessionRegistry;
 import com.fileshare.server.net.TcpServer;
-import com.fileshare.server.net.WireLogger;
 import com.fileshare.server.pipeline.RequestRouter;
+import com.fileshare.server.tui.ServerTui;
 
 import java.io.IOException;
 import java.util.concurrent.CountDownLatch;
@@ -26,21 +26,14 @@ public final class ServerMain {
         TcpServer server = new TcpServer(port, registry, router);
         server.start();
 
-        synchronized (WireLogger.CONSOLE_LOCK) {
-            System.out.println("============================================================");
-            System.out.println(" File Sharing Server started on port " + server.actualPort());
-            System.out.println(" Protocol: v1 LTV Framing over TCP | Press Ctrl+C to stop");
-            System.out.println("============================================================");
-            System.out.flush();
-        }
-
-        CountDownLatch shutdownLatch = new CountDownLatch(1);
+        CountDownLatch stopLatch = new CountDownLatch(1);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             server.close();
-            shutdownLatch.countDown();
+            stopLatch.countDown();
         }, "server-shutdown"));
 
-        shutdownLatch.await();
+        ServerTui tui = new ServerTui(server, stopLatch);
+        tui.run();
     }
 
     static int parsePort(String[] args) {

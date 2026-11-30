@@ -5,6 +5,7 @@ import com.fileshare.client.net.Envelope;
 import com.fileshare.client.net.JsonCodec;
 import com.fileshare.client.net.ServerConnection;
 import com.fileshare.client.net.WireLogger;
+import com.fileshare.client.tui.ClientTui;
 
 import java.io.IOException;
 
@@ -22,26 +23,35 @@ public final class ClientMain {
     public static void main(String[] args) throws IOException {
         String host = DEFAULT_HOST;
         int port = DEFAULT_PORT;
+        boolean oneShotPing = false;
 
         for (int i = 0; i < args.length; i++) {
             if ("--host".equals(args[i]) && i + 1 < args.length) {
                 host = args[++i];
             } else if ("--port".equals(args[i]) && i + 1 < args.length) {
                 port = Integer.parseInt(args[++i]);
+            } else if ("--ping".equals(args[i])) {
+                oneShotPing = true;
             }
         }
 
         try (ServerConnection connection = new ServerConnection()) {
-            connection.connect(host, port);
-            ObjectNode payload = JsonCodec.newObject();
-            payload.put("timestamp", System.currentTimeMillis());
-            Envelope response = connection.sendRequest("HEARTBEAT_PING", payload);
+            if (oneShotPing) {
+                connection.connect(host, port);
+                ObjectNode payload = JsonCodec.newObject();
+                payload.put("timestamp", System.currentTimeMillis());
+                Envelope response = connection.sendRequest("HEARTBEAT_PING", payload);
 
-            synchronized (WireLogger.CONSOLE_LOCK) {
-                System.out.println("[CLIENT] HEARTBEAT_PING ok=" + response.isOk()
-                        + " payload=" + response.payload());
-                System.out.flush();
+                synchronized (WireLogger.CONSOLE_LOCK) {
+                    System.out.println("[CLIENT] HEARTBEAT_PING ok=" + response.isOk()
+                            + " payload=" + response.payload());
+                    System.out.flush();
+                }
+                return;
             }
+
+            ClientTui tui = new ClientTui(connection, host, port);
+            tui.run();
         }
     }
 }
