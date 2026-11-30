@@ -52,7 +52,7 @@ Update [FileMetadataStore.java](file:///home/ubuntu/Workspace/Personal%20Project
 ---
 
 ## Deliverable Checklist for Slice 6
-- [ ] `FileMetadataStore` rename/delete methods with descendant metadata sync
-- [ ] `RbacGuard.requireGroupAdmin` + `RequestRouter` handlers & push events for UC8
-- [ ] `ClientTui` admin rename/delete commands & notification rendering
-- [ ] Passing `Slice0`–`Slice6` verification suites and live 2-process TUI demo
+- [x] `FileMetadataStore` rename/delete methods with descendant metadata sync
+- [x] `RbacGuard.requireGroupAdmin` + `RequestRouter` handlers & push events for UC8
+- [x] `ClientTui` admin rename/delete commands & notification rendering
+- [x] Passing `Slice0`–`Slice6` verification suites and live 2-process TUI demo

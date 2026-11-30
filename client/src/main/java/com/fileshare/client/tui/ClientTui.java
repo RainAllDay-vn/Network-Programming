@@ -108,6 +108,10 @@ public final class ClientTui {
                 case "19", "info" -> handleFileInfo(parts);
                 case "20", "upload" -> handleUpload(parts);
                 case "21", "download" -> handleDownload(parts);
+                case "22", "frename" -> handleAdminRename(parts, false);
+                case "23", "drename" -> handleAdminRename(parts, true);
+                case "24", "fdelete" -> handleFileDelete(parts);
+                case "25", "ddelete" -> handleDirDelete(parts);
                 case "help", "h", "?" -> printMenu();
                 case "0", "quit", "exit", "q" -> {
                     if (connection.isConnected()) {
@@ -152,6 +156,28 @@ public final class ClientTui {
                     p.path("groupId").asLong(),
                     p.path("path").asText(),
                     p.path("size").asLong(),
+                    p.path("byUser").asText()));
+            case "GROUP_FILE_RENAMED" -> printLine(String.format(
+                    "[NOTIFICATION] Group #%d file renamed '%s' -> '%s' by %s.",
+                    p.path("groupId").asLong(),
+                    p.path("oldPath").asText(),
+                    p.path("newPath").asText(),
+                    p.path("byUser").asText()));
+            case "GROUP_DIR_RENAMED" -> printLine(String.format(
+                    "[NOTIFICATION] Group #%d folder renamed '%s' -> '%s' by %s.",
+                    p.path("groupId").asLong(),
+                    p.path("oldPath").asText(),
+                    p.path("newPath").asText(),
+                    p.path("byUser").asText()));
+            case "GROUP_FILE_DELETED" -> printLine(String.format(
+                    "[NOTIFICATION] Group #%d file '%s' deleted by %s.",
+                    p.path("groupId").asLong(),
+                    p.path("path").asText(),
+                    p.path("byUser").asText()));
+            case "GROUP_DIR_DELETED" -> printLine(String.format(
+                    "[NOTIFICATION] Group #%d folder '%s' deleted by %s.",
+                    p.path("groupId").asLong(),
+                    p.path("path").asText(),
                     p.path("byUser").asText()));
             default -> printLine("[EVENT <-] " + eventName + " payload=" + p);
         }
@@ -748,6 +774,106 @@ public final class ClientTui {
         }
     }
 
+    private void handleAdminRename(String[] parts, boolean isDir) throws IOException {
+        if (!requireActiveGroup()) {
+            return;
+        }
+        String label = isDir ? "folder" : "file";
+        String rawPath;
+        String newName;
+        if (parts.length >= 3) {
+            rawPath = parts[1];
+            newName = parts[2];
+        } else {
+            rawPath = promptInput("Target " + label + " path: ");
+            if (rawPath == null || rawPath.isBlank()) {
+                return;
+            }
+            newName = promptInput("New " + label + " name: ");
+            if (newName == null || newName.isBlank()) {
+                return;
+            }
+        }
+
+        String resolved = resolveClientPath(rawPath.trim(), false);
+        String cmd = isDir ? "DIR_RENAME" : "FILE_RENAME";
+        ObjectNode payload = JsonCodec.newObject();
+        payload.put("groupId", clientState.activeGroupId());
+        payload.put(isDir ? "path" : "filePath", resolved);
+        payload.put("newName", newName.trim());
+
+        Envelope resp = sendAndPrint(cmd, payload);
+        if (isDir && resp != null && resp.isOk() && resp.payload() != null) {
+            String oldPath = resp.payload().path("oldPath").asText("");
+            String updatedPath = resp.payload().path("newPath").asText("");
+            String cur = clientState.currentDirPath();
+            if (cur.equals(oldPath)) {
+                clientState.setCurrentDirPath(updatedPath);
+            } else if (cur.startsWith(oldPath + "/")) {
+                clientState.setCurrentDirPath(updatedPath + cur.substring(oldPath.length()));
+            }
+        }
+    }
+
+    private void handleFileDelete(String[] parts) throws IOException {
+        if (!requireActiveGroup()) {
+            return;
+        }
+        String rawPath;
+        if (parts.length >= 2) {
+            rawPath = parts[1];
+        } else {
+            rawPath = promptInput("File path to delete: ");
+            if (rawPath == null || rawPath.isBlank()) {
+                return;
+            }
+        }
+        ObjectNode payload = JsonCodec.newObject();
+        payload.put("groupId", clientState.activeGroupId());
+        payload.put("filePath", resolveClientPath(rawPath.trim(), false));
+        sendAndPrint("FILE_DELETE", payload);
+    }
+
+    private void handleDirDelete(String[] parts) throws IOException {
+        if (!requireActiveGroup()) {
+            return;
+        }
+        String rawPath;
+        boolean recursive = false;
+        if (parts.length >= 2) {
+            rawPath = parts[1];
+            if (parts.length >= 3) {
+                recursive = Boolean.parseBoolean(parts[2]);
+            }
+        } else {
+            rawPath = promptInput("Folder path to delete: ");
+            if (rawPath == null || rawPath.isBlank()) {
+                return;
+            }
+            String recInput = promptInput("Recursive delete? [true/false, default false]: ");
+            if (recInput == null) {
+                return;
+            }
+            if (!recInput.isBlank()) {
+                recursive = Boolean.parseBoolean(recInput.trim());
+            }
+        }
+
+        String resolved = resolveClientPath(rawPath.trim(), false);
+        ObjectNode payload = JsonCodec.newObject();
+        payload.put("groupId", clientState.activeGroupId());
+        payload.put("path", resolved);
+        payload.put("recursive", recursive);
+
+        Envelope resp = sendAndPrint("DIR_DELETE", payload);
+        if (resp != null && resp.isOk()) {
+            String cur = clientState.currentDirPath();
+            if (cur.equals(resolved) || cur.startsWith(resolved + "/")) {
+                clientState.setCurrentDirPath("/");
+            }
+        }
+    }
+
     private static String renderProgressBar(int pct) {
         int filled = Math.max(0, Math.min(10, pct / 10));
         return "[" + "#".repeat(filled) + "-".repeat(10 - filled) + "]";
@@ -941,6 +1067,10 @@ public final class ClientTui {
             System.out.println("  19 | info <filePath>                      - Show file metadata & SHA-256");
             System.out.println("  20 | upload <localPath> [remotePath]      - Upload file via Type 0x01 chunks");
             System.out.println("  21 | download <remotePath> [localPath]    - Download & verify (auto-resumes .part)");
+            System.out.println("  22 | frename <filePath> <newName>       - Rename file (Admin only)");
+            System.out.println("  23 | drename <dirPath> <newName>        - Rename folder (Admin only)");
+            System.out.println("  24 | fdelete <filePath>                 - Delete file (Admin only)");
+            System.out.println("  25 | ddelete <dirPath> [true|false]     - Delete folder (Admin only)");
             System.out.println("  help                                      - Show this menu");
             System.out.println("  0  | quit                                 - Exit client");
             System.out.flush();
