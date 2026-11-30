@@ -10,7 +10,7 @@ This master plan translates the protocol and architecture specification in [Slid
 | :--- | :--- | :--- |
 | **Primitive Java Networking & Concurrency** | Only standard JDK primitives (`java.net.*`, `java.io.*`, `java.nio.*`, `java.util.concurrent.*`, `MessageDigest`) for sockets, LTV framing, locks, hashing, and TUI. **Only exception**: Jackson (`jackson-databind` 2.18.2) for JSON. | Keeps socket I/O (`ServerSocket`/`Socket`), locking (`ReentrantReadWriteLock`), hashing (`MessageDigest`), and concurrency (`ExecutorService`) 100% primitive. |
 | **JSON Serialization / Parsing** | **Jackson** (`com.fasterxml.jackson.core:jackson-databind:2.18.2` via Maven `pom.xml`, already cached locally). | Encodes/decodes exact Type `0x00` Request / Response / Event JSON envelopes and nested payloads. |
-| **Persistence (JSON-Backed Store)** | Pure-Java transactional JSON-backed store (`./storage/db/*.json` via Jackson + atomic `.tmp` + `Files.move(..., ATOMIC_MOVE)`) with in-memory synchronized indexes. | Preserves the exact relational entities (`users`, `groups`, `memberships`, `join_requests`, `files`) and startup reconciliation from Slides 4, 5, and 13 without external JDBC drivers. |
+| **Persistence (CSV-Backed Store)** | Pure-Java transactional CSV-backed store (`./storage/db/*.csv` using a primitive RFC-4180 CSV helper + atomic `.tmp` + `Files.move(..., ATOMIC_MOVE)`) with in-memory synchronized indexes. | Preserves the exact relational entities (`users`, `groups`, `memberships`, `join_requests`, `files`) and startup reconciliation from Slides 4, 5, and 13 without external JDBC drivers. |
 | **Two Modules (`client` & `server`)** | Strictly two runnable modules: `server/` and `client/` (built via Maven multi-module `pom.xml` with independent protocol/frame classes in each module). | Keeps `client` and `server` cleanly separated while managing the Jackson dependency. |
 | **Mandatory TX / RX Wire Tracing** | **Both** Client and Server wrap all socket I/O in a `WireLogger` / `FrameTransport` that prints: <br>1. **Before sending**: `[TX ->] [conn/peer] len=N type=0x00|0x01 ...` <br>2. **Upon receiving**: `[RX <-] [conn/peer] len=N type=0x00|0x01 ...` | Covers every JSON control/event frame (full JSON printed) and every binary `0x01` chunk frame (UUID, offset, chunkLen, and hex preview of first 16 bytes so 32 KiB raw data does not flood the terminal). |
 | **Terminal UI (TUI)** | Pure ANSI/console TUI for both Server (dashboard + live wire log) and Client (workspace state bar + menu/command prompt + live TX/RX & Push Event log). | Designed with thread-safe `System.out` synchronization and line/menu-driven input so TX/RX logs and async `EVENT` frames never corrupt user input. |
@@ -19,7 +19,7 @@ This master plan translates the protocol and architecture specification in [Slid
 > [!NOTE]
 > **Confirmed Architecture Decisions**
 > 1. **JSON Library**: `jackson-databind` (`2.18.2`) via Maven.
-> 2. **Persistence**: JSON-backed atomic file store (`./storage/db/*.json`) with in-memory synchronized indexes.
+> 2. **Persistence**: CSV-backed atomic file store (`./storage/db/*.csv`) with pure-Java RFC-4180 CSV codec and in-memory synchronized indexes.
 > 3. **Transport**: Pure TCP (`java.net.ServerSocket` / `java.net.Socket`) first; optional `javax.net.ssl` TLS wrapper can be layered in later without changing LTV framing.
 > 4. **Module Independence**: `client/` and `server/` each contain their own `LtvFrame`, `LtvCodec`, `JsonCodec`, and `WireLogger` classes so the two modules remain strictly decoupled.
 
@@ -85,7 +85,7 @@ Network-Programming/
 │   │   ├── concurrency/
 │   │   │   └── GroupLockManager.java        # Per-group ReentrantReadWriteLock (tryWriteLock -> LOCK_CONFLICT)
 │   │   ├── storage/
-│   │   │   ├── MetadataStore.java           # Atomic JSON-backed store (users, groups, memberships, joinReqs, files)
+│   │   │   ├── MetadataStore.java           # Atomic CSV-backed store (users, groups, memberships, joinReqs, files)
 │   │   │   └── FileStorageEngine.java       # /storage/groups/{groupId}/ + /storage/.tmp/ staging & SHA-256
 │   │   └── tui/
 │   │       └── ServerTui.java               # Console dashboard: active sessions, locks, live TX/RX logs, admin CLI
