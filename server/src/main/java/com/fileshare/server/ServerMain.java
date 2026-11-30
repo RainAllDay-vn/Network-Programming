@@ -3,6 +3,7 @@ package com.fileshare.server;
 import com.fileshare.server.net.SessionRegistry;
 import com.fileshare.server.net.TcpServer;
 import com.fileshare.server.pipeline.RequestRouter;
+import com.fileshare.server.storage.GroupStore;
 import com.fileshare.server.storage.UserStore;
 import com.fileshare.server.tui.ServerTui;
 
@@ -26,8 +27,9 @@ public final class ServerMain {
         Path storageRoot = parseStorage(args).toAbsolutePath().normalize();
 
         UserStore userStore = new UserStore(storageRoot);
+        GroupStore groupStore = new GroupStore(storageRoot, userStore);
         SessionRegistry registry = new SessionRegistry();
-        RequestRouter router = new RequestRouter(userStore);
+        RequestRouter router = new RequestRouter(userStore, groupStore);
         TcpServer server = new TcpServer(port, registry, router);
         server.start();
 

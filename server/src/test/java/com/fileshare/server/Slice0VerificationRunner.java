@@ -9,6 +9,7 @@ import com.fileshare.server.net.SessionRegistry;
 import com.fileshare.server.net.TcpServer;
 import com.fileshare.server.net.WireLogger;
 import com.fileshare.server.pipeline.RequestRouter;
+import com.fileshare.server.storage.GroupStore;
 import com.fileshare.server.storage.UserStore;
 
 import java.io.ByteArrayOutputStream;
@@ -44,8 +45,9 @@ public final class Slice0VerificationRunner {
 
         Path tempStorage = Files.createTempDirectory("slice0-verify-");
         UserStore userStore = new UserStore(tempStorage);
+        GroupStore groupStore = new GroupStore(tempStorage, userStore);
         SessionRegistry registry = new SessionRegistry();
-        RequestRouter router = new RequestRouter(userStore);
+        RequestRouter router = new RequestRouter(userStore, groupStore);
 
         try (TcpServer server = new TcpServer(0, registry, router)) {
             server.start();

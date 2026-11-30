@@ -11,6 +11,7 @@ import com.fileshare.server.net.SessionRegistry;
 import com.fileshare.server.net.TcpServer;
 import com.fileshare.server.net.WireLogger;
 import com.fileshare.server.pipeline.RequestRouter;
+import com.fileshare.server.storage.GroupStore;
 import com.fileshare.server.storage.UserStore;
 
 import java.io.IOException;
@@ -43,8 +44,9 @@ public final class Slice1VerificationRunner {
 
     private static void runSuite(Path storageDir) throws Exception {
         UserStore userStore = new UserStore(storageDir);
+        GroupStore groupStore = new GroupStore(storageDir, userStore);
         SessionRegistry registry = new SessionRegistry();
-        RequestRouter router = new RequestRouter(userStore);
+        RequestRouter router = new RequestRouter(userStore, groupStore);
 
         try (TcpServer server = new TcpServer(0, registry, router)) {
             server.start();
@@ -174,8 +176,9 @@ public final class Slice1VerificationRunner {
         UserStore reloadedStore = new UserStore(storageDir);
         assertEquals(2, reloadedStore.count(), "Reloaded 2 users from users.csv");
 
+        GroupStore reloadedGroupStore = new GroupStore(storageDir, reloadedStore);
         SessionRegistry registry = new SessionRegistry();
-        RequestRouter router = new RequestRouter(reloadedStore);
+        RequestRouter router = new RequestRouter(reloadedStore, reloadedGroupStore);
         try (TcpServer server = new TcpServer(0, registry, router)) {
             server.start();
             try (Socket s = new Socket("127.0.0.1", server.actualPort())) {

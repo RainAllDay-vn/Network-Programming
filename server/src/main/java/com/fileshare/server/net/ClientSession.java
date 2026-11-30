@@ -124,6 +124,21 @@ public final class ClientSession implements Runnable, AutoCloseable {
         sendFrame(JsonCodec.toFrame(envelope));
     }
 
+    private void dispatchEvents(java.util.List<RequestRouter.OutboundEvent> events) {
+        if (events == null || events.isEmpty()) {
+            return;
+        }
+        for (RequestRouter.OutboundEvent outbound : events) {
+            for (ClientSession target : registry.findByUserId(outbound.targetUserId())) {
+                try {
+                    target.sendEnvelope(outbound.event());
+                } catch (IOException ignored) {
+                    // Target disconnected concurrently; session cleanup handles closure.
+                }
+            }
+        }
+    }
+
     @Override
     public void run() {
         String closeReason = "closed";
@@ -156,8 +171,9 @@ public final class ClientSession implements Runnable, AutoCloseable {
                     throw new ProtocolException("Expected REQUEST from client, got: " + request.kind());
                 }
 
-                Envelope response = router.route(this, request);
-                sendEnvelope(response);
+                RequestRouter.RouteResult result = router.route(this, request);
+                sendEnvelope(result.response());
+                dispatchEvents(result.events());
             }
         } catch (ProtocolException e) {
             closeReason = "protocol error: " + e.getMessage();
