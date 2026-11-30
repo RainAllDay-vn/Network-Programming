@@ -27,7 +27,7 @@ public final class ServerMain {
 
         UserStore userStore = new UserStore(storageRoot);
         SessionRegistry registry = new SessionRegistry();
-        RequestRouter router = new RequestRouter(userStore);
+        RequestRouter router = new RequestRouter(storageRoot, userStore);
         TcpServer server = new TcpServer(port, registry, router);
         server.start();
 
@@ -37,7 +37,7 @@ public final class ServerMain {
             stopLatch.countDown();
         }, "server-shutdown"));
 
-        ServerTui tui = new ServerTui(server, storageRoot, stopLatch);
+        ServerTui tui = new ServerTui(server, storageRoot, router.activity(), stopLatch);
         tui.run();
     }
 

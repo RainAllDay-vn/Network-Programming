@@ -109,6 +109,59 @@ public final class UserStore {
         return Optional.of(record);
     }
 
+    public UserRecord updateFullName(long userId, String rawFullName) throws UserStoreException {
+        String fullName = rawFullName == null ? "" : rawFullName.trim();
+        if (fullName.isEmpty() || fullName.length() > MAX_FULLNAME_LENGTH) {
+            throw new UserStoreException(
+                    "BAD_REQUEST", "fullName must be 1-" + MAX_FULLNAME_LENGTH + " characters.");
+        }
+        synchronized (lock) {
+            UserRecord old = require(userId);
+            return replaceLocked(old, new UserRecord(
+                    userId, old.username(), fullName, old.saltHex(), old.passwordHashHex(), old.createdAt()));
+        }
+    }
+
+    public void changePassword(long userId, String oldPassword, String newPassword) throws UserStoreException {
+        if (newPassword == null || newPassword.length() < MIN_PASSWORD_LENGTH) {
+            throw new UserStoreException(
+                    "BAD_REQUEST", "Password must be at least " + MIN_PASSWORD_LENGTH + " characters.");
+        }
+        synchronized (lock) {
+            UserRecord old = require(userId);
+            if (!PasswordHasher.verify(oldPassword, old.saltHex(), old.passwordHashHex())) {
+                throw new UserStoreException("INVALID_CREDENTIALS", "Old password is wrong.");
+            }
+            String saltHex = PasswordHasher.generateSaltHex();
+            replaceLocked(old, new UserRecord(userId, old.username(), old.fullName(), saltHex,
+                    PasswordHasher.hashPasswordHex(newPassword, saltHex), old.createdAt()));
+        }
+    }
+
+    private UserRecord require(long userId) throws UserStoreException {
+        UserRecord record = byId.get(userId);
+        if (record == null) {
+            throw new UserStoreException("INTERNAL_ERROR", "Account does not exist.");
+        }
+        return record;
+    }
+
+    private UserRecord replaceLocked(UserRecord old, UserRecord updated) throws UserStoreException {
+        index(updated);
+        try {
+            persistLocked();
+        } catch (IOException e) {
+            index(old);
+            throw new UserStoreException("INTERNAL_ERROR", "Failed to persist user account.");
+        }
+        return updated;
+    }
+
+    private void index(UserRecord record) {
+        byId.put(record.userId(), record);
+        byNormalizedUsername.put(normalizeUsername(record.username()), record);
+    }
+
     public Optional<UserRecord> findById(long userId) {
         synchronized (lock) {
             return Optional.ofNullable(byId.get(userId));

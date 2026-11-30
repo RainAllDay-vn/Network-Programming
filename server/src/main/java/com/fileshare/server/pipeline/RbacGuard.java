@@ -7,7 +7,7 @@ import com.fileshare.server.net.Envelope;
 import java.util.Optional;
 
 /**
- * Enforces connection-state and role-based access rules (Slides 3 & 12 of Slide_HUST.tex).
+ * Enforces the connection state required by each command. Group roles are checked by the handlers.
  */
 public final class RbacGuard {
 
@@ -34,7 +34,7 @@ public final class RbacGuard {
                 }
                 yield Optional.empty();
             }
-            case "AUTH_LOGOUT" -> {
+            default -> {
                 if (!session.isAuthenticated()) {
                     yield Optional.of(Envelope.error(
                             reqId,
@@ -44,7 +44,6 @@ public final class RbacGuard {
                 }
                 yield Optional.empty();
             }
-            default -> Optional.empty();
         };
     }
 }

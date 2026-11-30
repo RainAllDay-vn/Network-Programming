@@ -3,6 +3,7 @@ package com.fileshare.server.tui;
 import com.fileshare.server.net.ClientSession;
 import com.fileshare.server.net.TcpServer;
 import com.fileshare.server.net.WireLogger;
+import com.fileshare.server.storage.ActivityLog;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -28,18 +29,26 @@ public final class ServerTui {
 
     private final TcpServer server;
     private final Path storageRoot;
+    private final ActivityLog activity;
     private final BufferedReader reader;
     private final CountDownLatch stopLatch;
 
-    public ServerTui(TcpServer server, Path storageRoot, CountDownLatch stopLatch) {
+    public ServerTui(TcpServer server, Path storageRoot, ActivityLog activity, CountDownLatch stopLatch) {
         this(
                 server,
                 storageRoot,
+                activity,
                 new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)),
                 stopLatch);
     }
 
-    public ServerTui(TcpServer server, Path storageRoot, BufferedReader reader, CountDownLatch stopLatch) {
+    public ServerTui(
+            TcpServer server,
+            Path storageRoot,
+            ActivityLog activity,
+            BufferedReader reader,
+            CountDownLatch stopLatch) {
+        this.activity = Objects.requireNonNull(activity, "activity");
         this.server = Objects.requireNonNull(server, "server");
         this.storageRoot = Objects.requireNonNull(storageRoot, "storageRoot");
         this.reader = Objects.requireNonNull(reader, "reader");
@@ -66,6 +75,7 @@ public final class ServerTui {
 
             switch (cmd.toLowerCase()) {
                 case "sessions", "s" -> printSessions();
+                case "log", "l" -> printActivity();
                 case "help", "h", "?" -> printHelp();
                 case "quit", "exit", "q" -> {
                     printLine("[SERVER TUI] Shutting down server...");
@@ -92,6 +102,7 @@ public final class ServerTui {
         synchronized (WireLogger.CONSOLE_LOCK) {
             System.out.println("Operator Commands:");
             System.out.println("  sessions (s)  - List active client connections");
+            System.out.println("  log (l)       - Show the last 20 activity log entries");
             System.out.println("  help (h, ?)   - Show this command list");
             System.out.println("  quit (q)      - Disconnect all clients and stop server");
             System.out.flush();
@@ -124,6 +135,15 @@ public final class ServerTui {
                 }
             }
             System.out.println("----------------------------------------------------------------------------");
+            System.out.flush();
+        }
+    }
+
+    private void printActivity() throws IOException {
+        List<String> entries = activity.tail(20);
+        synchronized (WireLogger.CONSOLE_LOCK) {
+            System.out.println("Activity log: " + activity.file());
+            entries.forEach(System.out::println);
             System.out.flush();
         }
     }
