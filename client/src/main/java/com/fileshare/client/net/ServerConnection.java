@@ -15,9 +15,11 @@ import java.net.SocketException;
 import java.time.Duration;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -52,6 +54,7 @@ public final class ServerConnection implements AutoCloseable {
     private volatile Consumer<Envelope> eventListener = env -> { };
     private volatile Consumer<LtvFrame> binaryChunkListener = frame -> { };
     private volatile Consumer<String> disconnectListener = reason -> { };
+    private volatile BinaryChunkInbox activeBinaryInbox;
 
     public ConnectionState state() {
         return state;
@@ -90,6 +93,16 @@ public final class ServerConnection implements AutoCloseable {
 
     public void setDisconnectListener(Consumer<String> disconnectListener) {
         this.disconnectListener = Objects.requireNonNull(disconnectListener, "disconnectListener");
+    }
+
+    /**
+     * Opens a dedicated receive queue for incoming Type 0x01 download chunks prior to sending
+     * {@code FILE_DOWNLOAD_INIT}, preventing a race with early server chunks.
+     */
+    public BinaryChunkInbox openBinaryInbox() {
+        BinaryChunkInbox inbox = new BinaryChunkInbox();
+        this.activeBinaryInbox = inbox;
+        return inbox;
     }
 
     public void connect(String host, int port) throws IOException {
@@ -209,6 +222,10 @@ public final class ServerConnection implements AutoCloseable {
                 WireLogger.logRx(peerLabel, frame);
 
                 if (frame.isBinaryChunk()) {
+                    BinaryChunkInbox inbox = this.activeBinaryInbox;
+                    if (inbox != null) {
+                        inbox.pushChunk(frame);
+                    }
                     safeNotify(binaryChunkListener, frame);
                     continue;
                 }
@@ -266,6 +283,10 @@ public final class ServerConnection implements AutoCloseable {
         }
 
         IOException abortEx = new IOException("Connection closed: " + reason);
+        BinaryChunkInbox inbox = this.activeBinaryInbox;
+        if (inbox != null) {
+            inbox.pushClosed(abortEx);
+        }
         for (Map.Entry<String, CompletableFuture<Envelope>> entry : pendingRequests.entrySet()) {
             CompletableFuture<Envelope> fut = pendingRequests.remove(entry.getKey());
             if (fut != null) {
@@ -281,6 +302,41 @@ public final class ServerConnection implements AutoCloseable {
         try {
             listener.accept(item);
         } catch (RuntimeException ignored) {
+        }
+    }
+
+    public final class BinaryChunkInbox implements AutoCloseable {
+        private final BlockingQueue<Object> queue = new LinkedBlockingQueue<>();
+
+        void pushChunk(LtvFrame frame) {
+            queue.offer(frame);
+        }
+
+        void pushClosed(IOException err) {
+            queue.offer(err);
+        }
+
+        public LtvFrame pollChunk(Duration timeout) throws IOException {
+            try {
+                Object item = queue.poll(timeout.toMillis(), TimeUnit.MILLISECONDS);
+                if (item == null) {
+                    throw new IOException("Timed out waiting for download chunk");
+                }
+                if (item instanceof IOException ioEx) {
+                    throw ioEx;
+                }
+                return (LtvFrame) item;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted waiting for download chunk", e);
+            }
+        }
+
+        @Override
+        public void close() {
+            if (ServerConnection.this.activeBinaryInbox == this) {
+                ServerConnection.this.activeBinaryInbox = null;
+            }
         }
     }
 }

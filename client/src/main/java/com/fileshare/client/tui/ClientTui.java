@@ -13,6 +13,7 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -106,6 +107,7 @@ public final class ClientTui {
                 case "18", "mkdir" -> handleDirCreate(parts);
                 case "19", "info" -> handleFileInfo(parts);
                 case "20", "upload" -> handleUpload(parts);
+                case "21", "download" -> handleDownload(parts);
                 case "help", "h", "?" -> printMenu();
                 case "0", "quit", "exit", "q" -> {
                     if (connection.isConnected()) {
@@ -674,6 +676,78 @@ public final class ClientTui {
         }
     }
 
+    private void handleDownload(String[] parts) throws IOException {
+        if (!requireActiveGroup()) {
+            return;
+        }
+        String rawRemote;
+        String rawLocal;
+        if (parts.length >= 2) {
+            rawRemote = parts[1];
+            rawLocal = parts.length >= 3 ? parts[2] : "";
+        } else {
+            rawRemote = promptInput("Remote file path in group: ");
+            if (rawRemote == null || rawRemote.isBlank()) {
+                return;
+            }
+            rawLocal = promptInput("Local save path or directory (Enter = client/downloads/): ");
+            if (rawLocal == null) {
+                return;
+            }
+        }
+
+        String remotePath = resolveClientPath(rawRemote.trim(), false);
+        String fileName = Path.of(remotePath).getFileName().toString();
+        Path localDest;
+        if (rawLocal.isBlank()) {
+            localDest = Path.of("client", "downloads", fileName);
+        } else {
+            Path candidate = Path.of(rawLocal.trim());
+            localDest = Files.isDirectory(candidate) ? candidate.resolve(fileName) : candidate;
+        }
+        localDest = localDest.toAbsolutePath().normalize();
+        Path partPath = localDest.resolveSibling(localDest.getFileName().toString() + ".part");
+        if (Files.exists(partPath)) {
+            printLine("[RESUME] Found partial file (" + Files.size(partPath) + " bytes), resuming download...");
+        }
+
+        final int[] lastMilestone = {-1};
+        try {
+            TransferManager.DownloadResult res = transferManager.downloadFile(
+                    connection,
+                    clientState.activeGroupId(),
+                    remotePath,
+                    localDest,
+                    true,
+                    (received, total) -> {
+                        int pct = total <= 0 ? 100 : (int) ((received * 100L) / total);
+                        int bucket = pct / 25;
+                        if (bucket > lastMilestone[0]) {
+                            lastMilestone[0] = bucket;
+                            printLine(String.format(
+                                    "[DOWNLOAD] %s %d%% (%d/%d bytes)",
+                                    renderProgressBar(pct), pct, received, total));
+                        }
+                    });
+            if (res.ok()) {
+                printLine(String.format(
+                        "[CLIENT] DOWNLOAD VERIFIED OK (%.2f ms) saved=%s size=%d resumedFrom=%d chunks=%d sha256=%s",
+                        res.elapsedMs(),
+                        res.localFile(),
+                        res.size(),
+                        res.resumedFromOffset(),
+                        res.chunksReceived(),
+                        res.sha256()));
+            } else {
+                printLine(String.format(
+                        "[CLIENT] DOWNLOAD ERROR (%.2f ms) code=%s message=%s",
+                        res.elapsedMs(), res.errorCode(), res.errorMessage()));
+            }
+        } catch (IOException e) {
+            printLine("[CLIENT ERROR] Download failed: " + e.getMessage());
+        }
+    }
+
     private static String renderProgressBar(int pct) {
         int filled = Math.max(0, Math.min(10, pct / 10));
         return "[" + "#".repeat(filled) + "-".repeat(10 - filled) + "]";
@@ -866,6 +940,7 @@ public final class ClientTui {
             System.out.println("  18 | mkdir <dirName> [parentPath]         - Create subfolder");
             System.out.println("  19 | info <filePath>                      - Show file metadata & SHA-256");
             System.out.println("  20 | upload <localPath> [remotePath]      - Upload file via Type 0x01 chunks");
+            System.out.println("  21 | download <remotePath> [localPath]    - Download & verify (auto-resumes .part)");
             System.out.println("  help                                      - Show this menu");
             System.out.println("  0  | quit                                 - Exit client");
             System.out.flush();
