@@ -8,6 +8,7 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
@@ -26,15 +27,21 @@ public final class ServerTui {
             DateTimeFormatter.ofPattern("HH:mm:ss").withZone(ZoneId.systemDefault());
 
     private final TcpServer server;
+    private final Path storageRoot;
     private final BufferedReader reader;
     private final CountDownLatch stopLatch;
 
-    public ServerTui(TcpServer server, CountDownLatch stopLatch) {
-        this(server, new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)), stopLatch);
+    public ServerTui(TcpServer server, Path storageRoot, CountDownLatch stopLatch) {
+        this(
+                server,
+                storageRoot,
+                new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)),
+                stopLatch);
     }
 
-    public ServerTui(TcpServer server, BufferedReader reader, CountDownLatch stopLatch) {
+    public ServerTui(TcpServer server, Path storageRoot, BufferedReader reader, CountDownLatch stopLatch) {
         this.server = Objects.requireNonNull(server, "server");
+        this.storageRoot = Objects.requireNonNull(storageRoot, "storageRoot");
         this.reader = Objects.requireNonNull(reader, "reader");
         this.stopLatch = Objects.requireNonNull(stopLatch, "stopLatch");
     }
@@ -73,10 +80,10 @@ public final class ServerTui {
 
     private void printBanner() {
         synchronized (WireLogger.CONSOLE_LOCK) {
-            System.out.println("====================================================================");
+            System.out.println("============================================================================");
             System.out.println(" File Sharing Server (TUI) | Listening on 0.0.0.0:" + server.actualPort());
-            System.out.println(" Protocol: v1 LTV Framing over pure TCP");
-            System.out.println("====================================================================");
+            System.out.println(" Storage: " + storageRoot + " | Protocol: v1 LTV Framing over TCP");
+            System.out.println("============================================================================");
             System.out.flush();
         }
     }
@@ -94,23 +101,29 @@ public final class ServerTui {
     private void printSessions() {
         List<ClientSession> snapshot = server.registry().snapshot();
         synchronized (WireLogger.CONSOLE_LOCK) {
-            System.out.println("--------------------------------------------------------------------");
+            System.out.println("----------------------------------------------------------------------------");
             System.out.println(" Active Sessions (" + snapshot.size() + ")");
-            System.out.println("--------------------------------------------------------------------");
+            System.out.println("----------------------------------------------------------------------------");
             if (snapshot.isEmpty()) {
                 System.out.println(" (no active connections)");
             } else {
-                System.out.printf(" %-8s %-24s %-15s %-10s%n", "CONN_ID", "REMOTE_ADDR", "STATE", "CONNECTED");
+                System.out.printf(
+                        " %-8s %-22s %-14s %-20s %-10s%n",
+                        "CONN_ID", "REMOTE_ADDR", "STATE", "USER", "CONNECTED");
                 for (ClientSession s : snapshot) {
+                    String userCol = s.isAuthenticated()
+                            ? s.username() + " (id=" + s.userId() + ")"
+                            : "guest";
                     System.out.printf(
-                            " %-8s %-24s %-15s %-10s%n",
+                            " %-8s %-22s %-14s %-20s %-10s%n",
                             s.connId(),
                             s.remoteAddress(),
                             s.state(),
+                            userCol,
                             TS_FMT.format(s.connectedAt()));
                 }
             }
-            System.out.println("--------------------------------------------------------------------");
+            System.out.println("----------------------------------------------------------------------------");
             System.out.flush();
         }
     }

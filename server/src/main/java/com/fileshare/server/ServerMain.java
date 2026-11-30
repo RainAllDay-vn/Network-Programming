@@ -37,7 +37,7 @@ public final class ServerMain {
             stopLatch.countDown();
         }, "server-shutdown"));
 
-        ServerTui tui = new ServerTui(server, stopLatch);
+        ServerTui tui = new ServerTui(server, storageRoot, stopLatch);
         tui.run();
     }
 

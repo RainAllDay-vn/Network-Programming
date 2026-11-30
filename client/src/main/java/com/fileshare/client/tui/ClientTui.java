@@ -1,5 +1,6 @@
 package com.fileshare.client.tui;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fileshare.client.net.ConnectionState;
 import com.fileshare.client.net.Envelope;
@@ -11,6 +12,7 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Objects;
 
 /**
@@ -22,6 +24,7 @@ import java.util.Objects;
 public final class ClientTui {
 
     private final ServerConnection connection;
+    private final ClientState clientState;
     private final String defaultHost;
     private final int defaultPort;
     private final BufferedReader reader;
@@ -40,14 +43,17 @@ public final class ClientTui {
             int defaultPort,
             BufferedReader reader) {
         this.connection = Objects.requireNonNull(connection, "connection");
+        this.clientState = new ClientState();
         this.defaultHost = Objects.requireNonNull(defaultHost, "defaultHost");
         this.defaultPort = defaultPort;
         this.reader = Objects.requireNonNull(reader, "reader");
 
         this.connection.setEventListener(env -> printLine(
                 "[EVENT <-] " + env.event() + " payload=" + env.payload()));
-        this.connection.setDisconnectListener(reason -> printLine(
-                "[CLIENT] Disconnected from server (" + reason + ")"));
+        this.connection.setDisconnectListener(reason -> {
+            clientState.clear();
+            printLine("[CLIENT] Disconnected from server (" + reason + ")");
+        });
     }
 
     public void run() throws IOException {
@@ -70,9 +76,12 @@ public final class ClientTui {
 
             switch (action) {
                 case "1", "connect" -> handleConnect(parts);
-                case "2", "ping" -> handlePing();
-                case "3", "unknown" -> handleUnknownCommand(parts);
-                case "4", "disconnect" -> handleDisconnect();
+                case "2", "register" -> handleRegister(parts);
+                case "3", "login" -> handleLogin(parts);
+                case "4", "logout" -> handleLogout();
+                case "5", "ping" -> handlePing();
+                case "6", "unknown" -> handleUnknownCommand(parts);
+                case "7", "disconnect" -> handleDisconnect();
                 case "help", "h", "?" -> printMenu();
                 case "0", "quit", "exit", "q" -> {
                     if (connection.isConnected()) {
@@ -129,6 +138,114 @@ public final class ClientTui {
             printLine("[CLIENT] Connected to " + host + ":" + port);
         } catch (IOException | IllegalArgumentException e) {
             printLine("[CLIENT ERROR] Connect failed: " + e.getMessage());
+        }
+    }
+
+    private void handleRegister(String[] parts) throws IOException {
+        if (!requireConnected()) {
+            return;
+        }
+
+        String username;
+        String password;
+        String fullName;
+
+        if (parts.length >= 4) {
+            username = parts[1];
+            password = parts[2];
+            fullName = String.join(" ", Arrays.copyOfRange(parts, 3, parts.length));
+        } else {
+            username = promptInput("Username (3-32 chars): ");
+            if (username == null) {
+                return;
+            }
+            password = promptInput("Password (min 4 chars): ");
+            if (password == null) {
+                return;
+            }
+            fullName = promptInput("Full name: ");
+            if (fullName == null) {
+                return;
+            }
+        }
+
+        ObjectNode payload = JsonCodec.newObject();
+        payload.put("username", username.trim());
+        payload.put("password", password);
+        payload.put("fullName", fullName.trim());
+
+        try {
+            long startNanos = System.nanoTime();
+            Envelope response = connection.sendRequest("AUTH_REGISTER", payload);
+            double rttMs = (System.nanoTime() - startNanos) / 1_000_000.0;
+            printResponseSummary(response, rttMs);
+            if (response.isOk()) {
+                printLine("[CLIENT] Account created. Use 'login' to sign in.");
+            }
+        } catch (IOException e) {
+            printLine("[CLIENT ERROR] AUTH_REGISTER failed: " + e.getMessage());
+        }
+    }
+
+    private void handleLogin(String[] parts) throws IOException {
+        if (!requireConnected()) {
+            return;
+        }
+
+        String username;
+        String password;
+
+        if (parts.length >= 3) {
+            username = parts[1];
+            password = parts[2];
+        } else {
+            username = promptInput("Username: ");
+            if (username == null) {
+                return;
+            }
+            password = promptInput("Password: ");
+            if (password == null) {
+                return;
+            }
+        }
+
+        ObjectNode payload = JsonCodec.newObject();
+        payload.put("username", username.trim());
+        payload.put("password", password);
+
+        try {
+            long startNanos = System.nanoTime();
+            Envelope response = connection.sendRequest("AUTH_LOGIN", payload);
+            double rttMs = (System.nanoTime() - startNanos) / 1_000_000.0;
+            printResponseSummary(response, rttMs);
+            if (response.isOk() && response.payload() != null) {
+                JsonNode p = response.payload();
+                long userId = p.path("userId").asLong(-1L);
+                String respUser = p.path("username").asText(username.trim());
+                String respFullName = p.path("fullName").asText("");
+                clientState.setUser(userId, respUser, respFullName);
+                connection.setAuthenticated(true);
+            }
+        } catch (IOException e) {
+            printLine("[CLIENT ERROR] AUTH_LOGIN failed: " + e.getMessage());
+        }
+    }
+
+    private void handleLogout() {
+        if (!requireConnected()) {
+            return;
+        }
+        try {
+            long startNanos = System.nanoTime();
+            Envelope response = connection.sendRequest("AUTH_LOGOUT", JsonCodec.newObject());
+            double rttMs = (System.nanoTime() - startNanos) / 1_000_000.0;
+            printResponseSummary(response, rttMs);
+            if (response.isOk()) {
+                clientState.clear();
+                connection.setAuthenticated(false);
+            }
+        } catch (IOException e) {
+            printLine("[CLIENT ERROR] AUTH_LOGOUT failed: " + e.getMessage());
         }
     }
 
@@ -213,9 +330,9 @@ public final class ClientTui {
 
     private void printBanner() {
         synchronized (WireLogger.CONSOLE_LOCK) {
-            System.out.println("====================================================================");
+            System.out.println("============================================================================");
             System.out.println(" File Sharing Client (TUI) | Protocol: v1 LTV over pure TCP");
-            System.out.println("====================================================================");
+            System.out.println("============================================================================");
             System.out.flush();
         }
     }
@@ -223,22 +340,31 @@ public final class ClientTui {
     private void printMenu() {
         synchronized (WireLogger.CONSOLE_LOCK) {
             System.out.println("Menu:");
-            System.out.println("  1 | connect [host] [port]  - Connect to server (default "
+            System.out.println("  1 | connect [host] [port]                - Connect (default "
                     + defaultHost + ":" + defaultPort + ")");
-            System.out.println("  2 | ping                   - Send HEARTBEAT_PING");
-            System.out.println("  3 | unknown [cmd]          - Send unsupported cmd to test error envelope");
-            System.out.println("  4 | disconnect             - Close TCP connection");
-            System.out.println("  help                       - Show this menu");
-            System.out.println("  0 | quit                   - Exit client");
+            System.out.println("  2 | register [user] [pass] [fullName]    - Register a new account");
+            System.out.println("  3 | login [user] [pass]                  - Log in to account");
+            System.out.println("  4 | logout                               - Log out of current session");
+            System.out.println("  5 | ping                                 - Send HEARTBEAT_PING");
+            System.out.println("  6 | unknown [cmd]                        - Test unsupported command error");
+            System.out.println("  7 | disconnect                           - Close TCP connection");
+            System.out.println("  help                                     - Show this menu");
+            System.out.println("  0 | quit                                 - Exit client");
             System.out.flush();
         }
     }
 
     private void printStatusPrompt() {
         ConnectionState st = connection.state();
-        String status = st == ConnectionState.DISCONNECTED
-                ? "[State: DISCONNECTED]"
-                : "[State: " + st + " " + connection.host() + ":" + connection.port() + "]";
+        final String status;
+        if (st == ConnectionState.DISCONNECTED) {
+            status = "[State: DISCONNECTED]";
+        } else if (clientState.isAuthenticated()) {
+            status = "[State: " + st + " " + connection.host() + ":" + connection.port()
+                    + " | user=" + clientState.username() + " (id=" + clientState.userId() + ")]";
+        } else {
+            status = "[State: " + st + " " + connection.host() + ":" + connection.port() + " | guest]";
+        }
         synchronized (WireLogger.CONSOLE_LOCK) {
             System.out.println(status);
             System.out.print("client> ");
