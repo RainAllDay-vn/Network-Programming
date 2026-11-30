@@ -3,6 +3,8 @@ package com.fileshare.server.pipeline;
 import com.fileshare.server.net.ClientSession;
 import com.fileshare.server.net.ConnectionState;
 import com.fileshare.server.net.Envelope;
+import com.fileshare.server.storage.GroupRole;
+import com.fileshare.server.storage.GroupStore;
 
 import java.util.Optional;
 import java.util.Set;
@@ -20,7 +22,10 @@ public final class RbacGuard {
             "GROUP_JOIN_REVIEW",
             "GROUP_JOIN_LIST",
             "GROUP_MEMBERS",
-            "GROUP_LEAVE");
+            "GROUP_LEAVE",
+            "DIR_LIST",
+            "DIR_CREATE",
+            "FILE_INFO");
 
     /**
      * Checks whether the session is permitted to invoke a known command.
@@ -54,6 +59,29 @@ public final class RbacGuard {
                     "Authentication required before calling " + cmd + "."));
         }
 
+        return Optional.empty();
+    }
+
+    /**
+     * Verifies group existence and approved membership (MEMBER or ADMIN).
+     */
+    public Optional<Envelope> requireGroupMember(
+            ClientSession session,
+            GroupStore groupStore,
+            String reqId,
+            String cmd,
+            long groupId) {
+        if (groupStore.findGroup(groupId).isEmpty()) {
+            return Optional.of(Envelope.error(reqId, cmd, "NOT_FOUND", "Group not found: " + groupId));
+        }
+        Optional<GroupRole> role = groupStore.getRole(groupId, session.userId());
+        if (role.isEmpty()) {
+            return Optional.of(Envelope.error(
+                    reqId,
+                    cmd,
+                    "FORBIDDEN_NOT_MEMBER",
+                    "Only approved members of group " + groupId + " can perform " + cmd + "."));
+        }
         return Optional.empty();
     }
 }

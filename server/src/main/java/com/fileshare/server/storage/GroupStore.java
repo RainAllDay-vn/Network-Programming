@@ -350,6 +350,16 @@ public final class GroupStore {
         }
     }
 
+    public List<Long> listMemberUserIds(long groupId) {
+        synchronized (lock) {
+            Map<Long, MembershipRecord> map = membershipsByGroup.get(groupId);
+            if (map == null || map.isEmpty()) {
+                return List.of();
+            }
+            return List.copyOf(map.keySet());
+        }
+    }
+
     public Path groupDirectory(long groupId) {
         return groupsRootDir.resolve(Long.toString(groupId));
     }

@@ -1,5 +1,6 @@
 package com.fileshare.server.tui;
 
+import com.fileshare.server.concurrency.GroupLockManager;
 import com.fileshare.server.net.ClientSession;
 import com.fileshare.server.net.TcpServer;
 import com.fileshare.server.net.WireLogger;
@@ -28,20 +29,36 @@ public final class ServerTui {
 
     private final TcpServer server;
     private final Path storageRoot;
+    private final GroupLockManager lockManager;
     private final BufferedReader reader;
     private final CountDownLatch stopLatch;
 
     public ServerTui(TcpServer server, Path storageRoot, CountDownLatch stopLatch) {
+        this(server, storageRoot, null, stopLatch);
+    }
+
+    public ServerTui(
+            TcpServer server,
+            Path storageRoot,
+            GroupLockManager lockManager,
+            CountDownLatch stopLatch) {
         this(
                 server,
                 storageRoot,
+                lockManager,
                 new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)),
                 stopLatch);
     }
 
-    public ServerTui(TcpServer server, Path storageRoot, BufferedReader reader, CountDownLatch stopLatch) {
+    public ServerTui(
+            TcpServer server,
+            Path storageRoot,
+            GroupLockManager lockManager,
+            BufferedReader reader,
+            CountDownLatch stopLatch) {
         this.server = Objects.requireNonNull(server, "server");
         this.storageRoot = Objects.requireNonNull(storageRoot, "storageRoot");
+        this.lockManager = lockManager;
         this.reader = Objects.requireNonNull(reader, "reader");
         this.stopLatch = Objects.requireNonNull(stopLatch, "stopLatch");
     }
@@ -66,6 +83,7 @@ public final class ServerTui {
 
             switch (cmd.toLowerCase()) {
                 case "sessions", "s" -> printSessions();
+                case "locks", "l" -> printLocks();
                 case "help", "h", "?" -> printHelp();
                 case "quit", "exit", "q" -> {
                     printLine("[SERVER TUI] Shutting down server...");
@@ -92,8 +110,30 @@ public final class ServerTui {
         synchronized (WireLogger.CONSOLE_LOCK) {
             System.out.println("Operator Commands:");
             System.out.println("  sessions (s)  - List active client connections");
+            System.out.println("  locks (l)     - Show active group read/write locks");
             System.out.println("  help (h, ?)   - Show this command list");
             System.out.println("  quit (q)      - Disconnect all clients and stop server");
+            System.out.flush();
+        }
+    }
+
+    private void printLocks() {
+        List<GroupLockManager.GroupLockStatus> locks =
+                lockManager == null ? List.of() : lockManager.snapshot();
+        synchronized (WireLogger.CONSOLE_LOCK) {
+            System.out.println("----------------------------------------------------------------------------");
+            System.out.println(" Active Group Locks (" + locks.size() + ")");
+            System.out.println("----------------------------------------------------------------------------");
+            if (locks.isEmpty()) {
+                System.out.println(" (no locks held)");
+            } else {
+                for (GroupLockManager.GroupLockStatus st : locks) {
+                    System.out.printf(
+                            " groupId=%-6d readers=%-4d writeLocked=%s%n",
+                            st.groupId(), st.activeReaders(), st.writeLocked());
+                }
+            }
+            System.out.println("----------------------------------------------------------------------------");
             System.out.flush();
         }
     }

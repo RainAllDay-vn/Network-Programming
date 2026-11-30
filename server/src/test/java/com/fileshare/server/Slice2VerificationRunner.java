@@ -2,6 +2,7 @@ package com.fileshare.server;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fileshare.server.concurrency.GroupLockManager;
 import com.fileshare.server.net.Envelope;
 import com.fileshare.server.net.JsonCodec;
 import com.fileshare.server.net.LtvCodec;
@@ -10,6 +11,7 @@ import com.fileshare.server.net.SessionRegistry;
 import com.fileshare.server.net.TcpServer;
 import com.fileshare.server.net.WireLogger;
 import com.fileshare.server.pipeline.RequestRouter;
+import com.fileshare.server.storage.FileMetadataStore;
 import com.fileshare.server.storage.GroupStore;
 import com.fileshare.server.storage.UserStore;
 
@@ -44,8 +46,9 @@ public final class Slice2VerificationRunner {
     private static void runSuite(Path storageDir) throws Exception {
         UserStore userStore = new UserStore(storageDir);
         GroupStore groupStore = new GroupStore(storageDir, userStore);
+        FileMetadataStore fileStore = new FileMetadataStore(storageDir, groupStore);
         SessionRegistry registry = new SessionRegistry();
-        RequestRouter router = new RequestRouter(userStore, groupStore);
+        RequestRouter router = new RequestRouter(userStore, groupStore, fileStore, new GroupLockManager());
 
         try (TcpServer server = new TcpServer(0, registry, router)) {
             server.start();
@@ -234,8 +237,9 @@ public final class Slice2VerificationRunner {
 
         UserStore users = new UserStore(storageDir);
         GroupStore groups = new GroupStore(storageDir, users);
+        FileMetadataStore fileStore = new FileMetadataStore(storageDir, groups);
         SessionRegistry registry = new SessionRegistry();
-        RequestRouter router = new RequestRouter(users, groups);
+        RequestRouter router = new RequestRouter(users, groups, fileStore, new GroupLockManager());
 
         try (TcpServer server = new TcpServer(0, registry, router)) {
             server.start();

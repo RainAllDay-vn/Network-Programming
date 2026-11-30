@@ -1,6 +1,7 @@
 package com.fileshare.server;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fileshare.server.concurrency.GroupLockManager;
 import com.fileshare.server.net.ClientSession;
 import com.fileshare.server.net.ConnectionState;
 import com.fileshare.server.net.Envelope;
@@ -11,6 +12,7 @@ import com.fileshare.server.net.SessionRegistry;
 import com.fileshare.server.net.TcpServer;
 import com.fileshare.server.net.WireLogger;
 import com.fileshare.server.pipeline.RequestRouter;
+import com.fileshare.server.storage.FileMetadataStore;
 import com.fileshare.server.storage.GroupStore;
 import com.fileshare.server.storage.UserStore;
 
@@ -45,8 +47,9 @@ public final class Slice1VerificationRunner {
     private static void runSuite(Path storageDir) throws Exception {
         UserStore userStore = new UserStore(storageDir);
         GroupStore groupStore = new GroupStore(storageDir, userStore);
+        FileMetadataStore fileStore = new FileMetadataStore(storageDir, groupStore);
         SessionRegistry registry = new SessionRegistry();
-        RequestRouter router = new RequestRouter(userStore, groupStore);
+        RequestRouter router = new RequestRouter(userStore, groupStore, fileStore, new GroupLockManager());
 
         try (TcpServer server = new TcpServer(0, registry, router)) {
             server.start();
@@ -177,8 +180,10 @@ public final class Slice1VerificationRunner {
         assertEquals(2, reloadedStore.count(), "Reloaded 2 users from users.csv");
 
         GroupStore reloadedGroupStore = new GroupStore(storageDir, reloadedStore);
+        FileMetadataStore reloadedFileStore = new FileMetadataStore(storageDir, reloadedGroupStore);
         SessionRegistry registry = new SessionRegistry();
-        RequestRouter router = new RequestRouter(reloadedStore, reloadedGroupStore);
+        RequestRouter router = new RequestRouter(
+                reloadedStore, reloadedGroupStore, reloadedFileStore, new GroupLockManager());
         try (TcpServer server = new TcpServer(0, registry, router)) {
             server.start();
             try (Socket s = new Socket("127.0.0.1", server.actualPort())) {

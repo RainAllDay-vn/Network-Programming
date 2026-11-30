@@ -1,8 +1,10 @@
 package com.fileshare.server;
 
+import com.fileshare.server.concurrency.GroupLockManager;
 import com.fileshare.server.net.SessionRegistry;
 import com.fileshare.server.net.TcpServer;
 import com.fileshare.server.pipeline.RequestRouter;
+import com.fileshare.server.storage.FileMetadataStore;
 import com.fileshare.server.storage.GroupStore;
 import com.fileshare.server.storage.UserStore;
 import com.fileshare.server.tui.ServerTui;
@@ -28,8 +30,10 @@ public final class ServerMain {
 
         UserStore userStore = new UserStore(storageRoot);
         GroupStore groupStore = new GroupStore(storageRoot, userStore);
+        FileMetadataStore fileMetadataStore = new FileMetadataStore(storageRoot, groupStore);
+        GroupLockManager lockManager = new GroupLockManager();
         SessionRegistry registry = new SessionRegistry();
-        RequestRouter router = new RequestRouter(userStore, groupStore);
+        RequestRouter router = new RequestRouter(userStore, groupStore, fileMetadataStore, lockManager);
         TcpServer server = new TcpServer(port, registry, router);
         server.start();
 
@@ -39,7 +43,7 @@ public final class ServerMain {
             stopLatch.countDown();
         }, "server-shutdown"));
 
-        ServerTui tui = new ServerTui(server, storageRoot, stopLatch);
+        ServerTui tui = new ServerTui(server, storageRoot, lockManager, stopLatch);
         tui.run();
     }
 

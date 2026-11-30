@@ -3,22 +3,26 @@ package com.fileshare.server.pipeline;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fileshare.server.concurrency.GroupLockManager;
 import com.fileshare.server.net.ClientSession;
 import com.fileshare.server.net.Envelope;
 import com.fileshare.server.net.JsonCodec;
+import com.fileshare.server.storage.FileEntryRecord;
+import com.fileshare.server.storage.FileMetadataStore;
 import com.fileshare.server.storage.GroupRecord;
 import com.fileshare.server.storage.GroupStore;
 import com.fileshare.server.storage.JoinRequestStatus;
 import com.fileshare.server.storage.UserRecord;
 import com.fileshare.server.storage.UserStore;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 
 /**
- * Routes decoded Type 0x00 {@link Envelope} requests through validation, RBAC, and execution.
+ * Routes decoded Type 0x00 {@link Envelope} requests through validation, RBAC, locking, and execution.
  */
 public final class RequestRouter {
 
@@ -33,19 +37,35 @@ public final class RequestRouter {
             "GROUP_JOIN_REVIEW",
             "GROUP_JOIN_LIST",
             "GROUP_MEMBERS",
-            "GROUP_LEAVE");
+            "GROUP_LEAVE",
+            "DIR_LIST",
+            "DIR_CREATE",
+            "FILE_INFO");
 
     private final UserStore userStore;
     private final GroupStore groupStore;
+    private final FileMetadataStore fileMetadataStore;
+    private final GroupLockManager lockManager;
     private final RbacGuard rbacGuard;
 
-    public RequestRouter(UserStore userStore, GroupStore groupStore) {
-        this(userStore, groupStore, new RbacGuard());
+    public RequestRouter(
+            UserStore userStore,
+            GroupStore groupStore,
+            FileMetadataStore fileMetadataStore,
+            GroupLockManager lockManager) {
+        this(userStore, groupStore, fileMetadataStore, lockManager, new RbacGuard());
     }
 
-    public RequestRouter(UserStore userStore, GroupStore groupStore, RbacGuard rbacGuard) {
+    public RequestRouter(
+            UserStore userStore,
+            GroupStore groupStore,
+            FileMetadataStore fileMetadataStore,
+            GroupLockManager lockManager,
+            RbacGuard rbacGuard) {
         this.userStore = Objects.requireNonNull(userStore, "userStore");
         this.groupStore = Objects.requireNonNull(groupStore, "groupStore");
+        this.fileMetadataStore = Objects.requireNonNull(fileMetadataStore, "fileMetadataStore");
+        this.lockManager = Objects.requireNonNull(lockManager, "lockManager");
         this.rbacGuard = Objects.requireNonNull(rbacGuard, "rbacGuard");
     }
 
@@ -83,6 +103,9 @@ public final class RequestRouter {
             case "GROUP_JOIN_LIST" -> RouteResult.replyOnly(handleGroupJoinList(session, reqId, request.payload()));
             case "GROUP_MEMBERS" -> RouteResult.replyOnly(handleGroupMembers(session, reqId, request.payload()));
             case "GROUP_LEAVE" -> RouteResult.replyOnly(handleGroupLeave(session, reqId, request.payload()));
+            case "DIR_LIST" -> RouteResult.replyOnly(handleDirList(session, reqId, request.payload()));
+            case "DIR_CREATE" -> handleDirCreate(session, reqId, request.payload());
+            case "FILE_INFO" -> RouteResult.replyOnly(handleFileInfo(session, reqId, request.payload()));
             default -> RouteResult.replyOnly(
                     Envelope.error(reqId, cmd, "UNKNOWN_COMMAND", "Unsupported command: " + cmd));
         };
@@ -334,6 +357,141 @@ public final class RequestRouter {
         } catch (GroupStore.GroupStoreException e) {
             return Envelope.error(reqId, "GROUP_LEAVE", e.errorCode(), e.getMessage());
         }
+    }
+
+    private Envelope handleDirList(ClientSession session, String reqId, JsonNode payload) {
+        Long groupId = readPositiveLongField(payload, "groupId");
+        if (groupId == null) {
+            return Envelope.error(reqId, "DIR_LIST", "BAD_REQUEST", "DIR_LIST requires positive numeric 'groupId'.");
+        }
+        String rawDirPath = readTextField(payload, "dirPath");
+        String dirPath = rawDirPath == null ? "/" : rawDirPath;
+
+        Optional<Envelope> denied = rbacGuard.requireGroupMember(session, groupStore, reqId, "DIR_LIST", groupId);
+        if (denied.isPresent()) {
+            return denied.get();
+        }
+
+        Optional<GroupLockManager.LockLease> readLock = lockManager.tryReadLock(groupId);
+        if (readLock.isEmpty()) {
+            return Envelope.error(reqId, "DIR_LIST", "LOCK_CONFLICT", "Group is locked for an exclusive write.");
+        }
+
+        try (GroupLockManager.LockLease ignored = readLock.get()) {
+            FileMetadataStore.ResolvedPath resolved = fileMetadataStore.resolveSafePath(groupId, dirPath);
+            List<FileMetadataStore.DirectoryEntry> entries =
+                    fileMetadataStore.listDirectory(groupId, resolved.virtualPath());
+
+            ObjectNode resp = JsonCodec.newObject();
+            resp.put("groupId", groupId);
+            resp.put("dirPath", resolved.virtualPath());
+            ArrayNode arr = resp.putArray("entries");
+            for (FileMetadataStore.DirectoryEntry e : entries) {
+                ObjectNode item = arr.addObject();
+                item.put("name", e.name());
+                item.put("isDir", e.isDir());
+                item.put("size", e.size());
+                item.put("modified", e.modified());
+                item.put("author", e.author());
+            }
+            return Envelope.ok(reqId, "DIR_LIST", resp);
+        } catch (FileMetadataStore.FileStoreException e) {
+            return Envelope.error(reqId, "DIR_LIST", e.errorCode(), e.getMessage());
+        }
+    }
+
+    private RouteResult handleDirCreate(ClientSession session, String reqId, JsonNode payload) {
+        Long groupId = readPositiveLongField(payload, "groupId");
+        String parentPath = readTextField(payload, "parentPath");
+        String dirName = readTextField(payload, "dirName");
+        if (groupId == null || dirName == null) {
+            return RouteResult.replyOnly(Envelope.error(
+                    reqId,
+                    "DIR_CREATE",
+                    "BAD_REQUEST",
+                    "DIR_CREATE requires 'groupId' and 'dirName'."));
+        }
+        if (parentPath == null || parentPath.isBlank()) {
+            parentPath = "/";
+        }
+
+        Optional<Envelope> denied = rbacGuard.requireGroupMember(session, groupStore, reqId, "DIR_CREATE", groupId);
+        if (denied.isPresent()) {
+            return RouteResult.replyOnly(denied.get());
+        }
+
+        Optional<GroupLockManager.LockLease> writeLock = lockManager.tryWriteLock(groupId);
+        if (writeLock.isEmpty()) {
+            return RouteResult.replyOnly(Envelope.error(
+                    reqId, "DIR_CREATE", "LOCK_CONFLICT", "Group is busy with another active operation."));
+        }
+
+        try (GroupLockManager.LockLease ignored = writeLock.get()) {
+            FileMetadataStore.CreateDirResult created =
+                    fileMetadataStore.createDirectory(groupId, parentPath, dirName, session.username());
+
+            ObjectNode resp = JsonCodec.newObject();
+            resp.put("groupId", groupId);
+            resp.put("path", created.relativePath());
+            resp.put("dirName", created.dirName());
+            resp.put("author", created.record().author());
+            resp.put("modified", created.record().modifiedAt());
+
+            ObjectNode eventPayload = JsonCodec.newObject();
+            eventPayload.put("groupId", groupId);
+            eventPayload.put("path", created.relativePath());
+            eventPayload.put("byUser", session.username());
+            Envelope push = Envelope.event("GROUP_DIR_CREATED", eventPayload);
+
+            List<OutboundEvent> events = broadcastToOtherMembers(groupId, session.userId(), push);
+            return new RouteResult(Envelope.ok(reqId, "DIR_CREATE", resp), events);
+        } catch (FileMetadataStore.FileStoreException e) {
+            return RouteResult.replyOnly(Envelope.error(reqId, "DIR_CREATE", e.errorCode(), e.getMessage()));
+        }
+    }
+
+    private Envelope handleFileInfo(ClientSession session, String reqId, JsonNode payload) {
+        Long groupId = readPositiveLongField(payload, "groupId");
+        String filePath = readTextField(payload, "filePath");
+        if (groupId == null || filePath == null) {
+            return Envelope.error(
+                    reqId, "FILE_INFO", "BAD_REQUEST", "FILE_INFO requires 'groupId' and 'filePath'.");
+        }
+
+        Optional<Envelope> denied = rbacGuard.requireGroupMember(session, groupStore, reqId, "FILE_INFO", groupId);
+        if (denied.isPresent()) {
+            return denied.get();
+        }
+
+        Optional<GroupLockManager.LockLease> readLock = lockManager.tryReadLock(groupId);
+        if (readLock.isEmpty()) {
+            return Envelope.error(reqId, "FILE_INFO", "LOCK_CONFLICT", "Group is locked for an exclusive write.");
+        }
+
+        try (GroupLockManager.LockLease ignored = readLock.get()) {
+            FileEntryRecord info = fileMetadataStore.getFileInfo(groupId, filePath);
+            ObjectNode resp = JsonCodec.newObject();
+            resp.put("groupId", groupId);
+            resp.put("path", info.relativePath());
+            resp.put("size", info.size());
+            resp.put("sha256", info.sha256());
+            resp.put("author", info.author());
+            resp.put("timestamp", info.modifiedAt());
+            return Envelope.ok(reqId, "FILE_INFO", resp);
+        } catch (FileMetadataStore.FileStoreException e) {
+            return Envelope.error(reqId, "FILE_INFO", e.errorCode(), e.getMessage());
+        }
+    }
+
+    private List<OutboundEvent> broadcastToOtherMembers(long groupId, long actorUserId, Envelope event) {
+        List<Long> memberIds = groupStore.listMemberUserIds(groupId);
+        List<OutboundEvent> events = new ArrayList<>();
+        for (Long memberId : memberIds) {
+            if (memberId != actorUserId) {
+                events.add(new OutboundEvent(memberId, event));
+            }
+        }
+        return events;
     }
 
     private static ObjectNode userPayload(UserRecord user) {

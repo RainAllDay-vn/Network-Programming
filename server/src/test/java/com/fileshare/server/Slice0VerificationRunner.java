@@ -1,6 +1,7 @@
 package com.fileshare.server;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fileshare.server.concurrency.GroupLockManager;
 import com.fileshare.server.net.Envelope;
 import com.fileshare.server.net.JsonCodec;
 import com.fileshare.server.net.LtvCodec;
@@ -9,6 +10,7 @@ import com.fileshare.server.net.SessionRegistry;
 import com.fileshare.server.net.TcpServer;
 import com.fileshare.server.net.WireLogger;
 import com.fileshare.server.pipeline.RequestRouter;
+import com.fileshare.server.storage.FileMetadataStore;
 import com.fileshare.server.storage.GroupStore;
 import com.fileshare.server.storage.UserStore;
 
@@ -46,8 +48,9 @@ public final class Slice0VerificationRunner {
         Path tempStorage = Files.createTempDirectory("slice0-verify-");
         UserStore userStore = new UserStore(tempStorage);
         GroupStore groupStore = new GroupStore(tempStorage, userStore);
+        FileMetadataStore fileStore = new FileMetadataStore(tempStorage, groupStore);
         SessionRegistry registry = new SessionRegistry();
-        RequestRouter router = new RequestRouter(userStore, groupStore);
+        RequestRouter router = new RequestRouter(userStore, groupStore, fileStore, new GroupLockManager());
 
         try (TcpServer server = new TcpServer(0, registry, router)) {
             server.start();
