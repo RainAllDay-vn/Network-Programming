@@ -14,6 +14,7 @@ import com.fileshare.server.pipeline.RequestRouter;
 import com.fileshare.server.storage.FileEntryRecord;
 import com.fileshare.server.storage.FileMetadataStore;
 import com.fileshare.server.storage.GroupStore;
+import com.fileshare.server.storage.UploadStagingManager;
 import com.fileshare.server.storage.UserStore;
 
 import java.io.IOException;
@@ -49,8 +50,10 @@ public final class Slice3VerificationRunner {
         GroupStore groupStore = new GroupStore(storageDir, userStore);
         FileMetadataStore fileStore = new FileMetadataStore(storageDir, groupStore);
         GroupLockManager lockManager = new GroupLockManager();
+        UploadStagingManager uploadManager =
+                new UploadStagingManager(storageDir, groupStore, fileStore, lockManager);
         SessionRegistry registry = new SessionRegistry();
-        RequestRouter router = new RequestRouter(userStore, groupStore, fileStore, lockManager);
+        RequestRouter router = new RequestRouter(userStore, groupStore, fileStore, lockManager, uploadManager);
 
         try (TcpServer server = new TcpServer(0, registry, router)) {
             server.start();
@@ -238,7 +241,10 @@ public final class Slice3VerificationRunner {
         UserStore users = new UserStore(storageDir);
         GroupStore groups = new GroupStore(storageDir, users);
         FileMetadataStore files = new FileMetadataStore(storageDir, groups);
-        RequestRouter router = new RequestRouter(users, groups, files, new GroupLockManager());
+        GroupLockManager lockManager = new GroupLockManager();
+        UploadStagingManager uploadManager =
+                new UploadStagingManager(storageDir, groups, files, lockManager);
+        RequestRouter router = new RequestRouter(users, groups, files, lockManager, uploadManager);
 
         try (TcpServer server = new TcpServer(0, new SessionRegistry(), router)) {
             server.start();

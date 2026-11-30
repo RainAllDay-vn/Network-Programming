@@ -157,12 +157,12 @@ public final class ClientSession implements Runnable, AutoCloseable {
                 WireLogger.logRx(peerLabel(), frame);
 
                 if (!frame.isJson()) {
-                    Envelope err = Envelope.error(
-                            "n/a",
-                            "BINARY_CHUNK",
-                            "BAD_REQUEST",
-                            "Unexpected Type 0x01 binary chunk without an active transfer");
-                    sendEnvelope(err);
+                    router.handleBinaryChunk(this, frame).ifPresent(err -> {
+                        try {
+                            sendEnvelope(err);
+                        } catch (IOException ignored) {
+                        }
+                    });
                     continue;
                 }
 
@@ -199,6 +199,7 @@ public final class ClientSession implements Runnable, AutoCloseable {
         }
         String labelBeforeClear = peerLabel();
         closed = true;
+        router.onSessionClosed(this);
         clearUser();
         state = ConnectionState.DISCONNECTED;
         registry.unregister(this);

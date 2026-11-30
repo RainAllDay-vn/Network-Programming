@@ -12,6 +12,7 @@ import com.fileshare.server.net.WireLogger;
 import com.fileshare.server.pipeline.RequestRouter;
 import com.fileshare.server.storage.FileMetadataStore;
 import com.fileshare.server.storage.GroupStore;
+import com.fileshare.server.storage.UploadStagingManager;
 import com.fileshare.server.storage.UserStore;
 
 import java.io.ByteArrayOutputStream;
@@ -49,8 +50,11 @@ public final class Slice0VerificationRunner {
         UserStore userStore = new UserStore(tempStorage);
         GroupStore groupStore = new GroupStore(tempStorage, userStore);
         FileMetadataStore fileStore = new FileMetadataStore(tempStorage, groupStore);
+        GroupLockManager lockManager = new GroupLockManager();
+        UploadStagingManager uploadManager =
+                new UploadStagingManager(tempStorage, groupStore, fileStore, lockManager);
         SessionRegistry registry = new SessionRegistry();
-        RequestRouter router = new RequestRouter(userStore, groupStore, fileStore, new GroupLockManager());
+        RequestRouter router = new RequestRouter(userStore, groupStore, fileStore, lockManager, uploadManager);
 
         try (TcpServer server = new TcpServer(0, registry, router)) {
             server.start();

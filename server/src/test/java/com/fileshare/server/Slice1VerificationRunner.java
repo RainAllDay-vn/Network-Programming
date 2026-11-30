@@ -14,6 +14,7 @@ import com.fileshare.server.net.WireLogger;
 import com.fileshare.server.pipeline.RequestRouter;
 import com.fileshare.server.storage.FileMetadataStore;
 import com.fileshare.server.storage.GroupStore;
+import com.fileshare.server.storage.UploadStagingManager;
 import com.fileshare.server.storage.UserStore;
 
 import java.io.IOException;
@@ -48,8 +49,11 @@ public final class Slice1VerificationRunner {
         UserStore userStore = new UserStore(storageDir);
         GroupStore groupStore = new GroupStore(storageDir, userStore);
         FileMetadataStore fileStore = new FileMetadataStore(storageDir, groupStore);
+        GroupLockManager lockManager = new GroupLockManager();
+        UploadStagingManager uploadManager =
+                new UploadStagingManager(storageDir, groupStore, fileStore, lockManager);
         SessionRegistry registry = new SessionRegistry();
-        RequestRouter router = new RequestRouter(userStore, groupStore, fileStore, new GroupLockManager());
+        RequestRouter router = new RequestRouter(userStore, groupStore, fileStore, lockManager, uploadManager);
 
         try (TcpServer server = new TcpServer(0, registry, router)) {
             server.start();
@@ -181,9 +185,12 @@ public final class Slice1VerificationRunner {
 
         GroupStore reloadedGroupStore = new GroupStore(storageDir, reloadedStore);
         FileMetadataStore reloadedFileStore = new FileMetadataStore(storageDir, reloadedGroupStore);
+        GroupLockManager lockManager = new GroupLockManager();
+        UploadStagingManager uploadManager =
+                new UploadStagingManager(storageDir, reloadedGroupStore, reloadedFileStore, lockManager);
         SessionRegistry registry = new SessionRegistry();
         RequestRouter router = new RequestRouter(
-                reloadedStore, reloadedGroupStore, reloadedFileStore, new GroupLockManager());
+                reloadedStore, reloadedGroupStore, reloadedFileStore, lockManager, uploadManager);
         try (TcpServer server = new TcpServer(0, registry, router)) {
             server.start();
             try (Socket s = new Socket("127.0.0.1", server.actualPort())) {

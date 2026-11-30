@@ -6,6 +6,7 @@ import com.fileshare.server.net.TcpServer;
 import com.fileshare.server.pipeline.RequestRouter;
 import com.fileshare.server.storage.FileMetadataStore;
 import com.fileshare.server.storage.GroupStore;
+import com.fileshare.server.storage.UploadStagingManager;
 import com.fileshare.server.storage.UserStore;
 import com.fileshare.server.tui.ServerTui;
 
@@ -32,8 +33,11 @@ public final class ServerMain {
         GroupStore groupStore = new GroupStore(storageRoot, userStore);
         FileMetadataStore fileMetadataStore = new FileMetadataStore(storageRoot, groupStore);
         GroupLockManager lockManager = new GroupLockManager();
+        UploadStagingManager uploadStagingManager =
+                new UploadStagingManager(storageRoot, groupStore, fileMetadataStore, lockManager);
         SessionRegistry registry = new SessionRegistry();
-        RequestRouter router = new RequestRouter(userStore, groupStore, fileMetadataStore, lockManager);
+        RequestRouter router = new RequestRouter(
+                userStore, groupStore, fileMetadataStore, lockManager, uploadStagingManager);
         TcpServer server = new TcpServer(port, registry, router);
         server.start();
 

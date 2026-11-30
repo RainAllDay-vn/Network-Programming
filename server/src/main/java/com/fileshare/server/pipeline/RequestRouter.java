@@ -7,11 +7,14 @@ import com.fileshare.server.concurrency.GroupLockManager;
 import com.fileshare.server.net.ClientSession;
 import com.fileshare.server.net.Envelope;
 import com.fileshare.server.net.JsonCodec;
+import com.fileshare.server.net.LtvFrame;
 import com.fileshare.server.storage.FileEntryRecord;
 import com.fileshare.server.storage.FileMetadataStore;
 import com.fileshare.server.storage.GroupRecord;
 import com.fileshare.server.storage.GroupStore;
 import com.fileshare.server.storage.JoinRequestStatus;
+import com.fileshare.server.storage.UploadSession;
+import com.fileshare.server.storage.UploadStagingManager;
 import com.fileshare.server.storage.UserRecord;
 import com.fileshare.server.storage.UserStore;
 
@@ -20,9 +23,11 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 
 /**
- * Routes decoded Type 0x00 {@link Envelope} requests through validation, RBAC, locking, and execution.
+ * Routes decoded Type 0x00 {@link Envelope} requests and Type 0x01 binary chunks
+ * through validation, RBAC, locking, and execution.
  */
 public final class RequestRouter {
 
@@ -40,20 +45,25 @@ public final class RequestRouter {
             "GROUP_LEAVE",
             "DIR_LIST",
             "DIR_CREATE",
-            "FILE_INFO");
+            "FILE_INFO",
+            "FILE_UPLOAD_INIT",
+            "FILE_UPLOAD_FINISH",
+            "FILE_UPLOAD_ABORT");
 
     private final UserStore userStore;
     private final GroupStore groupStore;
     private final FileMetadataStore fileMetadataStore;
     private final GroupLockManager lockManager;
+    private final UploadStagingManager uploadStagingManager;
     private final RbacGuard rbacGuard;
 
     public RequestRouter(
             UserStore userStore,
             GroupStore groupStore,
             FileMetadataStore fileMetadataStore,
-            GroupLockManager lockManager) {
-        this(userStore, groupStore, fileMetadataStore, lockManager, new RbacGuard());
+            GroupLockManager lockManager,
+            UploadStagingManager uploadStagingManager) {
+        this(userStore, groupStore, fileMetadataStore, lockManager, uploadStagingManager, new RbacGuard());
     }
 
     public RequestRouter(
@@ -61,11 +71,13 @@ public final class RequestRouter {
             GroupStore groupStore,
             FileMetadataStore fileMetadataStore,
             GroupLockManager lockManager,
+            UploadStagingManager uploadStagingManager,
             RbacGuard rbacGuard) {
         this.userStore = Objects.requireNonNull(userStore, "userStore");
         this.groupStore = Objects.requireNonNull(groupStore, "groupStore");
         this.fileMetadataStore = Objects.requireNonNull(fileMetadataStore, "fileMetadataStore");
         this.lockManager = Objects.requireNonNull(lockManager, "lockManager");
+        this.uploadStagingManager = Objects.requireNonNull(uploadStagingManager, "uploadStagingManager");
         this.rbacGuard = Objects.requireNonNull(rbacGuard, "rbacGuard");
     }
 
@@ -106,9 +118,41 @@ public final class RequestRouter {
             case "DIR_LIST" -> RouteResult.replyOnly(handleDirList(session, reqId, request.payload()));
             case "DIR_CREATE" -> handleDirCreate(session, reqId, request.payload());
             case "FILE_INFO" -> RouteResult.replyOnly(handleFileInfo(session, reqId, request.payload()));
+            case "FILE_UPLOAD_INIT" -> RouteResult.replyOnly(handleUploadInit(session, reqId, request.payload()));
+            case "FILE_UPLOAD_FINISH" -> handleUploadFinish(session, reqId, request.payload());
+            case "FILE_UPLOAD_ABORT" -> RouteResult.replyOnly(handleUploadAbort(session, reqId, request.payload()));
             default -> RouteResult.replyOnly(
                     Envelope.error(reqId, cmd, "UNKNOWN_COMMAND", "Unsupported command: " + cmd));
         };
+    }
+
+    /**
+     * Ingests an incoming Type 0x01 binary chunk frame.
+     *
+     * @return empty on success (no per-chunk ACK), or an error envelope on failure.
+     */
+    public Optional<Envelope> handleBinaryChunk(ClientSession session, LtvFrame frame) {
+        if (!session.isAuthenticated()) {
+            return Optional.of(Envelope.error(
+                    "n/a",
+                    "BINARY_CHUNK",
+                    "BAD_REQUEST",
+                    "Unexpected Type 0x01 binary chunk without an active transfer"));
+        }
+        try {
+            uploadStagingManager.ingestChunk(
+                    session.connId(),
+                    frame.transferId(),
+                    frame.offset(),
+                    frame.chunkBytesCopy());
+            return Optional.empty();
+        } catch (FileMetadataStore.FileStoreException e) {
+            return Optional.of(Envelope.error("n/a", "BINARY_CHUNK", e.errorCode(), e.getMessage()));
+        }
+    }
+
+    public void onSessionClosed(ClientSession session) {
+        uploadStagingManager.abortConnectionTransfers(session.connId());
     }
 
     private Envelope handleHeartbeatPing(String reqId, JsonNode payload) {
@@ -169,6 +213,7 @@ public final class RequestRouter {
     }
 
     private Envelope handleAuthLogout(ClientSession session, String reqId) {
+        uploadStagingManager.abortConnectionTransfers(session.connId());
         session.clearUser();
         ObjectNode responsePayload = JsonCodec.newObject();
         responsePayload.put("loggedOut", true);
@@ -483,6 +528,97 @@ public final class RequestRouter {
         }
     }
 
+    private Envelope handleUploadInit(ClientSession session, String reqId, JsonNode payload) {
+        Long groupId = readPositiveLongField(payload, "groupId");
+        String path = readTextField(payload, "path");
+        Long fileSize = readNonNegativeLongField(payload, "fileSize");
+        if (groupId == null || path == null || fileSize == null) {
+            return Envelope.error(
+                    reqId,
+                    "FILE_UPLOAD_INIT",
+                    "BAD_REQUEST",
+                    "FILE_UPLOAD_INIT requires 'groupId', 'path', and non-negative 'fileSize'.");
+        }
+
+        Optional<Envelope> denied =
+                rbacGuard.requireGroupMember(session, groupStore, reqId, "FILE_UPLOAD_INIT", groupId);
+        if (denied.isPresent()) {
+            return denied.get();
+        }
+
+        try {
+            UploadSession up = uploadStagingManager.initUpload(
+                    session.connId(),
+                    session.userId(),
+                    session.username(),
+                    groupId,
+                    path,
+                    fileSize);
+            ObjectNode resp = JsonCodec.newObject();
+            resp.put("transferId", up.transferId().toString());
+            resp.put("chunkSize", UploadStagingManager.CHUNK_SIZE);
+            resp.put("nextOffset", 0L);
+            return Envelope.ok(reqId, "FILE_UPLOAD_INIT", resp);
+        } catch (FileMetadataStore.FileStoreException e) {
+            return Envelope.error(reqId, "FILE_UPLOAD_INIT", e.errorCode(), e.getMessage());
+        }
+    }
+
+    private RouteResult handleUploadFinish(ClientSession session, String reqId, JsonNode payload) {
+        UUID transferId = readUuidField(payload, "transferId");
+        String sha256 = readTextField(payload, "sha256");
+        if (transferId == null || sha256 == null) {
+            return RouteResult.replyOnly(Envelope.error(
+                    reqId,
+                    "FILE_UPLOAD_FINISH",
+                    "BAD_REQUEST",
+                    "FILE_UPLOAD_FINISH requires valid 'transferId' and 'sha256'."));
+        }
+
+        try {
+            FileEntryRecord committed =
+                    uploadStagingManager.finishUpload(session.connId(), transferId, sha256);
+
+            ObjectNode resp = JsonCodec.newObject();
+            resp.put("groupId", committed.groupId());
+            resp.put("path", committed.relativePath());
+            resp.put("size", committed.size());
+            resp.put("sha256", committed.sha256());
+            resp.put("author", committed.author());
+            resp.put("modified", committed.modifiedAt());
+
+            ObjectNode eventPayload = JsonCodec.newObject();
+            eventPayload.put("groupId", committed.groupId());
+            eventPayload.put("path", committed.relativePath());
+            eventPayload.put("byUser", committed.author());
+            eventPayload.put("size", committed.size());
+            eventPayload.put("sha256", committed.sha256());
+
+            Envelope push = Envelope.event("GROUP_FILE_ADDED", eventPayload);
+            List<OutboundEvent> events = broadcastToOtherMembers(committed.groupId(), session.userId(), push);
+            return new RouteResult(Envelope.ok(reqId, "FILE_UPLOAD_FINISH", resp), events);
+        } catch (FileMetadataStore.FileStoreException e) {
+            return RouteResult.replyOnly(Envelope.error(reqId, "FILE_UPLOAD_FINISH", e.errorCode(), e.getMessage()));
+        }
+    }
+
+    private Envelope handleUploadAbort(ClientSession session, String reqId, JsonNode payload) {
+        UUID transferId = readUuidField(payload, "transferId");
+        if (transferId == null) {
+            return Envelope.error(
+                    reqId, "FILE_UPLOAD_ABORT", "BAD_REQUEST", "FILE_UPLOAD_ABORT requires valid 'transferId'.");
+        }
+        try {
+            uploadStagingManager.abortUpload(session.connId(), transferId);
+            ObjectNode resp = JsonCodec.newObject();
+            resp.put("transferId", transferId.toString());
+            resp.put("aborted", true);
+            return Envelope.ok(reqId, "FILE_UPLOAD_ABORT", resp);
+        } catch (FileMetadataStore.FileStoreException e) {
+            return Envelope.error(reqId, "FILE_UPLOAD_ABORT", e.errorCode(), e.getMessage());
+        }
+    }
+
     private List<OutboundEvent> broadcastToOtherMembers(long groupId, long actorUserId, Envelope event) {
         List<Long> memberIds = groupStore.listMemberUserIds(groupId);
         List<OutboundEvent> events = new ArrayList<>();
@@ -514,6 +650,11 @@ public final class RequestRouter {
     }
 
     private static Long readPositiveLongField(JsonNode payload, String field) {
+        Long val = readNonNegativeLongField(payload, field);
+        return (val != null && val > 0) ? val : null;
+    }
+
+    private static Long readNonNegativeLongField(JsonNode payload, String field) {
         if (payload == null || !payload.isObject()) {
             return null;
         }
@@ -522,7 +663,19 @@ public final class RequestRouter {
             return null;
         }
         long id = value.asLong();
-        return id > 0 ? id : null;
+        return id >= 0 ? id : null;
+    }
+
+    private static UUID readUuidField(JsonNode payload, String field) {
+        String raw = readTextField(payload, field);
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            return UUID.fromString(raw.trim());
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
     }
 
     private static String safeReqId(Envelope env) {

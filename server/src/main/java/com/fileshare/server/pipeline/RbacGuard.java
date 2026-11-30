@@ -25,7 +25,10 @@ public final class RbacGuard {
             "GROUP_LEAVE",
             "DIR_LIST",
             "DIR_CREATE",
-            "FILE_INFO");
+            "FILE_INFO",
+            "FILE_UPLOAD_INIT",
+            "FILE_UPLOAD_FINISH",
+            "FILE_UPLOAD_ABORT");
 
     /**
      * Checks whether the session is permitted to invoke a known command.
