@@ -1,0 +1,47 @@
+package com.fileshare.client;
+
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fileshare.client.net.Envelope;
+import com.fileshare.client.net.JsonCodec;
+import com.fileshare.client.net.ServerConnection;
+import com.fileshare.client.net.WireLogger;
+
+import java.io.IOException;
+
+/**
+ * Entry point for the File Sharing Client module.
+ */
+public final class ClientMain {
+
+    public static final String DEFAULT_HOST = "127.0.0.1";
+    public static final int DEFAULT_PORT = 9090;
+
+    private ClientMain() {
+    }
+
+    public static void main(String[] args) throws IOException {
+        String host = DEFAULT_HOST;
+        int port = DEFAULT_PORT;
+
+        for (int i = 0; i < args.length; i++) {
+            if ("--host".equals(args[i]) && i + 1 < args.length) {
+                host = args[++i];
+            } else if ("--port".equals(args[i]) && i + 1 < args.length) {
+                port = Integer.parseInt(args[++i]);
+            }
+        }
+
+        try (ServerConnection connection = new ServerConnection()) {
+            connection.connect(host, port);
+            ObjectNode payload = JsonCodec.newObject();
+            payload.put("timestamp", System.currentTimeMillis());
+            Envelope response = connection.sendRequest("HEARTBEAT_PING", payload);
+
+            synchronized (WireLogger.CONSOLE_LOCK) {
+                System.out.println("[CLIENT] HEARTBEAT_PING ok=" + response.isOk()
+                        + " payload=" + response.payload());
+                System.out.flush();
+            }
+        }
+    }
+}
