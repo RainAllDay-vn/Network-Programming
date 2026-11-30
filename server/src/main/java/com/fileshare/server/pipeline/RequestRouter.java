@@ -8,6 +8,7 @@ import com.fileshare.server.net.ClientSession;
 import com.fileshare.server.net.Envelope;
 import com.fileshare.server.net.JsonCodec;
 import com.fileshare.server.net.LtvFrame;
+import com.fileshare.server.storage.DownloadStreamer;
 import com.fileshare.server.storage.FileEntryRecord;
 import com.fileshare.server.storage.FileMetadataStore;
 import com.fileshare.server.storage.GroupRecord;
@@ -18,6 +19,7 @@ import com.fileshare.server.storage.UploadStagingManager;
 import com.fileshare.server.storage.UserRecord;
 import com.fileshare.server.storage.UserStore;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -48,13 +50,15 @@ public final class RequestRouter {
             "FILE_INFO",
             "FILE_UPLOAD_INIT",
             "FILE_UPLOAD_FINISH",
-            "FILE_UPLOAD_ABORT");
+            "FILE_UPLOAD_ABORT",
+            "FILE_DOWNLOAD_INIT");
 
     private final UserStore userStore;
     private final GroupStore groupStore;
     private final FileMetadataStore fileMetadataStore;
     private final GroupLockManager lockManager;
     private final UploadStagingManager uploadStagingManager;
+    private final DownloadStreamer downloadStreamer;
     private final RbacGuard rbacGuard;
 
     public RequestRouter(
@@ -63,7 +67,14 @@ public final class RequestRouter {
             FileMetadataStore fileMetadataStore,
             GroupLockManager lockManager,
             UploadStagingManager uploadStagingManager) {
-        this(userStore, groupStore, fileMetadataStore, lockManager, uploadStagingManager, new RbacGuard());
+        this(
+                userStore,
+                groupStore,
+                fileMetadataStore,
+                lockManager,
+                uploadStagingManager,
+                new DownloadStreamer(fileMetadataStore, lockManager, uploadStagingManager),
+                new RbacGuard());
     }
 
     public RequestRouter(
@@ -72,12 +83,31 @@ public final class RequestRouter {
             FileMetadataStore fileMetadataStore,
             GroupLockManager lockManager,
             UploadStagingManager uploadStagingManager,
+            DownloadStreamer downloadStreamer) {
+        this(
+                userStore,
+                groupStore,
+                fileMetadataStore,
+                lockManager,
+                uploadStagingManager,
+                downloadStreamer,
+                new RbacGuard());
+    }
+
+    public RequestRouter(
+            UserStore userStore,
+            GroupStore groupStore,
+            FileMetadataStore fileMetadataStore,
+            GroupLockManager lockManager,
+            UploadStagingManager uploadStagingManager,
+            DownloadStreamer downloadStreamer,
             RbacGuard rbacGuard) {
         this.userStore = Objects.requireNonNull(userStore, "userStore");
         this.groupStore = Objects.requireNonNull(groupStore, "groupStore");
         this.fileMetadataStore = Objects.requireNonNull(fileMetadataStore, "fileMetadataStore");
         this.lockManager = Objects.requireNonNull(lockManager, "lockManager");
         this.uploadStagingManager = Objects.requireNonNull(uploadStagingManager, "uploadStagingManager");
+        this.downloadStreamer = Objects.requireNonNull(downloadStreamer, "downloadStreamer");
         this.rbacGuard = Objects.requireNonNull(rbacGuard, "rbacGuard");
     }
 
@@ -121,6 +151,7 @@ public final class RequestRouter {
             case "FILE_UPLOAD_INIT" -> RouteResult.replyOnly(handleUploadInit(session, reqId, request.payload()));
             case "FILE_UPLOAD_FINISH" -> handleUploadFinish(session, reqId, request.payload());
             case "FILE_UPLOAD_ABORT" -> RouteResult.replyOnly(handleUploadAbort(session, reqId, request.payload()));
+            case "FILE_DOWNLOAD_INIT" -> handleDownloadInit(session, reqId, request.payload());
             default -> RouteResult.replyOnly(
                     Envelope.error(reqId, cmd, "UNKNOWN_COMMAND", "Unsupported command: " + cmd));
         };
@@ -619,6 +650,56 @@ public final class RequestRouter {
         }
     }
 
+    private RouteResult handleDownloadInit(ClientSession session, String reqId, JsonNode payload) {
+        Long groupId = readPositiveLongField(payload, "groupId");
+        String filePath = readTextField(payload, "filePath");
+        if (groupId == null || filePath == null) {
+            return RouteResult.replyOnly(Envelope.error(
+                    reqId,
+                    "FILE_DOWNLOAD_INIT",
+                    "BAD_REQUEST",
+                    "FILE_DOWNLOAD_INIT requires 'groupId' and 'filePath'."));
+        }
+
+        long offset = 0L;
+        if (payload != null && payload.has("offset") && !payload.get("offset").isNull()) {
+            Long parsedOffset = readNonNegativeLongField(payload, "offset");
+            if (parsedOffset == null) {
+                return RouteResult.replyOnly(Envelope.error(
+                        reqId,
+                        "FILE_DOWNLOAD_INIT",
+                        "INVALID_OFFSET",
+                        "Download 'offset' must be a non-negative integer."));
+            }
+            offset = parsedOffset;
+        }
+
+        Optional<Envelope> denied =
+                rbacGuard.requireGroupMember(session, groupStore, reqId, "FILE_DOWNLOAD_INIT", groupId);
+        if (denied.isPresent()) {
+            return RouteResult.replyOnly(denied.get());
+        }
+
+        try {
+            DownloadStreamer.PreparedDownload prep =
+                    downloadStreamer.prepareDownload(session.connId(), groupId, filePath, offset);
+
+            ObjectNode resp = JsonCodec.newObject();
+            resp.put("transferId", prep.transferId().toString());
+            resp.put("fileSize", prep.fileSize());
+            resp.put("sha256", prep.sha256());
+            resp.put("offset", prep.offset());
+
+            return new RouteResult(
+                    Envelope.ok(reqId, "FILE_DOWNLOAD_INIT", resp),
+                    List.of(),
+                    s -> downloadStreamer.streamChunks(prep, s),
+                    prep);
+        } catch (FileMetadataStore.FileStoreException e) {
+            return RouteResult.replyOnly(Envelope.error(reqId, "FILE_DOWNLOAD_INIT", e.errorCode(), e.getMessage()));
+        }
+    }
+
     private List<OutboundEvent> broadcastToOtherMembers(long groupId, long actorUserId, Envelope event) {
         List<Long> memberIds = groupStore.listMemberUserIds(groupId);
         List<OutboundEvent> events = new ArrayList<>();
@@ -689,9 +770,58 @@ public final class RequestRouter {
     public record OutboundEvent(long targetUserId, Envelope event) {
     }
 
-    public record RouteResult(Envelope response, List<OutboundEvent> events) {
+    @FunctionalInterface
+    public interface PostResponseTask {
+        void run(ClientSession session) throws IOException;
+    }
+
+    public static final class RouteResult implements AutoCloseable {
+        private final Envelope response;
+        private final List<OutboundEvent> events;
+        private final PostResponseTask postTask;
+        private final AutoCloseable resource;
+
+        public RouteResult(Envelope response, List<OutboundEvent> events) {
+            this(response, events, null, null);
+        }
+
+        public RouteResult(
+                Envelope response,
+                List<OutboundEvent> events,
+                PostResponseTask postTask,
+                AutoCloseable resource) {
+            this.response = Objects.requireNonNull(response, "response");
+            this.events = events == null ? List.of() : events;
+            this.postTask = postTask;
+            this.resource = resource;
+        }
+
         public static RouteResult replyOnly(Envelope response) {
-            return new RouteResult(response, List.of());
+            return new RouteResult(response, List.of(), null, null);
+        }
+
+        public Envelope response() {
+            return response;
+        }
+
+        public List<OutboundEvent> events() {
+            return events;
+        }
+
+        public void runPostTask(ClientSession session) throws IOException {
+            if (postTask != null) {
+                postTask.run(session);
+            }
+        }
+
+        @Override
+        public void close() {
+            if (resource != null) {
+                try {
+                    resource.close();
+                } catch (Exception ignored) {
+                }
+            }
         }
     }
 }

@@ -28,7 +28,8 @@ public final class RbacGuard {
             "FILE_INFO",
             "FILE_UPLOAD_INIT",
             "FILE_UPLOAD_FINISH",
-            "FILE_UPLOAD_ABORT");
+            "FILE_UPLOAD_ABORT",
+            "FILE_DOWNLOAD_INIT");
 
     /**
      * Checks whether the session is permitted to invoke a known command.

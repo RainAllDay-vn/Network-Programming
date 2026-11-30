@@ -47,6 +47,10 @@ public final class UploadStagingManager {
         return tmpDir;
     }
 
+    public boolean hasActiveUpload(String connId) {
+        return connId != null && activeByConnId.containsKey(connId);
+    }
+
     public UploadSession initUpload(
             String connId,
             long userId,

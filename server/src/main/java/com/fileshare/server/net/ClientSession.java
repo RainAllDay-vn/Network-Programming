@@ -171,9 +171,11 @@ public final class ClientSession implements Runnable, AutoCloseable {
                     throw new ProtocolException("Expected REQUEST from client, got: " + request.kind());
                 }
 
-                RequestRouter.RouteResult result = router.route(this, request);
-                sendEnvelope(result.response());
-                dispatchEvents(result.events());
+                try (RequestRouter.RouteResult result = router.route(this, request)) {
+                    sendEnvelope(result.response());
+                    dispatchEvents(result.events());
+                    result.runPostTask(this);
+                }
             }
         } catch (ProtocolException e) {
             closeReason = "protocol error: " + e.getMessage();

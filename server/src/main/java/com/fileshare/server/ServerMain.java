@@ -4,6 +4,7 @@ import com.fileshare.server.concurrency.GroupLockManager;
 import com.fileshare.server.net.SessionRegistry;
 import com.fileshare.server.net.TcpServer;
 import com.fileshare.server.pipeline.RequestRouter;
+import com.fileshare.server.storage.DownloadStreamer;
 import com.fileshare.server.storage.FileMetadataStore;
 import com.fileshare.server.storage.GroupStore;
 import com.fileshare.server.storage.UploadStagingManager;
@@ -35,9 +36,11 @@ public final class ServerMain {
         GroupLockManager lockManager = new GroupLockManager();
         UploadStagingManager uploadStagingManager =
                 new UploadStagingManager(storageRoot, groupStore, fileMetadataStore, lockManager);
+        DownloadStreamer downloadStreamer =
+                new DownloadStreamer(fileMetadataStore, lockManager, uploadStagingManager);
         SessionRegistry registry = new SessionRegistry();
         RequestRouter router = new RequestRouter(
-                userStore, groupStore, fileMetadataStore, lockManager, uploadStagingManager);
+                userStore, groupStore, fileMetadataStore, lockManager, uploadStagingManager, downloadStreamer);
         TcpServer server = new TcpServer(port, registry, router);
         server.start();
 
