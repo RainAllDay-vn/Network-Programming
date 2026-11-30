@@ -9,15 +9,20 @@ import com.fileshare.server.net.SessionRegistry;
 import com.fileshare.server.net.TcpServer;
 import com.fileshare.server.net.WireLogger;
 import com.fileshare.server.pipeline.RequestRouter;
+import com.fileshare.server.storage.UserStore;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.Socket;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.stream.Stream;
 
 /**
  * Pure-Java verification suite for Slice 0 wire framing, JSON envelopes,
@@ -37,8 +42,10 @@ public final class Slice0VerificationRunner {
             }
         });
 
+        Path tempStorage = Files.createTempDirectory("slice0-verify-");
+        UserStore userStore = new UserStore(tempStorage);
         SessionRegistry registry = new SessionRegistry();
-        RequestRouter router = new RequestRouter();
+        RequestRouter router = new RequestRouter(userStore);
 
         try (TcpServer server = new TcpServer(0, registry, router)) {
             server.start();
@@ -58,6 +65,7 @@ public final class Slice0VerificationRunner {
             System.out.println("=== ALL 8 SLICE 0 TESTS PASSED ===");
         } finally {
             WireLogger.resetSink();
+            deleteRecursively(tempStorage);
         }
     }
 
@@ -267,6 +275,17 @@ public final class Slice0VerificationRunner {
     private static void assertEquals(Object expected, Object actual, String msg) {
         if (expected == null ? actual != null : !expected.equals(actual)) {
             throw new AssertionError(msg + " -> expected=" + expected + ", actual=" + actual);
+        }
+    }
+
+    private static void deleteRecursively(Path dir) throws IOException {
+        if (!Files.exists(dir)) {
+            return;
+        }
+        try (Stream<Path> walk = Files.walk(dir)) {
+            for (Path p : walk.sorted(Comparator.reverseOrder()).toList()) {
+                Files.deleteIfExists(p);
+            }
         }
     }
 }

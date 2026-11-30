@@ -3,9 +3,11 @@ package com.fileshare.server;
 import com.fileshare.server.net.SessionRegistry;
 import com.fileshare.server.net.TcpServer;
 import com.fileshare.server.pipeline.RequestRouter;
+import com.fileshare.server.storage.UserStore;
 import com.fileshare.server.tui.ServerTui;
 
 import java.io.IOException;
+import java.nio.file.Path;
 import java.util.concurrent.CountDownLatch;
 
 /**
@@ -14,15 +16,18 @@ import java.util.concurrent.CountDownLatch;
 public final class ServerMain {
 
     public static final int DEFAULT_PORT = 9090;
+    public static final String DEFAULT_STORAGE_DIR = "server/storage";
 
     private ServerMain() {
     }
 
     public static void main(String[] args) throws IOException, InterruptedException {
         int port = parsePort(args);
+        Path storageRoot = parseStorage(args).toAbsolutePath().normalize();
 
+        UserStore userStore = new UserStore(storageRoot);
         SessionRegistry registry = new SessionRegistry();
-        RequestRouter router = new RequestRouter();
+        RequestRouter router = new RequestRouter(userStore);
         TcpServer server = new TcpServer(port, registry, router);
         server.start();
 
@@ -44,5 +49,15 @@ public final class ServerMain {
             }
         }
         return port;
+    }
+
+    static Path parseStorage(String[] args) {
+        String storage = DEFAULT_STORAGE_DIR;
+        for (int i = 0; i < args.length; i++) {
+            if ("--storage".equals(args[i]) && i + 1 < args.length) {
+                storage = args[++i];
+            }
+        }
+        return Path.of(storage);
     }
 }
