@@ -67,6 +67,7 @@ public final class ClientTui {
         add("unknown [cmd]", "Test unsupported command error", this::handleUnknownCommand, "6");
         new AccountCommands(console, clientState).register(this);
         new GroupCommands(console, clientState).register(this);
+        new FileCommands(console, clientState).register(this);
     }
 
     void section(String title) {

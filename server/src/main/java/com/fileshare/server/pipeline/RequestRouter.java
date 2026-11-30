@@ -7,11 +7,13 @@ import com.fileshare.server.net.ClientSession;
 import com.fileshare.server.net.Envelope;
 import com.fileshare.server.net.SessionRegistry;
 import com.fileshare.server.storage.ActivityLog;
+import com.fileshare.server.storage.FileStore;
 import com.fileshare.server.storage.GroupStore;
 import com.fileshare.server.storage.Sequences;
 import com.fileshare.server.storage.UserStore;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.List;
@@ -39,11 +41,14 @@ public final class RequestRouter {
         GroupStore groups = new GroupStore(storageRoot, ids);
         Access access = new Access(groups);
         Locks locks = new Locks(new GroupLockManager());
-        Notifier notifier = new Notifier(registry);
+        Notifier notifier = new Notifier(registry, groups);
+        FileStore files = new FileStore(storageRoot, ids);
+        Paths paths = new Paths(files);
         Path groupFolders = storageRoot.resolve("groups");
 
         new AccountCommands(userStore).register(this);
         new GroupCommands(groups, userStore, access, locks, notifier, groupFolders).register(this);
+        new FileCommands(files, userStore, access, locks, paths, notifier).register(this);
     }
 
     public ActivityLog activity() {
@@ -88,6 +93,9 @@ public final class RequestRouter {
             return Envelope.ok(reqId, cmd, handler.handle(session, new Payload(payload)));
         } catch (ApiException e) {
             return Envelope.error(reqId, cmd, e.code(), e.getMessage());
+        } catch (UncheckedIOException e) {
+            System.err.println("[SERVER ERROR] " + cmd + " failed: " + e.getCause());
+            return Envelope.error(reqId, cmd, "INTERNAL_ERROR", "Internal server error.");
         }
     }
 
