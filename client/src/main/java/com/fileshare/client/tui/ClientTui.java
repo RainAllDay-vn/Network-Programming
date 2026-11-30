@@ -66,6 +66,7 @@ public final class ClientTui {
         add("disconnect", "Close TCP connection", args -> handleDisconnect(), "7");
         add("unknown [cmd]", "Test unsupported command error", this::handleUnknownCommand, "6");
         new AccountCommands(console, clientState).register(this);
+        new GroupCommands(console, clientState).register(this);
     }
 
     void section(String title) {
@@ -220,8 +221,11 @@ public final class ClientTui {
         if (st == ConnectionState.DISCONNECTED) {
             status = "[State: DISCONNECTED]";
         } else if (clientState.isAuthenticated()) {
+            String place = clientState.groupId() == 0
+                    ? ""
+                    : " | group #" + clientState.groupId() + ":" + clientState.directory();
             status = "[State: " + st + " " + connection.host() + ":" + connection.port()
-                    + " | user=" + clientState.username() + " (id=" + clientState.userId() + ")]";
+                    + " | user=" + clientState.username() + " (id=" + clientState.userId() + ")" + place + "]";
         } else {
             status = "[State: " + st + " " + connection.host() + ":" + connection.port() + " | guest]";
         }

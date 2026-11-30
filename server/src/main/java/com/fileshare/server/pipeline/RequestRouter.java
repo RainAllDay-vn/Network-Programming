@@ -2,9 +2,13 @@ package com.fileshare.server.pipeline;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fileshare.server.concurrency.GroupLockManager;
 import com.fileshare.server.net.ClientSession;
 import com.fileshare.server.net.Envelope;
+import com.fileshare.server.net.SessionRegistry;
 import com.fileshare.server.storage.ActivityLog;
+import com.fileshare.server.storage.GroupStore;
+import com.fileshare.server.storage.Sequences;
 import com.fileshare.server.storage.UserStore;
 
 import java.io.IOException;
@@ -26,10 +30,20 @@ public final class RequestRouter {
     private final RbacGuard rbacGuard = new RbacGuard();
     private final ActivityLog activity;
 
-    public RequestRouter(Path storageRoot, UserStore userStore) throws IOException {
+    public RequestRouter(Path storageRoot, UserStore userStore, SessionRegistry registry) throws IOException {
         Objects.requireNonNull(userStore, "userStore");
+        Objects.requireNonNull(registry, "registry");
         this.activity = new ActivityLog(storageRoot);
+
+        Sequences ids = new Sequences(storageRoot);
+        GroupStore groups = new GroupStore(storageRoot, ids);
+        Access access = new Access(groups);
+        Locks locks = new Locks(new GroupLockManager());
+        Notifier notifier = new Notifier(registry);
+        Path groupFolders = storageRoot.resolve("groups");
+
         new AccountCommands(userStore).register(this);
+        new GroupCommands(groups, userStore, access, locks, notifier, groupFolders).register(this);
     }
 
     public ActivityLog activity() {

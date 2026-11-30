@@ -39,8 +39,9 @@ final class TestSupport {
 
         Server(Path storage) throws IOException {
             this.storage = storage;
-            this.router = new RequestRouter(storage, new UserStore(storage));
-            this.tcp = new TcpServer(0, new SessionRegistry(), router);
+            SessionRegistry registry = new SessionRegistry();
+            this.router = new RequestRouter(storage, new UserStore(storage), registry);
+            this.tcp = new TcpServer(0, registry, router);
             tcp.start();
         }
 

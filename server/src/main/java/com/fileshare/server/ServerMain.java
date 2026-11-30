@@ -27,7 +27,7 @@ public final class ServerMain {
 
         UserStore userStore = new UserStore(storageRoot);
         SessionRegistry registry = new SessionRegistry();
-        RequestRouter router = new RequestRouter(storageRoot, userStore);
+        RequestRouter router = new RequestRouter(storageRoot, userStore, registry);
         TcpServer server = new TcpServer(port, registry, router);
         server.start();
 

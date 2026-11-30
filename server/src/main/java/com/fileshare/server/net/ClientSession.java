@@ -18,6 +18,9 @@ import java.util.HashSet;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 
 /**
  * Per-connection server worker that reads LTV frames sequentially and serializes outbound writes.
@@ -36,6 +39,11 @@ public final class ClientSession implements Runnable, AutoCloseable {
     private final RequestRouter router;
     private final Object sendLock = new Object();
     private final Set<UUID> rejectedTransfers = new HashSet<>();
+    private final ExecutorService events = Executors.newSingleThreadExecutor(task -> {
+        Thread thread = new Thread(task, "session-events");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     private volatile ConnectionState state = ConnectionState.CONNECTED;
     private volatile Long userId;
@@ -129,6 +137,24 @@ public final class ClientSession implements Runnable, AutoCloseable {
             WireLogger.logTx(peerLabel(), wire);
             out.write(wire);
             out.flush();
+        }
+    }
+
+    /**
+     * Queues an event for delivery without blocking the thread that caused it, so one slow
+     * connection cannot stall other users. Events keep their order.
+     */
+    public void push(Envelope event) {
+        try {
+            events.execute(() -> {
+                try {
+                    sendEnvelope(event);
+                } catch (IOException ignored) {
+                    // The connection is closing; the user will see the change through list commands.
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+            // Already closed.
         }
     }
 
@@ -247,6 +273,7 @@ public final class ClientSession implements Runnable, AutoCloseable {
         }
         String labelBeforeClear = peerLabel();
         closed = true;
+        events.shutdown();
         clearUser();
         state = ConnectionState.DISCONNECTED;
         registry.unregister(this);

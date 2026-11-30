@@ -44,7 +44,7 @@ public final class Slice1VerificationRunner {
     private static void runSuite(Path storageDir) throws Exception {
         UserStore userStore = new UserStore(storageDir);
         SessionRegistry registry = new SessionRegistry();
-        RequestRouter router = new RequestRouter(storageDir, userStore);
+        RequestRouter router = new RequestRouter(storageDir, userStore, registry);
 
         try (TcpServer server = new TcpServer(0, registry, router)) {
             server.start();
@@ -175,7 +175,7 @@ public final class Slice1VerificationRunner {
         assertEquals(2, reloadedStore.count(), "Reloaded 2 users from users.csv");
 
         SessionRegistry registry = new SessionRegistry();
-        RequestRouter router = new RequestRouter(storageDir, reloadedStore);
+        RequestRouter router = new RequestRouter(storageDir, reloadedStore, registry);
         try (TcpServer server = new TcpServer(0, registry, router)) {
             server.start();
             try (Socket s = new Socket("127.0.0.1", server.actualPort())) {

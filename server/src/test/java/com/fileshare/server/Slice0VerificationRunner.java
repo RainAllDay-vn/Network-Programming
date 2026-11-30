@@ -45,7 +45,7 @@ public final class Slice0VerificationRunner {
         Path tempStorage = Files.createTempDirectory("slice0-verify-");
         UserStore userStore = new UserStore(tempStorage);
         SessionRegistry registry = new SessionRegistry();
-        RequestRouter router = new RequestRouter(tempStorage, userStore);
+        RequestRouter router = new RequestRouter(tempStorage, userStore, registry);
 
         try (TcpServer server = new TcpServer(0, registry, router)) {
             server.start();
