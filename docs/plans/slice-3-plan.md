@@ -55,8 +55,8 @@
 ---
 
 ## Deliverable Checklist for Slice 3
-- [ ] `GroupLockManager` (`ReentrantReadWriteLock` per group)
-- [ ] `FileEntryRecord` + `FileMetadataStore` (`entries.csv`) + path traversal guard
-- [ ] `RbacGuard` + `RequestRouter` handlers for `DIR_LIST`, `DIR_CREATE`, `FILE_INFO`
-- [ ] `ClientState` + `ClientTui` workspace navigation (`use`, `ls`, `cd`, `mkdir`, `info`)
-- [ ] Passing `Slice0`–`Slice3` verification suites and live TUI verification
+- [x] `GroupLockManager` (`ReentrantReadWriteLock` per group)
+- [x] `FileEntryRecord` + `FileMetadataStore` (`entries.csv`) + path traversal guard
+- [x] `RbacGuard` + `RequestRouter` handlers for `DIR_LIST`, `DIR_CREATE`, `FILE_INFO`
+- [x] `ClientState` + `ClientTui` workspace navigation (`use`, `ls`, `cd`, `mkdir`, `info`)
+- [x] Passing `Slice0`–`Slice3` verification suites and live TUI verification
