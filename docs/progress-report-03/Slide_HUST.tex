@@ -1,0 +1,388 @@
+\documentclass[t,aspectratio=169]{beamer}
+\usepackage[utf8]{vietnam}
+\usepackage{lmodern}
+\usepackage{booktabs,tabularx}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcommand{\contract}[1]{%
+  \par\smallskip
+  \begingroup\footnotesize\renewcommand{\arraystretch}{1.42}%
+  \begin{tabularx}{\linewidth}{@{}p{3.35cm}YY@{}}
+    \toprule
+    \textbf{Command} & \textbf{Request payload} & \textbf{Successful response payload} \\
+    \midrule
+    #1
+    \bottomrule
+  \end{tabularx}%
+  \endgroup
+  \par
+}
+
+\def\slideContentLeftMargin{0.6cm}
+\def\slideContentRightMargin{0.6cm}
+\def\hustHeaderHeight{0.45cm}
+\def\slideContentBotMargin{1.2cm}
+\def\slideContentTopPadding{0cm}
+
+% Reuse the exact theme and artwork from the previous report.
+\makeatletter
+\def\input@path{{../progress-report-02/}}
+\makeatother
+\usepackage[blue,169]{beamerthemeHUST}
+\graphicspath{{../progress-report-02/images/}}
+\addtobeamertemplate{frametitle}{}{\vspace{0.30cm}}
+
+\renewcommand{\titlePageTitleX}{-0.5cm}
+\renewcommand{\titlePageTitleY}{-0.5cm}
+\renewcommand{\hustTitleAlign}{\alignLeft}
+\renewcommand{\hustSubtitleAlign}{\alignLeft}
+\renewcommand{\hustAuthorAlign}{\alignLeft}
+\renewcommand{\hustInstAlign}{\alignLeft}
+
+\title{BUILDING A FILE SHARING APPLICATION}
+\subtitle{3rd Progress Report: Protocol Behavior \& Live Demo}
+\author[Cao Van Dong, Luong Ngoc Vu Long, Tran Le Minh]{%
+Cao Van Dong \texorpdfstring{\\}{, }
+Luong Ngoc Vu Long \texorpdfstring{\\}{, }
+Tran Le Minh}
+
+% A PNG in screenshots/ overrides the transcript image from the local rehearsal.
+\newcommand{\democapture}[2]{%
+  \par\smallskip\centering
+  \IfFileExists{screenshots/#1}{%
+    \includegraphics[width=\linewidth,height=3.55cm,keepaspectratio]{screenshots/#1}%
+  }{\IfFileExists{rehearsal/#1}{%
+    \includegraphics[width=\linewidth,height=3.55cm,keepaspectratio]{rehearsal/#1}%
+  }{\fbox{\parbox[c][3.25cm][c]{0.96\linewidth}{\centering\small #2}}}}%
+  \par\smallskip
+}
+
+\newcommand{\demowalkthrough}[4]{%
+  {\democapture{#1}{#2}}%
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.48\textwidth}
+      \footnotesize
+      \begin{block}{Server behavior}#3\end{block}
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \footnotesize
+      \begin{block}{What the terminal shows}#4\end{block}
+    \end{column}
+  \end{columns}%
+}
+
+\begin{document}
+
+\husttitlepage
+
+\resetPageCount
+\showPageNumber
+\useStyleHustFull
+\useThinBar
+\setbeamertemplate{background canvas}{%
+    \includegraphics[width=\paperwidth,height=\paperheight]{hust-blue-169-content-hust-full.png}%
+}
+\setbeamertemplate{background}{\drawHustPageNum}
+
+\begin{frame}{How the implementation is organized}
+\small
+\begin{center}
+\textbf{Client terminals}\quad $\stackrel{\mbox{\scriptsize TCP / LTV}}{\longleftrightarrow}$\quad
+\textbf{Server}\quad $\longleftrightarrow$\quad
+\textbf{Group storage}
+\end{center}
+\begin{block}{Connections and messages}
+Each client opens one TCP connection. The server reads complete frames and returns a response, pushes an event, or streams file chunks as the operation requires.
+\end{block}
+\begin{block}{Accounts and group workspaces}
+The server binds an authenticated user to each connection. It checks the user's role in the selected group and stores accounts, memberships, and file metadata in CSV. Shared files live on disk.
+\end{block}
+\begin{block}{File transfer}
+The server stages uploads before publishing them. Downloads support resuming at a byte offset, with SHA-256 verification on the client.
+\end{block}
+\smallskip
+\footnotesize Implementation and rehearsal on \texttt{dev} at \texttt{0028f70}.
+\end{frame}
+
+\section{Transport and message format}
+
+\begin{frame}{LTV turns the TCP byte stream into frames}
+\small
+\begin{block}{Outer frame}
+\begin{center}
+\begin{tabular}{|c|c|c|}
+\hline
+Length $N$ (4 bytes, big-endian) & Type (1 byte) & Payload ($N-1$ bytes) \\
+\hline
+\end{tabular}
+\end{center}
+The receiver reads the length first, checks $1\leq N\leq 1{,}048{,}576$, and reads exactly the remaining bytes. The next read starts at the next frame even if TCP split or combined the writes.
+\end{block}
+\begin{block}{Payload types}
+\begin{itemize}
+  \item \texttt{0x00} carries a UTF-8 JSON envelope with version \texttt{v=1}.
+  \item \texttt{0x01} carries a 16-byte transfer UUID, an 8-byte offset, a 4-byte chunk length, and up to 32 KiB of file data.
+\end{itemize}
+\end{block}
+\end{frame}
+
+\begin{frame}{The JSON envelope separates requests, replies, and events}
+\small All four forms carry \texttt{v: 1}. The receiver checks the version and envelope fields before command handling.
+\medskip
+\begin{tabularx}{\linewidth}{@{}p{3.6cm}Y@{}}
+\toprule
+\textbf{Envelope} & \textbf{Fields in addition to \texttt{v}} \\
+\midrule
+\texttt{kind: "REQUEST"} & \texttt{reqId}, \texttt{cmd}, and the command's \texttt{payload} when needed. \\
+\texttt{kind: "RESPONSE"} & Same \texttt{reqId} and \texttt{cmd}, \texttt{ok: true}, and a result \texttt{payload}. \\
+\texttt{kind: "RESPONSE"} & Same \texttt{reqId} and \texttt{cmd}, \texttt{ok: false}, and \texttt{error: \{code, message\}}. \\
+\texttt{kind: "EVENT"} & \texttt{event} and its \texttt{payload}. Events have no \texttt{reqId}. \\
+\bottomrule
+\end{tabularx}
+\medskip
+A decoded request with an unknown command gets \texttt{UNKNOWN\_COMMAND}. A frame or envelope rejected by the codec closes the current server session.
+\end{frame}
+
+\begin{frame}[fragile]{Heartbeat request and response schema}
+\small \texttt{HEARTBEAT\_PING} is available to a connected guest. The server echoes \texttt{timestamp} if supplied and adds \texttt{pong} and \texttt{serverTime} in epoch milliseconds.
+\begin{block}{Request and response from the rehearsal, formatted for reading}
+\footnotesize
+\begin{verbatim}
+{"v":1,"kind":"REQUEST","reqId":"r1","cmd":"HEARTBEAT_PING",
+ "payload":{"timestamp":1796111051716}}
+
+{"v":1,"kind":"RESPONSE","reqId":"r1","cmd":"HEARTBEAT_PING",
+ "ok":true,"payload":{"pong":true,"timestamp":1796111051716,
+                      "serverTime":1796111051943}}
+\end{verbatim}
+\end{block}
+Run \texttt{ping} and match \texttt{reqId} across client TX, server RX, server TX, and client RX.
+\end{frame}
+
+\section{Accounts and group workspace}
+
+\begin{frame}{What the server checks before executing a command}
+\small
+\begin{enumerate}
+  \setlength{\itemsep}{0.22cm}
+  \item \textbf{Frame and message.} Read the complete frame, validate the envelope and check that the command exists.
+  \item \textbf{Session.} Allow registration, login, and ping on a guest connection. Workspace commands require a logged-in user.
+  \item \textbf{Payload and group role.} Each handler validates its inputs and checks membership. Members can browse, create folders, and transfer files. Rename and delete require the group's admin.
+  \item \textbf{Operation and result.} Resolve paths inside the group workspace and acquire a lock where needed. Send a success payload or a structured error. Successful changes can also trigger an event.
+\end{enumerate}
+\end{frame}
+
+\begin{frame}{Account registration, login, and logout}
+\small
+\contract{
+\texttt{AUTH\_REGISTER} & \texttt{username}, \texttt{password}, \texttt{fullName} (strings). &
+\texttt{userId}, \texttt{username}, \texttt{fullName}. \\
+\texttt{AUTH\_LOGIN} & \texttt{username}, \texttt{password} (strings). &
+Same identity fields. The server binds the user to the connection. \\
+\texttt{AUTH\_LOGOUT} & No required fields. &
+\texttt{loggedOut: true}. The socket stays connected. \\
+}
+\medskip
+\begin{block}{What the server validates}
+Registration accepts a 3--32 character username, a password of at least 4 characters, and a 1--100 character full name. Major failures include \texttt{USERNAME\_TAKEN}, \texttt{INVALID\_CREDENTIALS}, and \texttt{ALREADY\_AUTHENTICATED}.
+\end{block}
+\end{frame}
+
+\begin{frame}{Group creation, discovery, and membership queries}
+\small
+\contract{
+\texttt{GROUP\_CREATE} & \texttt{groupName}; optional \texttt{description}. &
+\texttt{groupId}, \texttt{groupName}, \texttt{description}, \texttt{role: "ADMIN"}. \\
+\texttt{GROUP\_LIST} & Optional \texttt{filter}: \texttt{ALL} (default) or \texttt{MY\_GROUPS}. &
+\texttt{filter}, \texttt{groups[]} with \texttt{groupId}, \texttt{name}, \texttt{description}, \texttt{role}, \texttt{adminName}. \\
+\texttt{GROUP\_MEMBERS} & \texttt{groupId}. Requires group membership. &
+\texttt{groupId}, \texttt{members[]} with \texttt{userId}, \texttt{username}, \texttt{fullName}, \texttt{role}, \texttt{joinedAt}. \\
+\texttt{GROUP\_LEAVE} & \texttt{groupId}. Requires group membership. &
+\texttt{groupId}, \texttt{left: true}. The admin gets \texttt{ADMIN\_CANNOT\_LEAVE}. \\
+}
+\medskip
+Group IDs are positive integers. \texttt{groupName} is a 3--64 character string. A listing shows \texttt{role: "NONE"} for a group the caller has not joined.
+\end{frame}
+
+\begin{frame}{Join requests and review schemas}
+\small
+\contract{
+\texttt{GROUP\_JOIN\_REQ} & \texttt{groupId}; optional \texttt{message}. &
+\texttt{joinRequestId}, \texttt{groupId}, \texttt{status: "PENDING"}. \\
+\texttt{GROUP\_JOIN\_LIST} & \texttt{groupId}. Admin only. &
+\texttt{groupId}, \texttt{requests[]} with \texttt{joinRequestId}, \texttt{userId}, \texttt{username}, \texttt{fullName}, \texttt{message}, \texttt{status}, \texttt{createdAt}. \\
+\texttt{GROUP\_JOIN\_REVIEW} & \texttt{joinRequestId}, \texttt{decision}: \texttt{ACCEPT} or \texttt{REJECT}. The server also accepts \texttt{action} as a fallback. &
+\texttt{joinRequestId}, \texttt{groupId}, \texttt{userId}, \texttt{status}: \texttt{ACCEPTED} or \texttt{REJECTED}. \\
+}
+\medskip
+\texttt{joinRequestId} is a positive integer. \texttt{message} is a string of at most 256 characters. Typical errors include \texttt{ALREADY\_MEMBER}, \texttt{NOT\_FOUND}, and \texttt{FORBIDDEN\_NOT\_ADMIN}.
+\end{frame}
+
+\begin{frame}{One join approval produces two different outputs}
+\small Alice runs \texttt{gcreate ProtocolDemo}. Bob runs \texttt{gjoin <groupId>}. After receiving \texttt{JOIN\_REQUESTED}, Alice runs \texttt{greview <requestId> ACCEPT}.
+\demowalkthrough{04-membership.png}{Review response and acceptance event}{%
+  The server receives Alice's review with a \texttt{joinRequestId} and decision. It checks her admin role and records Bob as a member.
+}{%
+  Alice receives a \texttt{RESPONSE} with her \texttt{reqId}. Bob receives a separate \texttt{JOIN\_ACCEPTED} event, identified by its \texttt{joinRequestId}. He can now select the group.
+}
+\end{frame}
+
+\begin{frame}{Browse, create a directory, and inspect a file}
+\small
+\contract{
+\texttt{DIR\_LIST} & \texttt{groupId}; optional \texttt{dirPath} (default \texttt{/}). &
+\texttt{groupId}, \texttt{dirPath}, \texttt{entries[]} with \texttt{name}, \texttt{isDir}, \texttt{size}, \texttt{modified}, \texttt{author}. \\
+\texttt{DIR\_CREATE} & \texttt{groupId}, \texttt{parentPath}, \texttt{dirName}. &
+\texttt{groupId}, \texttt{path}, \texttt{dirName}, \texttt{author}, \texttt{modified}. \\
+\texttt{FILE\_INFO} & \texttt{groupId}, \texttt{filePath}. &
+\texttt{groupId}, \texttt{path}, \texttt{size}, \texttt{sha256}, \texttt{author}, \texttt{timestamp}. \\
+}
+\medskip
+Members and admins can use all three commands. The server reports \texttt{FORBIDDEN\_NOT\_MEMBER} for an existing group when the caller lacks membership.
+\end{frame}
+
+\begin{frame}{Admin rename and delete schemas}
+\small
+\contract{
+\texttt{FILE\_RENAME} & \texttt{groupId}, \texttt{filePath}, \texttt{newName}. &
+\texttt{groupId}, \texttt{oldPath}, \texttt{newPath}, \texttt{modified}. \\
+\texttt{DIR\_RENAME} & \texttt{groupId}, \texttt{path}, \texttt{newName}. & Same fields as file rename. \\
+\texttt{FILE\_DELETE} & \texttt{groupId}, \texttt{filePath}. &
+\texttt{groupId}, \texttt{path}, \texttt{deleted: true}. \\
+\texttt{DIR\_DELETE} & \texttt{groupId}, \texttt{path}; optional Boolean \texttt{recursive} (default \texttt{false}). &
+\texttt{groupId}, \texttt{path}, \texttt{deleted: true}, \texttt{removedEntries}. \\
+}
+\medskip
+The server checks the caller's group admin role before taking the write lock. A busy group produces \texttt{LOCK\_CONFLICT}. A successful mutation can notify other group members.
+\end{frame}
+
+\begin{frame}[fragile]{A rejected delete returns a structured error}
+\small Bob runs \texttt{fdelete /demo.txt}, then \texttt{ls}. The admin check runs before the write lock or filesystem mutation.
+\begin{block}{Request and error from the rehearsal, formatted for reading}
+\footnotesize
+\begin{verbatim}
+{"v":1,"kind":"REQUEST","reqId":"r9","cmd":"FILE_DELETE",
+ "payload":{"groupId":1,"filePath":"/demo.txt"}}
+
+{"v":1,"kind":"RESPONSE","reqId":"r9","cmd":"FILE_DELETE","ok":false,
+ "error":{"code":"FORBIDDEN_NOT_ADMIN",
+          "message":"Only Group Admin can perform FILE_DELETE."}}
+\end{verbatim}
+\end{block}
+The next \texttt{DIR\_LIST} still contains \texttt{demo.txt}.
+\end{frame}
+
+\section{File transfer and lifecycle}
+
+\begin{frame}{Upload command and binary chunk schemas}
+\small
+\contract{
+\texttt{FILE\_UPLOAD\_INIT} & \texttt{groupId}, \texttt{path}, \texttt{fileSize} (integer bytes $\geq 0$). &
+\texttt{transferId} (UUID text), \texttt{chunkSize: 32768}, \texttt{nextOffset: 0}. \\
+\texttt{FILE\_UPLOAD\_FINISH} & \texttt{transferId}, \texttt{sha256} (64 hex characters). &
+\texttt{groupId}, \texttt{path}, \texttt{size}, \texttt{sha256}, \texttt{author}, \texttt{modified}. \\
+\texttt{FILE\_UPLOAD\_ABORT} & \texttt{transferId}. &
+\texttt{transferId}, \texttt{aborted: true}. \\
+}
+\medskip
+\begin{block}{What the server checks}
+The server checks transfer ownership and the next byte offset. Accepted chunks have no individual reply. On rejection the server sends \texttt{cmd="BINARY\_CHUNK"}, \texttt{reqId="n/a"}, and an error such as \texttt{INVALID\_OFFSET}. FINISH can return \texttt{SIZE\_MISMATCH} or \texttt{HASH\_MISMATCH}.
+\end{block}
+\end{frame}
+
+\begin{frame}{Upload evidence ties the three phases to one UUID}
+\small Bob runs \texttt{upload demo.txt /demo.txt} in the selected group.
+\demowalkthrough{02-upload.png}{Upload handshake, chunk, and commit}{%
+  The server allocates a transfer for the destination and size. It accepts chunks for that connection and publishes the file after FINISH passes size and SHA-256 checks.
+}{%
+  Match the UUID in the INIT reply, binary TX and RX, and FINISH request. Check the expected byte offset and the client's \texttt{UPLOAD OK}.
+}
+\end{frame}
+
+\begin{frame}{Download reply and resume schema}
+\small
+\contract{
+\texttt{FILE\_DOWNLOAD\_INIT} & \texttt{groupId}, \texttt{filePath}; optional integer \texttt{offset} (default 0). &
+\texttt{transferId}, \texttt{fileSize}, \texttt{sha256}, \texttt{offset}. Type \texttt{0x01} chunks follow. \\
+}
+\medskip
+\begin{block}{How completion is determined}
+For resume, the client sends the size of its \texttt{.part} file as the offset. The server returns the confirmed offset and streams from there. The client checks total size and digest before saving.
+\end{block}
+\begin{block}{Failure cases}
+An offset outside the file range returns \texttt{INVALID\_OFFSET}. If the group read lock is unavailable the server returns \texttt{LOCK\_CONFLICT}. A digest mismatch is detected by the client.
+\end{block}
+\end{frame}
+
+\begin{frame}{Download evidence shows the same bytes at both ends}
+\small Bob runs \texttt{download /demo.txt received.txt}.
+\demowalkthrough{03-download.png}{Download reply, matching binary frame, and saved file}{%
+  The server checks membership and the requested offset. It returns the total size and digest, then streams bytes from the confirmed offset.
+}{%
+  Match the UUID and offset in the server's binary TX and Bob's RX. The client compares the downloaded file's digest with the INIT reply and prints \texttt{DOWNLOAD VERIFIED OK}.
+}
+\end{frame}
+
+\begin{frame}{How the server handles busy groups and interrupted transfers}
+\small
+\begin{block}{Concurrent access}
+Downloads hold a shared lock for their group. A rename, delete, or upload commit needs an exclusive lock for that same group. If the lock is busy, the server replies with \texttt{LOCK\_CONFLICT}.
+\end{block}
+\begin{block}{Interrupted upload}
+The server discards the staged file on disconnect or timeout. Failed size and digest checks also prevent publication. The client can start a fresh upload.
+\end{block}
+\begin{block}{Interrupted download}
+The client can request a new stream starting at the size of its local \texttt{.part} file. It verifies the full file before saving it under the final name.
+\end{block}
+\end{frame}
+
+\section{Live demonstration}
+
+\begin{frame}{Live demonstration in one client-server session}
+\small Start the server on port \texttt{9090} with a fresh storage directory. Open two client terminals with disposable accounts. Put a small \texttt{demo.txt} in Bob's working directory.
+\begin{enumerate}
+  \setlength{\itemsep}{0.18cm}
+  \item \textbf{Request and response.} Connect both clients and run \texttt{ping}. Match the request and reply at both ends.
+  \item \textbf{Group access.} Register and log in. Alice creates a group, Bob requests access, and Alice approves. Bob selects the group after receiving the event.
+  \item \textbf{Transfer.} Bob uploads and downloads \texttt{demo.txt}. Compare the files with \texttt{Get-FileHash -Path demo.txt,received.txt}.
+  \item \textbf{Permission error.} Bob runs \texttt{fdelete /demo.txt}, then \texttt{ls}. Show the rejection and the file still in the listing.
+\end{enumerate}
+\end{frame}
+
+\begin{frame}{What the wire trace must demonstrate}
+\small
+\begin{block}{Show both terminals live}
+TX prints before the socket write. RX prints as soon as a complete frame is read and before processing. Follow the same message at the sender and receiver.
+\end{block}
+\begin{block}{What the rehearsal verified}
+The group approval event reached Bob, the upload and download completed, and the source and downloaded files had the same SHA-256 digest. The server rejected Bob's delete request.
+\end{block}
+\begin{block}{Full binary logging remains open}
+The current build prints the original JSON payload and up to 16 binary data bytes. The rehearsal file was 14 bytes. Verify complete binary-frame output at both endpoints with a file larger than 16 bytes before claiming the logging requirement is met.
+\end{block}
+\end{frame}
+
+\appendix
+\section{Wire reference}
+
+\begin{frame}{Push event payloads by recipient}
+\footnotesize
+\smallskip
+\renewcommand{\arraystretch}{1.32}
+\begin{tabularx}{\linewidth}{@{}p{4.25cm}p{2.25cm}Y@{}}
+\toprule
+\textbf{Event name} & \textbf{Recipient} & \textbf{Payload fields} \\
+\midrule
+\texttt{JOIN\_REQUESTED} & Group admin & \texttt{joinRequestId}, \texttt{groupId}, \texttt{groupName}, \texttt{applicantUserId}, \texttt{applicantUsername}, \texttt{message}. \\
+\texttt{JOIN\_ACCEPTED}, \texttt{JOIN\_REJECTED} & Applicant & \texttt{joinRequestId}, \texttt{groupId}, \texttt{groupName}. \\
+\texttt{GROUP\_DIR\_CREATED} & Other members & \texttt{groupId}, \texttt{path}, \texttt{byUser}. \\
+\texttt{GROUP\_FILE\_ADDED} & Other members & \texttt{groupId}, \texttt{path}, \texttt{byUser}, \texttt{size}, \texttt{sha256}. \\
+\texttt{GROUP\_FILE\_RENAMED}, \texttt{GROUP\_DIR\_RENAMED} & Other members & \texttt{groupId}, \texttt{oldPath}, \texttt{newPath}, \texttt{byUser}. \\
+\texttt{GROUP\_FILE\_DELETED} & Other members & \texttt{groupId}, \texttt{path}, \texttt{byUser}. \\
+\texttt{GROUP\_DIR\_DELETED} & Other members & \texttt{groupId}, \texttt{path}, \texttt{recursive}, \texttt{byUser}. \\
+\bottomrule
+\end{tabularx}
+\par\smallskip
+The server sends the requester's response first and then pushes each event to the recipient's active sessions.
+\end{frame}
+
+\end{document}
