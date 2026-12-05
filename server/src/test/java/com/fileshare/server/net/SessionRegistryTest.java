@@ -1,0 +1,137 @@
+package com.fileshare.server.net;
+
+import com.fileshare.server.concurrency.GroupLockManager;
+import com.fileshare.server.pipeline.RequestRouter;
+import com.fileshare.server.storage.FileMetadataStore;
+import com.fileshare.server.storage.GroupStore;
+import com.fileshare.server.storage.UploadStagingManager;
+import com.fileshare.server.storage.UserStore;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.net.Socket;
+import java.nio.file.Path;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class SessionRegistryTest {
+
+    @TempDir
+    Path tempDir;
+
+    private UploadStagingManager uploadManager;
+    private RequestRouter router;
+    private SessionRegistry registry;
+
+    @BeforeEach
+    void setUp() throws IOException {
+        WireLogger.setSink(line -> {
+        });
+        UserStore userStore = new UserStore(tempDir);
+        GroupStore groupStore = new GroupStore(tempDir, userStore);
+        FileMetadataStore fileStore = new FileMetadataStore(tempDir, groupStore);
+        GroupLockManager lockManager = new GroupLockManager();
+        uploadManager = new UploadStagingManager(tempDir, groupStore, fileStore, lockManager, 0L, 0L);
+        router = new RequestRouter(userStore, groupStore, fileStore, lockManager, uploadManager);
+        registry = new SessionRegistry();
+    }
+
+    @AfterEach
+    void tearDown() {
+        try {
+            registry.closeAll();
+        } finally {
+            uploadManager.close();
+            WireLogger.resetSink();
+        }
+    }
+
+    @Test
+    void generatesMonotonicConnectionIds() {
+        assertEquals("conn#1", registry.nextConnectionId());
+        assertEquals("conn#2", registry.nextConnectionId());
+        assertEquals("conn#3", registry.nextConnectionId());
+    }
+
+    @Test
+    void findByUserIdReturnsAllConcurrentAuthenticatedSessionsForUser() {
+        ClientSession s1 = newSession();
+        ClientSession s2 = newSession();
+        ClientSession s3 = newSession();
+        ClientSession unauth = newSession();
+
+        registry.register(s1);
+        registry.register(s2);
+        registry.register(s3);
+        registry.register(unauth);
+
+        s1.bindUser(10L, "alice", "Alice");
+        s2.bindUser(10L, "alice", "Alice");
+        s3.bindUser(20L, "bob", "Bob");
+
+        List<ClientSession> aliceSessions = registry.findByUserId(10L);
+        assertEquals(2, aliceSessions.size());
+        assertEquals(java.util.Set.of(s1.connId(), s2.connId()),
+                aliceSessions.stream().map(ClientSession::connId).collect(java.util.stream.Collectors.toSet()));
+
+        List<ClientSession> bobSessions = registry.findByUserId(20L);
+        assertEquals(1, bobSessions.size());
+        assertEquals(s3.connId(), bobSessions.get(0).connId());
+
+        assertTrue(registry.findByUserId(999L).isEmpty());
+    }
+
+    @Test
+    void unregisterRemovesMatchingSessionOnly() {
+        ClientSession s1 = newSession();
+        ClientSession s2 = newSession();
+        s1.bindUser(5L, "alice", "Alice");
+        s2.bindUser(5L, "alice", "Alice");
+
+        registry.register(s1);
+        registry.register(s2);
+        assertEquals(2, registry.count());
+
+        ClientSession imposter = new ClientSession(s1.connId(), new Socket(), registry, router);
+        registry.unregister(imposter);
+        assertEquals(2, registry.count());
+
+        registry.unregister(s1);
+        assertEquals(1, registry.count());
+        List<ClientSession> remaining = registry.findByUserId(5L);
+        assertEquals(1, remaining.size());
+        assertEquals(s2.connId(), remaining.get(0).connId());
+    }
+
+    @Test
+    void closeAllDisconnectsClearsAuthAndEmptiesRegistry() {
+        ClientSession s1 = newSession();
+        ClientSession s2 = newSession();
+        s1.bindUser(1L, "alice", "Alice");
+        s2.bindUser(2L, "bob", "Bob");
+
+        registry.register(s1);
+        registry.register(s2);
+        assertEquals(2, registry.count());
+
+        registry.closeAll();
+
+        assertEquals(0, registry.count());
+        assertTrue(registry.snapshot().isEmpty());
+        assertTrue(registry.findByUserId(1L).isEmpty());
+        assertEquals(ConnectionState.DISCONNECTED, s1.state());
+        assertEquals(ConnectionState.DISCONNECTED, s2.state());
+        assertFalse(s1.isAuthenticated());
+        assertFalse(s2.isAuthenticated());
+    }
+
+    private ClientSession newSession() {
+        return new ClientSession(registry.nextConnectionId(), new Socket(), registry, router);
+    }
+}
