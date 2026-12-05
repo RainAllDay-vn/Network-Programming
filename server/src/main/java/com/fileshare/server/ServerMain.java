@@ -29,13 +29,21 @@ public final class ServerMain {
     public static void main(String[] args) throws IOException, InterruptedException {
         int port = parsePort(args);
         Path storageRoot = parseStorage(args).toAbsolutePath().normalize();
+        long downloadChunkDelayMs = parseDownloadChunkDelayMs(args);
+        long uploadIdleTimeoutMs = parseUploadIdleTimeoutMs(args);
+        long uploadWatchdogIntervalMs = parseUploadWatchdogIntervalMs(args);
 
         UserStore userStore = new UserStore(storageRoot);
         GroupStore groupStore = new GroupStore(storageRoot, userStore);
         FileMetadataStore fileMetadataStore = new FileMetadataStore(storageRoot, groupStore);
         GroupLockManager lockManager = new GroupLockManager();
-        UploadStagingManager uploadStagingManager =
-                new UploadStagingManager(storageRoot, groupStore, fileMetadataStore, lockManager);
+        UploadStagingManager uploadStagingManager = new UploadStagingManager(
+                storageRoot,
+                groupStore,
+                fileMetadataStore,
+                lockManager,
+                uploadIdleTimeoutMs,
+                uploadWatchdogIntervalMs);
         FileMetadataStore.ReconciliationReport report = fileMetadataStore.lastReconciliationReport();
         if (report.hasChanges() || uploadStagingManager.purgedStartupTempCount() > 0) {
             System.out.printf(
@@ -45,8 +53,8 @@ public final class ServerMain {
                     report.prunedMetadata(),
                     report.recoveredDiskEntries());
         }
-        DownloadStreamer downloadStreamer =
-                new DownloadStreamer(fileMetadataStore, lockManager, uploadStagingManager);
+        DownloadStreamer downloadStreamer = new DownloadStreamer(
+                fileMetadataStore, lockManager, uploadStagingManager, downloadChunkDelayMs);
         SessionRegistry registry = new SessionRegistry();
         RequestRouter router = new RequestRouter(
                 userStore, groupStore, fileMetadataStore, lockManager, uploadStagingManager, downloadStreamer);
@@ -83,5 +91,28 @@ public final class ServerMain {
             }
         }
         return Path.of(storage);
+    }
+
+    static long parseDownloadChunkDelayMs(String[] args) {
+        return parseLongArg(args, "--download-chunk-delay-ms", 0L);
+    }
+
+    static long parseUploadIdleTimeoutMs(String[] args) {
+        return parseLongArg(args, "--upload-idle-timeout-ms", UploadStagingManager.DEFAULT_IDLE_TIMEOUT_MS);
+    }
+
+    static long parseUploadWatchdogIntervalMs(String[] args) {
+        return parseLongArg(
+                args, "--upload-watchdog-interval-ms", UploadStagingManager.DEFAULT_WATCHDOG_INTERVAL_MS);
+    }
+
+    private static long parseLongArg(String[] args, String flag, long defaultValue) {
+        long value = defaultValue;
+        for (int i = 0; i < args.length; i++) {
+            if (flag.equals(args[i]) && i + 1 < args.length) {
+                value = Math.max(0L, Long.parseLong(args[++i]));
+            }
+        }
+        return value;
     }
 }
