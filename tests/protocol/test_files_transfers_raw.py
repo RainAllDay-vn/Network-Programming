@@ -230,6 +230,13 @@ def test_directory_listing_info_and_path_traversal_probes(server_factory) -> Non
         evt = _recv_event(admin, "GROUP_DIR_CREATED")
         assert evt == {"groupId": gid, "path": "/docs/sub", "byUser": "dir_member"}
 
+        # Duplicate DIR_CREATE -> ALREADY_EXISTS.
+        _assert_err(
+            member.request("DIR_CREATE", {"groupId": gid, "parentPath": "/", "dirName": "docs"}),
+            "DIR_CREATE",
+            "ALREADY_EXISTS",
+        )
+
         # Seed files in root and nested directory.
         root_bytes = b"root-readme-content"
         nested_bytes = b"nested-binary-data-123456"
@@ -336,6 +343,21 @@ def test_directory_listing_info_and_path_traversal_probes(server_factory) -> Non
         _assert_err(member.request("FILE_INFO", {"groupId": gid, "filePath": "/"}), "FILE_INFO", "BAD_REQUEST")
         _assert_err(member.request("FILE_INFO", {"groupId": gid, "filePath": "/docs"}), "FILE_INFO", "BAD_REQUEST")
         _assert_err(member.request("FILE_INFO", {"groupId": gid, "filePath": "/missing.bin"}), "FILE_INFO", "NOT_FOUND")
+        _assert_err(
+            member.request("FILE_DOWNLOAD_INIT", {"groupId": gid, "filePath": "/missing.bin"}),
+            "FILE_DOWNLOAD_INIT",
+            "NOT_FOUND",
+        )
+        _assert_err(
+            member.request("FILE_DOWNLOAD_INIT", {"groupId": gid, "filePath": "/"}),
+            "FILE_DOWNLOAD_INIT",
+            "BAD_REQUEST",
+        )
+        _assert_err(
+            member.request("FILE_DOWNLOAD_INIT", {"groupId": gid, "filePath": "/docs"}),
+            "FILE_DOWNLOAD_INIT",
+            "BAD_REQUEST",
+        )
 
 
 def test_raw_binary_upload_and_download_roundtrip(server_factory) -> None:
@@ -687,8 +709,10 @@ def test_admin_rename_delete_and_broadcast_events(server_factory) -> None:
 
         _upload_raw(admin, gid, "/notes.txt", b"note-body")
         _recv_event(member, "GROUP_FILE_ADDED")
-        _upload_raw(admin, gid, "/folder/sub.txt", b"sub-body")
+        _upload_raw(admin, gid, "/keep.txt", b"keep-body")
         _recv_event(member, "GROUP_FILE_ADDED")
+        _upload_raw(member, gid, "/folder/sub.txt", b"sub-body")
+        _recv_event(admin, "GROUP_FILE_ADDED")
 
         # FILE_RENAME + GROUP_FILE_RENAMED
         f_ren = _assert_ok(
@@ -705,10 +729,15 @@ def test_admin_rename_delete_and_broadcast_events(server_factory) -> None:
             "newPath": "/notes_v2.txt",
             "byUser": "mgr_admin",
         }
+        _assert_err(
+            admin.request("FILE_RENAME", {"groupId": gid, "filePath": "/keep.txt", "newName": "notes_v2.txt"}),
+            "FILE_RENAME",
+            "ALREADY_EXISTS",
+        )
         _assert_err(member.request("FILE_INFO", {"groupId": gid, "filePath": "/notes.txt"}), "FILE_INFO", "NOT_FOUND")
         _assert_ok(member.request("FILE_INFO", {"groupId": gid, "filePath": "/notes_v2.txt"}), "FILE_INFO")
 
-        # DIR_RENAME + GROUP_DIR_RENAMED (nested entries move with parent).
+        # DIR_RENAME + GROUP_DIR_RENAMED (nested entries move with parent and preserve author).
         d_ren = _assert_ok(
             admin.request("DIR_RENAME", {"groupId": gid, "path": "/folder", "newName": "folder_v2"}),
             "DIR_RENAME",
@@ -722,7 +751,11 @@ def test_admin_rename_delete_and_broadcast_events(server_factory) -> None:
             "byUser": "mgr_admin",
         }
         _assert_err(member.request("FILE_INFO", {"groupId": gid, "filePath": "/folder/sub.txt"}), "FILE_INFO", "NOT_FOUND")
-        _assert_ok(member.request("FILE_INFO", {"groupId": gid, "filePath": "/folder_v2/sub.txt"}), "FILE_INFO")
+        moved_info = _assert_ok(
+            member.request("FILE_INFO", {"groupId": gid, "filePath": "/folder_v2/sub.txt"}),
+            "FILE_INFO",
+        )
+        assert moved_info["author"] == "mgr_member"
 
         # FILE_DELETE + GROUP_FILE_DELETED
         f_del = _assert_ok(
@@ -737,7 +770,12 @@ def test_admin_rename_delete_and_broadcast_events(server_factory) -> None:
         }
         _assert_err(member.request("FILE_INFO", {"groupId": gid, "filePath": "/notes_v2.txt"}), "FILE_INFO", "NOT_FOUND")
 
-        # DIR_DELETE recursive=False fails on non-empty dir, succeeds on empty dir.
+        # Root '/' cannot be deleted; DIR_DELETE recursive=False fails on non-empty dir, succeeds on empty dir.
+        _assert_err(
+            admin.request("DIR_DELETE", {"groupId": gid, "path": "/", "recursive": True}),
+            "DIR_DELETE",
+            "BAD_REQUEST",
+        )
         _assert_err(
             admin.request("DIR_DELETE", {"groupId": gid, "path": "/folder_v2", "recursive": False}),
             "DIR_DELETE",
@@ -773,6 +811,11 @@ def test_admin_rename_delete_and_broadcast_events(server_factory) -> None:
         _assert_err(
             member.request("FILE_INFO", {"groupId": gid, "filePath": "/folder_v2/sub.txt"}),
             "FILE_INFO",
+            "NOT_FOUND",
+        )
+        _assert_err(
+            member.request("DIR_LIST", {"groupId": gid, "dirPath": "/folder_v2"}),
+            "DIR_LIST",
             "NOT_FOUND",
         )
 

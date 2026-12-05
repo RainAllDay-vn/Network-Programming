@@ -194,6 +194,20 @@ def test_group_lifecycle_create_list_join_review_members_leave(server_factory) -
         bob_req_id = bob_join["joinRequestId"]
         _recv_event(alice, "JOIN_REQUESTED")
 
+        # Duplicate pending join request -> ALREADY_EXISTS; existing member/admin -> ALREADY_MEMBER.
+        _assert_err(
+            bob.request("GROUP_JOIN_REQ", {"groupId": alpha_id, "message": "Duplicate"}, req_id="bob-dup-join"),
+            "GROUP_JOIN_REQ",
+            "ALREADY_EXISTS",
+            "bob-dup-join",
+        )
+        _assert_err(
+            alice.request("GROUP_JOIN_REQ", {"groupId": alpha_id, "message": "Self join"}, req_id="alice-self-join"),
+            "GROUP_JOIN_REQ",
+            "ALREADY_MEMBER",
+            "alice-self-join",
+        )
+
         carol_join = _assert_ok(
             carol.request(
                 "GROUP_JOIN_REQ",

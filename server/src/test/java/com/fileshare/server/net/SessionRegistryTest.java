@@ -15,6 +15,7 @@ import java.io.IOException;
 import java.net.Socket;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -129,6 +130,46 @@ class SessionRegistryTest {
         assertEquals(ConnectionState.DISCONNECTED, s2.state());
         assertFalse(s1.isAuthenticated());
         assertFalse(s2.isAuthenticated());
+    }
+
+    @Test
+    void tcpServerLogsRxBeforeTxAndUnregistersSessionOnDisconnect() throws Exception {
+        List<String> logs = new CopyOnWriteArrayList<>();
+        WireLogger.setSink(logs::add);
+
+        try (TcpServer server = new TcpServer(0, registry, router)) {
+            server.start();
+            try (Socket sock = new Socket("127.0.0.1", server.actualPort())) {
+                sock.setSoTimeout(3000);
+                LtvFrame req = JsonCodec.toFrame(Envelope.request(
+                        "r-wire-order",
+                        "HEARTBEAT_PING",
+                        JsonCodec.newObject().put("timestamp", 1700000000123L)));
+                LtvCodec.writeFrame(sock.getOutputStream(), req);
+
+                Envelope resp = JsonCodec.fromFrame(LtvCodec.readFrame(sock.getInputStream()));
+                assertTrue(resp.isOk());
+                assertEquals("r-wire-order", resp.reqId());
+            }
+
+            long deadline = System.currentTimeMillis() + 2_000L;
+            while (registry.count() > 0 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20L);
+            }
+            assertEquals(0, registry.count());
+        }
+
+        int rxIdx = -1;
+        int txIdx = -1;
+        for (int i = 0; i < logs.size(); i++) {
+            String line = logs.get(i);
+            if (line.contains("[RX <-]") && line.contains("\"reqId\":\"r-wire-order\"")) {
+                rxIdx = i;
+            } else if (line.contains("[TX ->]") && line.contains("\"reqId\":\"r-wire-order\"")) {
+                txIdx = i;
+            }
+        }
+        assertTrue(rxIdx >= 0 && txIdx > rxIdx, "Server must log RX before TX for r-wire-order");
     }
 
     private ClientSession newSession() {
