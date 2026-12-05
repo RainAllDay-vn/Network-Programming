@@ -67,6 +67,7 @@ class UploadAndDownloadUnitTest {
         GroupStore groups = new GroupStore(tempDir, users);
         FileMetadataStore files = new FileMetadataStore(tempDir, groups);
 
+        String capturedLog = "";
         PrintStream origOut = System.out;
         ByteArrayOutputStream captured = new ByteArrayOutputStream();
         System.setOut(new PrintStream(captured, true, StandardCharsets.UTF_8));
@@ -78,8 +79,15 @@ class UploadAndDownloadUnitTest {
             assertTrue(watchdogManager.hasActiveUpload("conn-stalled"));
 
             long deadline = System.currentTimeMillis() + 2_000L;
-            while (System.currentTimeMillis() < deadline
-                    && (watchdogManager.hasActiveUpload("conn-stalled") || Files.exists(session.stagingPath()))) {
+            while (System.currentTimeMillis() < deadline) {
+                synchronized (WireLogger.CONSOLE_LOCK) {
+                    capturedLog = captured.toString(StandardCharsets.UTF_8);
+                }
+                if (!watchdogManager.hasActiveUpload("conn-stalled")
+                        && Files.notExists(session.stagingPath())
+                        && capturedLog.contains("[WATCHDOG] Aborted stalled upload")) {
+                    break;
+                }
                 Thread.sleep(25L);
             }
 
@@ -90,7 +98,7 @@ class UploadAndDownloadUnitTest {
             System.setOut(origOut);
         }
 
-        assertTrue(captured.toString(StandardCharsets.UTF_8).contains("[WATCHDOG] Aborted stalled upload"));
+        assertTrue(capturedLog.contains("[WATCHDOG] Aborted stalled upload"));
     }
 
     @Test
