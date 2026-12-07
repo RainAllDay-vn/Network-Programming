@@ -121,3 +121,7 @@ server/storage/
 client/downloads/
 
 .idea/
+
+# Superpowers planning & design artifacts
+docs/superpowers/
+.superpowers/

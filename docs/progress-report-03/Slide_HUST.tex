@@ -2,7 +2,20 @@
 \usepackage[utf8]{vietnam}
 \usepackage{lmodern}
 \usepackage{booktabs,tabularx}
+\definecolor{secpass}{HTML}{1B7F3A}
+\definecolor{secdeny}{HTML}{C62828}
+\definecolor{secbg}{HTML}{EEF5FA}
+\definecolor{secwarnbg}{HTML}{FDECEC}
+\definecolor{secpassbg}{HTML}{EAF7EE}
+\definecolor{secneutral}{HTML}{4A5568}
+\definecolor{secneutralbg}{HTML}{F1F5F9}
 \newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcommand{\rolebadge}[2]{%
+  \tikz[baseline=(n.base)]\node[rounded corners=2pt,fill=#2!12,draw=#2!70,inner xsep=4pt,inner ysep=1.5pt,font=\scriptsize\bfseries\color{#2}] (n) {#1};%
+}
+\newcommand{\errcode}[1]{%
+  \tikz[baseline=(n.base)]\node[rounded corners=2pt,fill=secwarnbg,draw=secdeny!60,inner xsep=3pt,inner ysep=1pt,font=\scriptsize\ttfamily\color{secdeny}] (n) {#1};%
+}
 \newcommand{\contract}[1]{%
   \par\smallskip
   \begingroup\footnotesize\renewcommand{\arraystretch}{1.42}%
@@ -11,6 +24,19 @@
     \textbf{Command} & \textbf{Request payload} & \textbf{Successful response payload} \\
     \midrule
     #1
+    \bottomrule
+  \end{tabularx}%
+  \endgroup
+  \par
+}
+\newcommand{\compactcontract}[2][1.18]{%
+  \par\smallskip
+  \begingroup\footnotesize\renewcommand{\arraystretch}{#1}%
+  \begin{tabularx}{\linewidth}{@{}p{3.25cm}YY@{}}
+    \toprule
+    \textbf{Command} & \textbf{Request payload} & \textbf{Successful response payload} \\
+    \midrule
+    #2
     \bottomrule
   \end{tabularx}%
   \endgroup
@@ -28,6 +54,10 @@
 \def\input@path{{../progress-report-02/}}
 \makeatother
 \usepackage[blue,169]{beamerthemeHUST}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+\tikzset{
+  rcard/.style={rectangle,rounded corners=3pt,draw=#1,fill=#1!8,text width=4.45cm,minimum height=1.10cm,anchor=north,align=left,font=\tiny,inner sep=4pt}
+}
 \graphicspath{{../progress-report-02/images/}}
 \addtobeamertemplate{frametitle}{}{\vspace{0.30cm}}
 
@@ -160,115 +190,237 @@ Run \texttt{ping} and match \texttt{reqId} across client TX, server RX, server T
 
 \section{Accounts and group workspace}
 
-\begin{frame}{What the server checks before executing a command}
-\small
-\begin{enumerate}
-  \setlength{\itemsep}{0.22cm}
-  \item \textbf{Frame and message.} Read the complete frame, validate the envelope and check that the command exists.
-  \item \textbf{Session.} Allow registration, login, and ping on a guest connection. Workspace commands require a logged-in user.
-  \item \textbf{Payload and group role.} Each handler validates its inputs and checks membership. Members can browse, create folders, and transfer files. Rename and delete require the group's admin.
-  \item \textbf{Operation and result.} Resolve paths inside the group workspace and acquire a lock where needed. Send a success payload or a structured error. Successful changes can also trigger an event.
-\end{enumerate}
+\begin{frame}{How the server routes, guards, and stores requests}
+\vspace{-0.15cm}
+\begin{center}
+\begin{tikzpicture}[
+  gate/.style={rectangle,rounded corners=3pt,draw=hustprimary,thick,fill=secbg,text width=2.95cm,minimum height=1.75cm,align=center,font=\scriptsize,inner sep=4pt},
+  fail/.style={rectangle,rounded corners=2pt,draw=secdeny!70,fill=secwarnbg,text width=2.95cm,align=center,font=\tiny,inner sep=3pt},
+  pass/.style={rectangle,rounded corners=3pt,draw=secpass,thick,fill=secpassbg,text width=2.95cm,align=center,font=\scriptsize,inner sep=4pt},
+  arr/.style={-{Stealth[length=5pt]},thick,draw=hustprimary},
+  failarr/.style={-{Stealth[length=4pt]},thick,draw=secdeny!80}
+]
+\node[gate] (g1) {\textbf{1. Dispatch}\\[2pt]\texttt{RequestRouter}\\\texttt{.route()}\\[3pt]{\tiny Valid \texttt{REQUEST} \&\\known \texttt{cmd}}};
+\node[gate,right=0.45cm of g1] (g2) {\textbf{2. Session}\\[2pt]\texttt{RbacGuard}\\\texttt{.authorize()}\\[3pt]{\tiny \texttt{CONNECTED} vs.\\bound \texttt{AUTHENTICATED}}};
+\node[gate,right=0.45cm of g2] (g3) {\textbf{3. Group Role}\\[2pt]\texttt{RbacGuard} /\\\texttt{GroupStore}\\[3pt]{\tiny Member vs. Admin\\for target \texttt{groupId}}};
+\node[pass,right=0.45cm of g3] (g4) {\textbf{4. Lock \& Store}\\[2pt]\texttt{GroupLockManager}\\\texttt{resolveSafePath()}\\[3pt]{\tiny \texttt{User/Group/File}\\CSV + disk $\rightarrow$ reply}};
+
+\draw[arr] (g1) -- (g2);
+\draw[arr] (g2) -- (g3);
+\draw[arr] (g3) -- (g4);
+
+\node[fail,below=0.42cm of g1] (f1) {\texttt{BAD\_REQUEST}\\\texttt{UNKNOWN\_COMMAND}};
+\node[fail,below=0.42cm of g2] (f2) {\texttt{UNAUTHENTICATED}\\\texttt{ALREADY\_AUTHENTICATED}};
+\node[fail,below=0.42cm of g3] (f3) {\texttt{NOT\_FOUND}\\\texttt{FORBIDDEN\_NOT\_*}};
+\node[fail,draw=secpass!80,fill=secpassbg,below=0.42cm of g4] (f4) {\texttt{RESPONSE} to caller\\+ \texttt{OutboundEvent} push};
+
+\draw[failarr] (g1) -- (f1);
+\draw[failarr] (g2) -- (f2);
+\draw[failarr] (g3) -- (f3);
+\draw[-{Stealth[length=4pt]},thick,draw=secpass] (g4) -- (f4);
+\end{tikzpicture}
+\end{center}
+\vspace{0.05cm}
+\footnotesize
+\begin{tikzpicture}
+\node[rounded corners=3pt,draw=hustprimary!50,fill=secneutralbg,text width=14.4cm,inner sep=5pt] {%
+  \textbf{\color{hustprimary}Key ownership:} \texttt{RbacGuard} guards workspace/transfer handlers; \texttt{GroupStore} enforces group-management roles; \texttt{FileMetadataStore} resolves safe paths. \textbf{Who decides whether Bob may delete?} \texttt{RbacGuard.requireGroupAdmin()} inside \texttt{handleFileDelete()}—before any write lock or disk change.};
+\end{tikzpicture}
 \end{frame}
 
-\begin{frame}{Account registration, login, and logout}
-\small
-\contract{
-\texttt{AUTH\_REGISTER} & \texttt{username}, \texttt{password}, \texttt{fullName} (strings). &
-\texttt{userId}, \texttt{username}, \texttt{fullName}. \\
-\texttt{AUTH\_LOGIN} & \texttt{username}, \texttt{password} (strings). &
-Same identity fields. The server binds the user to the connection. \\
-\texttt{AUTH\_LOGOUT} & No required fields. &
-\texttt{loggedOut: true}. The socket stays connected. \\
-}
-\medskip
-\begin{block}{What the server validates}
-Registration accepts a 3--32 character username, a password of at least 4 characters, and a 1--100 character full name. Major failures include \texttt{USERNAME\_TAKEN}, \texttt{INVALID\_CREDENTIALS}, and \texttt{ALREADY\_AUTHENTICATED}.
-\end{block}
+\begin{frame}{Session lifecycle: registration, login, and logout}
+\vspace{-0.1cm}
+\begin{columns}[T,onlytextwidth]
+  \begin{column}{0.38\textwidth}
+    \centering
+    \begin{tikzpicture}[
+      st/.style={rectangle,rounded corners=3pt,draw=hustprimary,thick,fill=secbg,text width=4.5cm,align=center,font=\scriptsize,inner sep=4pt},
+      arr/.style={-{Stealth[length=4pt]},thick,draw=hustprimary}
+    ]
+    \node[st,draw=secneutral,fill=secneutralbg] (s0) {\textbf{\texttt{DISCONNECTED}}\\{\tiny Socket closed / pre-connect}};
+    \node[st,below=0.42cm of s0] (s1) {\textbf{\texttt{CONNECTED}} {\tiny (Guest)}\\[2pt]{\tiny Allowed: \texttt{HEARTBEAT\_PING},\\\texttt{AUTH\_REGISTER}, \texttt{AUTH\_LOGIN}}};
+    \node[st,draw=secpass,fill=secpassbg,below=0.58cm of s1] (s2) {\textbf{\texttt{AUTHENTICATED}}\\[2pt]{\tiny \texttt{ClientSession.bindUser()}\\All workspace \& transfer cmds}};
+
+    \draw[arr] (s0) -- node[right,font=\tiny]{\texttt{TCP accept}} (s1);
+    \draw[arr] ([xshift=-0.7cm]s1.south) -- node[left,font=\tiny,align=right]{\texttt{AUTH\_LOGIN}\\(verified)} ([xshift=-0.7cm]s2.north);
+    \draw[arr] ([xshift=0.7cm]s2.north) -- node[right,font=\tiny,align=left]{\texttt{AUTH\_LOGOUT}\\(keeps TCP)} ([xshift=0.7cm]s1.south);
+    \end{tikzpicture}
+    \par\smallskip
+    \raggedright\scriptsize
+    \textbf{\color{hustprimary}State rule:} Logout clears user identity and aborts any active staged upload without closing the socket.
+  \end{column}
+  \begin{column}{0.59\textwidth}
+    \scriptsize\renewcommand{\arraystretch}{1.22}%
+    \begin{tabularx}{\linewidth}{@{}p{2.2cm}YY@{}}
+      \toprule
+      \textbf{Command} & \textbf{Request payload} & \textbf{Response payload} \\
+      \midrule
+      \texttt{AUTH\_REGISTER} & \texttt{username}, \texttt{password}, \texttt{fullName} & \texttt{userId}, \texttt{username}, \texttt{fullName}. \\
+      \texttt{AUTH\_LOGIN} & \texttt{username}, \texttt{password} & Same identity fields + session bind. \\
+      \texttt{AUTH\_LOGOUT} & No required fields & \texttt{loggedOut: true} (socket stays open). \\
+      \bottomrule
+    \end{tabularx}
+    \par\medskip
+    \begin{block}{Validation in \texttt{UserStore} (\texttt{users.csv}) \& \texttt{RbacGuard}}
+    \footnotesize
+    Username: 3--32 chars (\texttt{[a-zA-Z0-9\_.-]}); password: $\geq 4$ chars; full name: 1--100 chars.
+    \par\smallskip
+    Errors: \errcode{USERNAME\_TAKEN} \;\errcode{INVALID\_CREDENTIALS} \;\errcode{ALREADY\_AUTHENTICATED}
+    \end{block}
+  \end{column}
+\end{columns}
 \end{frame}
 
 \begin{frame}{Group creation, discovery, and membership queries}
-\small
-\contract{
+\begin{tikzpicture}
+\node[rcard=secneutral] (r0) at (0,0) {{\scriptsize\bfseries\color{secneutral}NONE} — Non-member\\Browse \texttt{GROUP\_LIST(ALL)}, apply via \texttt{GROUP\_JOIN\_REQ}.};
+\node[rcard=hustprimary] (r1) at (4.95,0) {{\scriptsize\bfseries\color{hustprimary}MEMBER} — Approved member\\View \texttt{GROUP\_MEMBERS}, leave via \texttt{GROUP\_LEAVE}.};
+\node[rcard=secpass] (r2) at (9.90,0) {{\scriptsize\bfseries\color{secpass}ADMIN} — Group creator\\Assigned on \texttt{GROUP\_CREATE}; gets \texttt{ADMIN\_CANNOT\_LEAVE}.};
+\end{tikzpicture}
+\par\vspace{0.08cm}
+\compactcontract[1.06]{
 \texttt{GROUP\_CREATE} & \texttt{groupName}; optional \texttt{description}. &
 \texttt{groupId}, \texttt{groupName}, \texttt{description}, \texttt{role: "ADMIN"}. \\
 \texttt{GROUP\_LIST} & Optional \texttt{filter}: \texttt{ALL} (default) or \texttt{MY\_GROUPS}. &
-\texttt{filter}, \texttt{groups[]} with \texttt{groupId}, \texttt{name}, \texttt{description}, \texttt{role}, \texttt{adminName}. \\
+\texttt{filter}, \texttt{groups[]} (\texttt{groupId}, \texttt{name}, \texttt{description}, \texttt{role}, \texttt{adminName}). \\
 \texttt{GROUP\_MEMBERS} & \texttt{groupId}. Requires group membership. &
-\texttt{groupId}, \texttt{members[]} with \texttt{userId}, \texttt{username}, \texttt{fullName}, \texttt{role}, \texttt{joinedAt}. \\
+\texttt{groupId}, \texttt{members[]} (\texttt{userId}, \texttt{username}, \texttt{fullName}, \texttt{role}, \texttt{joinedAt}). \\
 \texttt{GROUP\_LEAVE} & \texttt{groupId}. Requires group membership. &
-\texttt{groupId}, \texttt{left: true}. The admin gets \texttt{ADMIN\_CANNOT\_LEAVE}. \\
+\texttt{groupId}, \texttt{left: true} (admin gets \texttt{ADMIN\_CANNOT\_LEAVE}). \\
 }
-\medskip
-Group IDs are positive integers. \texttt{groupName} is a 3--64 character string. A listing shows \texttt{role: "NONE"} for a group the caller has not joined.
+\par\vspace{0.06cm}
+\scriptsize\texttt{GroupStore} (\texttt{groups.csv}, \texttt{memberships.csv}): \texttt{groupId} $>0$; \texttt{groupName} is 3--64 chars; unjoined groups return \texttt{role: "NONE"}.
+\end{frame}
+
+\begin{frame}{Join approval sequence and real-time event fan-out}
+\centering
+\begin{tikzpicture}[
+  actor/.style={rectangle,rounded corners=3pt,draw=hustprimary,thick,fill=secbg,minimum width=2.1cm,minimum height=0.52cm,align=center,font=\scriptsize\bfseries},
+  lifeline/.style={dashed,draw=secneutral!60,thick},
+  req/.style={-{Stealth[length=4.5pt]},thick,draw=hustprimary},
+  resp/.style={-{Stealth[length=4.5pt]},thick,dashed,draw=secpass},
+  evt/.style={-{Stealth[length=4.5pt]},thick,draw=orange!80!black},
+  lbl/.style={fill=white,inner sep=1.5pt,font=\tiny}
+]
+\node[actor] (bob) at (0,0) {Bob (Applicant)};
+\node[actor,text width=3.05cm] (router) at (4.25,0) {\texttt{RequestRouter / GroupStore}};
+\node[actor] (reg) at (8.55,0) {\texttt{SessionRegistry}};
+\node[actor] (alice) at (12.45,0) {Alice (Admin)};
+
+\draw[lifeline] (bob.south) -- (0,-4.35);
+\draw[lifeline] (router.south) -- (4.25,-4.35);
+\draw[lifeline] (reg.south) -- (8.55,-4.35);
+\draw[lifeline] (alice.south) -- (12.45,-4.35);
+
+\draw[req] (0,-0.75) -- node[above,lbl]{\texttt{1. GROUP\_JOIN\_REQ(groupId)}} (4.25,-0.75);
+\node[fill=secneutralbg,draw=secneutral!50,rounded corners=2pt,font=\tiny,inner sep=2pt] at (4.25,-1.20) {writes \texttt{PENDING} to \texttt{join\_requests.csv}};
+\draw[resp] (4.25,-1.65) -- node[above,lbl]{\texttt{2. RESPONSE (status: PENDING)}} (0,-1.65);
+\draw[evt] (4.25,-2.12) -- node[above,lbl]{lookup admin} (8.55,-2.12);
+\draw[evt] (8.55,-2.12) -- node[above,lbl]{\texttt{3. EVENT: JOIN\_REQUESTED}} (12.45,-2.12);
+
+\draw[req] (12.45,-2.72) -- node[above,lbl,pos=0.30]{\texttt{4. GROUP\_JOIN\_REVIEW(reqId, ACCEPT)}} (4.25,-2.72);
+\node[fill=secpassbg,draw=secpass!60,rounded corners=2pt,font=\tiny,inner sep=2pt] at (4.25,-3.18) {verifies admin \& adds \texttt{MEMBER} in \texttt{memberships.csv}};
+\draw[resp] (4.25,-3.65) -- node[above,lbl,pos=0.30]{\texttt{5. RESPONSE (ACCEPTED)}} (12.45,-3.65);
+\draw[evt] (4.25,-4.08) -- node[above,lbl]{applicant sessions} (8.55,-4.08);
+\draw[evt] (8.55,-4.28) -- node[above,lbl,pos=0.72]{\texttt{6. EVENT: JOIN\_ACCEPTED}} (0,-4.28);
+\end{tikzpicture}
+\par\vspace{0.08cm}
+\raggedright\scriptsize
+\textbf{Rejections:} \errcode{ALREADY\_MEMBER} \;\errcode{ALREADY\_EXISTS} \;\errcode{NOT\_FOUND} \;\errcode{FORBIDDEN\_NOT\_ADMIN}
 \end{frame}
 
 \begin{frame}{Join requests and review schemas}
-\small
-\contract{
-\texttt{GROUP\_JOIN\_REQ} & \texttt{groupId}; optional \texttt{message}. &
+\centering
+\begin{tikzpicture}[
+  st/.style={rectangle,rounded corners=2pt,draw=hustprimary!70,fill=secbg,font=\scriptsize,inner xsep=7pt,inner ysep=3pt},
+  arr/.style={-{Stealth[length=4pt]},thick,draw=hustprimary}
+]
+\node[st] (p) {\textbf{\texttt{PENDING}} {\tiny (on \texttt{GROUP\_JOIN\_REQ})}};
+\node[st,draw=secpass,fill=secpassbg,right=1.2cm of p] (a) {\textbf{\texttt{ACCEPTED}} {\tiny ($\rightarrow$ \texttt{MEMBER} + \texttt{JOIN\_ACCEPTED})}};
+\node[st,draw=secdeny,fill=secwarnbg,right=0.6cm of a] (r) {\textbf{\texttt{REJECTED}} {\tiny ($\rightarrow$ \texttt{JOIN\_REJECTED})}};
+\draw[arr] (p) -- node[above,font=\tiny]{\texttt{ACCEPT}} (a);
+\draw[arr] (p.south) to[out=-8,in=-172] node[below,font=\tiny]{\texttt{REJECT}} (r.south);
+\end{tikzpicture}
+\par\vspace{0.08cm}
+\raggedright
+\compactcontract[1.10]{
+\texttt{GROUP\_JOIN\_REQ} & \texttt{groupId}; optional \texttt{message} ($\leq 256$ chars). &
 \texttt{joinRequestId}, \texttt{groupId}, \texttt{status: "PENDING"}. \\
 \texttt{GROUP\_JOIN\_LIST} & \texttt{groupId}. Admin only. &
-\texttt{groupId}, \texttt{requests[]} with \texttt{joinRequestId}, \texttt{userId}, \texttt{username}, \texttt{fullName}, \texttt{message}, \texttt{status}, \texttt{createdAt}. \\
-\texttt{GROUP\_JOIN\_REVIEW} & \texttt{joinRequestId}, \texttt{decision}: \texttt{ACCEPT} or \texttt{REJECT}. The server also accepts \texttt{action} as a fallback. &
+\texttt{groupId}, \texttt{requests[]} (\texttt{joinRequestId}, \texttt{userId}, \texttt{username}, \texttt{fullName}, \texttt{message}, \texttt{status}, \texttt{createdAt}). \\
+\texttt{GROUP\_JOIN\_REVIEW} & \texttt{joinRequestId}, \texttt{decision}: \texttt{ACCEPT} or \texttt{REJECT} (fallback \texttt{action}). &
 \texttt{joinRequestId}, \texttt{groupId}, \texttt{userId}, \texttt{status}: \texttt{ACCEPTED} or \texttt{REJECTED}. \\
 }
-\medskip
-\texttt{joinRequestId} is a positive integer. \texttt{message} is a string of at most 256 characters. Typical errors include \texttt{ALREADY\_MEMBER}, \texttt{NOT\_FOUND}, and \texttt{FORBIDDEN\_NOT\_ADMIN}.
+\par\vspace{0.08cm}
+\scriptsize Persisted in \texttt{GroupStore} (\texttt{join\_requests.csv}). \texttt{joinRequestId} $>0$; \texttt{GROUP\_JOIN\_LIST} requires group admin role.
 \end{frame}
 
 \begin{frame}{One join approval produces two different outputs}
 \small Alice runs \texttt{gcreate ProtocolDemo}. Bob runs \texttt{gjoin <groupId>}. After receiving \texttt{JOIN\_REQUESTED}, Alice runs \texttt{greview <requestId> ACCEPT}.
 \demowalkthrough{04-membership.png}{Review response and acceptance event}{%
-  The server receives Alice's review with a \texttt{joinRequestId} and decision. It checks her admin role and records Bob as a member.
+  \texttt{RequestRouter.handleGroupJoinReview()} checks Alice's admin role, updates \texttt{GroupStore}, and sends her reply plus an \texttt{OutboundEvent} via \texttt{SessionRegistry}.
 }{%
-  Alice receives a \texttt{RESPONSE} with her \texttt{reqId}. Bob receives a separate \texttt{JOIN\_ACCEPTED} event, identified by its \texttt{joinRequestId}. He can now select the group.
+  Alice receives a \texttt{RESPONSE} with her \texttt{reqId} (\texttt{r6}). Bob receives a separate \texttt{JOIN\_ACCEPTED} event with \texttt{joinRequestId=1} and can now select the group.
 }
 \end{frame}
 
-\begin{frame}{Browse, create a directory, and inspect a file}
-\small
-\contract{
+\begin{frame}{Group workspace storage and member operations}
+\begin{tikzpicture}[
+  box/.style={rectangle,rounded corners=3pt,draw=hustprimary!80,fill=secbg,text width=6.9cm,minimum height=1.18cm,align=left,font=\tiny,inner sep=5pt}
+]
+\node[box] (s1) at (0,0) {{\scriptsize\bfseries\color{hustprimary}Workspace index \& disk layout} (\texttt{FileMetadataStore})\\Index: \texttt{db/entries.csv} (metadata, author, SHA-256).\\Disk: \texttt{groups/<groupId>/} stores committed file bytes.};
+\node[box,draw=secpass!80,fill=secpassbg] (s2) at (7.45,0) {{\scriptsize\bfseries\color{secpass}Path traversal guard} (\texttt{resolveSafePath()})\\\textbf{\color{secpass}Allow:} \texttt{"/demo.txt"} $\rightarrow$ \texttt{groups/1/demo.txt}\\
+\textbf{\color{secdeny}Block:} \texttt{"../secret"} $\rightarrow$ \textbf{\texttt{\color{secdeny}INVALID\_PATH}}};
+\end{tikzpicture}
+\par\vspace{0.08cm}
+\compactcontract[1.14]{
 \texttt{DIR\_LIST} & \texttt{groupId}; optional \texttt{dirPath} (default \texttt{/}). &
-\texttt{groupId}, \texttt{dirPath}, \texttt{entries[]} with \texttt{name}, \texttt{isDir}, \texttt{size}, \texttt{modified}, \texttt{author}. \\
+\texttt{groupId}, \texttt{dirPath}, \texttt{entries[]} (\texttt{name}, \texttt{isDir}, \texttt{size}, \texttt{modified}, \texttt{author}). \\
 \texttt{DIR\_CREATE} & \texttt{groupId}, \texttt{parentPath}, \texttt{dirName}. &
 \texttt{groupId}, \texttt{path}, \texttt{dirName}, \texttt{author}, \texttt{modified}. \\
 \texttt{FILE\_INFO} & \texttt{groupId}, \texttt{filePath}. &
 \texttt{groupId}, \texttt{path}, \texttt{size}, \texttt{sha256}, \texttt{author}, \texttt{timestamp}. \\
 }
-\medskip
-Members and admins can use all three commands. The server reports \texttt{FORBIDDEN\_NOT\_MEMBER} for an existing group when the caller lacks membership.
+\par\vspace{0.06cm}
+\scriptsize\rolebadge{MEMBER / ADMIN}{hustprimary}\; Both members and admins may invoke all three commands; non-members receive \errcode{FORBIDDEN\_NOT\_MEMBER}.
 \end{frame}
 
-\begin{frame}{Admin rename and delete schemas}
-\small
-\contract{
+\begin{frame}{Admin rename, delete, and guard ordering}
+\centering
+\begin{tikzpicture}[
+  stepbox/.style={rectangle,rounded corners=3pt,draw=hustprimary,fill=secbg,text width=3.00cm,minimum height=0.88cm,align=center,font=\tiny,inner sep=4pt},
+  arr/.style={-{Stealth[length=4pt]},thick,draw=hustprimary}
+]
+\node[stepbox] (a1) {\textbf{\scriptsize 1. Validate fields}\\Bad payload $\rightarrow$ \textbf{\texttt{\color{secdeny}BAD\_REQUEST}}};
+\node[stepbox,right=0.34cm of a1] (a2) {\textbf{\scriptsize 2. \texttt{requireGroupAdmin()}}\\Not admin $\rightarrow$ \textbf{\texttt{\color{secdeny}FORBIDDEN\_NOT\_ADMIN}}};
+\node[stepbox,right=0.34cm of a2] (a3) {\textbf{\scriptsize 3. \texttt{tryWriteLock()}}\\Busy group $\rightarrow$ \textbf{\texttt{\color{secdeny}LOCK\_CONFLICT}}};
+\node[stepbox,draw=secpass,fill=secpassbg,right=0.34cm of a3] (a4) {\textbf{\scriptsize 4. Mutate \& notify}\\Update CSV/disk + \texttt{GROUP\_*} event};
+\draw[arr] (a1) -- (a2);
+\draw[arr] (a2) -- (a3);
+\draw[arr] (a3) -- (a4);
+\end{tikzpicture}
+\par\vspace{0.08cm}
+\raggedright
+\compactcontract[1.10]{
 \texttt{FILE\_RENAME} & \texttt{groupId}, \texttt{filePath}, \texttt{newName}. &
 \texttt{groupId}, \texttt{oldPath}, \texttt{newPath}, \texttt{modified}. \\
 \texttt{DIR\_RENAME} & \texttt{groupId}, \texttt{path}, \texttt{newName}. & Same fields as file rename. \\
 \texttt{FILE\_DELETE} & \texttt{groupId}, \texttt{filePath}. &
 \texttt{groupId}, \texttt{path}, \texttt{deleted: true}. \\
-\texttt{DIR\_DELETE} & \texttt{groupId}, \texttt{path}; optional Boolean \texttt{recursive} (default \texttt{false}). &
+\texttt{DIR\_DELETE} & \texttt{groupId}, \texttt{path}; optional \texttt{recursive} (default \texttt{false}). &
 \texttt{groupId}, \texttt{path}, \texttt{deleted: true}, \texttt{removedEntries}. \\
 }
-\medskip
-The server checks the caller's group admin role before taking the write lock. A busy group produces \texttt{LOCK\_CONFLICT}. A successful mutation can notify other group members.
+\par\vspace{0.06cm}
+\scriptsize Keys: file ops use \texttt{filePath}; dir ops use \texttt{path}. See \textit{Section 3} (locks) and \textit{Appendix} (events).
 \end{frame}
 
-\begin{frame}[fragile]{A rejected delete returns a structured error}
-\small Bob runs \texttt{fdelete /demo.txt}, then \texttt{ls}. The admin check runs before the write lock or filesystem mutation.
-\begin{block}{Request and error from the rehearsal, formatted for reading}
-\footnotesize
-\begin{verbatim}
-{"v":1,"kind":"REQUEST","reqId":"r9","cmd":"FILE_DELETE",
- "payload":{"groupId":1,"filePath":"/demo.txt"}}
-
-{"v":1,"kind":"RESPONSE","reqId":"r9","cmd":"FILE_DELETE","ok":false,
- "error":{"code":"FORBIDDEN_NOT_ADMIN",
-          "message":"Only Group Admin can perform FILE_DELETE."}}
-\end{verbatim}
-\end{block}
-The next \texttt{DIR\_LIST} still contains \texttt{demo.txt}.
+\begin{frame}{A rejected delete fails before locking or disk changes}
+\small Bob runs \texttt{fdelete /demo.txt}, then \texttt{ls}. The admin check runs before any write lock or filesystem mutation.
+\demowalkthrough{05-permission.png}{Rejected delete and unchanged directory listing}{%
+  \texttt{RequestRouter.handleFileDelete()} calls \texttt{RbacGuard.requireGroupAdmin()} first—returning \texttt{FORBIDDEN\_NOT\_ADMIN} without locking or touching disk.
+}{%
+  Bob's \texttt{r9} \texttt{FILE\_DELETE} receives \texttt{FORBIDDEN\_NOT\_ADMIN}. The follow-up \texttt{ls} (\texttt{DIR\_LIST}) still lists \texttt{demo.txt} (\texttt{14} bytes).
+}
 \end{frame}
 
 \section{File transfer and lifecycle}
