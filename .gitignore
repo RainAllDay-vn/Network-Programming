@@ -120,3 +120,4 @@ build/
 server/storage/
 client/downloads/
 
+.idea/
