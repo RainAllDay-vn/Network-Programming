@@ -103,6 +103,32 @@ class PathLockManagerTest {
     }
 
     @Test
+    void directoryReadLockAndDescendantWriteLockBlockEachOtherSymmetrically() {
+        PathLockManager manager = new PathLockManager();
+        long groupId = 1L;
+
+        try (PathLockManager.LockLease fileWrite = manager.tryWriteLock(groupId, "/a/1.txt", false).orElseThrow()) {
+            assertTrue(manager.tryReadLock(groupId, "/a").isEmpty());
+            assertTrue(manager.tryReadLock(groupId, "/").isEmpty());
+            try (PathLockManager.LockLease siblingRead = manager.tryReadLock(groupId, "/a/2.txt").orElseThrow();
+                 PathLockManager.LockLease neighborDirRead = manager.tryReadLock(groupId, "/ab").orElseThrow()) {
+                assertEquals(3, manager.snapshot().size());
+            }
+        }
+        assertTrue(manager.snapshot().isEmpty());
+
+        try (PathLockManager.LockLease dirRead = manager.tryReadLock(groupId, "/a").orElseThrow()) {
+            assertTrue(manager.tryWriteLock(groupId, "/a/1.txt", false).isEmpty());
+            assertTrue(manager.tryWriteLock(groupId, "/a/1.txt", true).isEmpty());
+            try (PathLockManager.LockLease childRead = manager.tryReadLock(groupId, "/a/1.txt").orElseThrow();
+                 PathLockManager.LockLease neighborWrite = manager.tryWriteLock(groupId, "/ab/1.txt", false).orElseThrow()) {
+                assertEquals(3, manager.snapshot().size());
+            }
+        }
+        assertTrue(manager.snapshot().isEmpty());
+    }
+
+    @Test
     void tryMoveWriteLockAtomicallyAcquiresAndReleasesBothPaths() {
         PathLockManager manager = new PathLockManager();
         long groupId = 1L;

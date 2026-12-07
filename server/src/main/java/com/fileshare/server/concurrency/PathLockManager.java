@@ -101,7 +101,10 @@ public final class PathLockManager {
             return false;
         }
         for (Map.Entry<String, LockState> entry : groupLocks.entrySet()) {
-            if (isStrictAncestor(entry.getKey(), path) && entry.getValue().writers > 0) {
+            String existingPath = entry.getKey();
+            LockState state = entry.getValue();
+            if ((isStrictAncestor(existingPath, path) || isStrictAncestor(path, existingPath))
+                    && state.writers > 0) {
                 return false;
             }
         }
@@ -116,7 +119,7 @@ public final class PathLockManager {
         for (Map.Entry<String, LockState> entry : groupLocks.entrySet()) {
             String existingPath = entry.getKey();
             LockState state = entry.getValue();
-            if (isStrictAncestor(existingPath, path) && state.writers > 0) {
+            if (isStrictAncestor(existingPath, path) && (state.writers > 0 || state.readers > 0)) {
                 return false;
             }
             if (isStrictAncestor(path, existingPath)) {
