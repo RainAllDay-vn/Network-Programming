@@ -12,6 +12,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.stream.Stream;
 
 /**
  * Atomic CSV-backed repository for groups, memberships, and join requests
@@ -63,19 +64,8 @@ public final class GroupStore {
 
     public GroupRecord createGroup(long creatorUserId, String rawGroupName, String rawDescription)
             throws GroupStoreException {
-        String groupName = rawGroupName == null ? "" : rawGroupName.trim();
-        String description = rawDescription == null ? "" : rawDescription.trim();
-
-        if (groupName.length() < MIN_GROUP_NAME_LEN || groupName.length() > MAX_GROUP_NAME_LEN) {
-            throw new GroupStoreException(
-                    "BAD_REQUEST",
-                    "groupName must be " + MIN_GROUP_NAME_LEN + "-" + MAX_GROUP_NAME_LEN + " characters.");
-        }
-        if (description.length() > MAX_TEXT_LEN) {
-            throw new GroupStoreException(
-                    "BAD_REQUEST",
-                    "description must not exceed " + MAX_TEXT_LEN + " characters.");
-        }
+        String groupName = validateGroupName(rawGroupName);
+        String description = validateDescription(rawDescription);
 
         String normalized = normalizeName(groupName);
         long now = System.currentTimeMillis();
@@ -114,6 +104,99 @@ public final class GroupStore {
                 throw new GroupStoreException("INTERNAL_ERROR", "Failed to persist group: " + e.getMessage());
             }
             return group;
+        }
+    }
+
+    public GroupRecord updateGroup(long adminUserId, long groupId, String newGroupName, String newDescription)
+            throws GroupStoreException {
+        synchronized (lock) {
+            GroupRecord existing = requireGroupLocked(groupId);
+            requireAdminLocked(groupId, adminUserId, "Only Group Admin can update group metadata.");
+
+            String resolvedName = newGroupName == null ? existing.groupName() : validateGroupName(newGroupName);
+            String resolvedDescription = newDescription == null ? existing.description() : validateDescription(newDescription);
+
+            String oldNormalized = normalizeName(existing.groupName());
+            String newNormalized = normalizeName(resolvedName);
+            GroupRecord conflict = groupsByNormalizedName.get(newNormalized);
+            if (conflict != null && conflict.groupId() != groupId) {
+                throw new GroupStoreException("ALREADY_EXISTS", "Group name already exists: " + resolvedName);
+            }
+
+            GroupRecord updated = new GroupRecord(
+                    groupId,
+                    resolvedName,
+                    resolvedDescription,
+                    existing.adminUserId(),
+                    existing.createdAt());
+
+            groupsById.put(groupId, updated);
+            if (!oldNormalized.equals(newNormalized)) {
+                groupsByNormalizedName.remove(oldNormalized);
+            }
+            groupsByNormalizedName.put(newNormalized, updated);
+
+            try {
+                persistGroupsLocked();
+            } catch (IOException e) {
+                groupsById.put(groupId, existing);
+                if (!oldNormalized.equals(newNormalized)) {
+                    groupsByNormalizedName.remove(newNormalized);
+                }
+                groupsByNormalizedName.put(oldNormalized, existing);
+                throw new GroupStoreException("INTERNAL_ERROR", "Failed to persist group update: " + e.getMessage());
+            }
+            return updated;
+        }
+    }
+
+    public DeleteGroupResult deleteGroup(long groupId, long adminUserId) throws GroupStoreException {
+        synchronized (lock) {
+            GroupRecord group = requireGroupLocked(groupId);
+            requireAdminLocked(groupId, adminUserId, "Only Group Admin can delete the group.");
+
+            List<Long> affectedMemberUserIds = sortedMemberUserIdsLocked(groupId);
+            String normalizedName = normalizeName(group.groupName());
+
+            GroupRecord removedGroup = groupsById.remove(groupId);
+            groupsByNormalizedName.remove(normalizedName);
+            Map<Long, MembershipRecord> removedMemberships = membershipsByGroup.remove(groupId);
+
+            Map<Long, JoinRequestRecord> removedRequests = new LinkedHashMap<>();
+            for (Map.Entry<Long, JoinRequestRecord> entry : new ArrayList<>(joinRequestsById.entrySet())) {
+                if (entry.getValue().groupId() == groupId) {
+                    removedRequests.put(entry.getKey(), entry.getValue());
+                    joinRequestsById.remove(entry.getKey());
+                }
+            }
+
+            boolean groupsPersisted = false;
+            boolean membershipsPersisted = false;
+            try {
+                persistGroupsLocked();
+                groupsPersisted = true;
+                persistMembershipsLocked();
+                membershipsPersisted = true;
+                persistJoinRequestsLocked();
+            } catch (IOException e) {
+                groupsById.put(groupId, removedGroup);
+                groupsByNormalizedName.put(normalizedName, removedGroup);
+                if (removedMemberships != null) {
+                    membershipsByGroup.put(groupId, removedMemberships);
+                }
+                joinRequestsById.putAll(removedRequests);
+                restorePersistedCsvsBestEffort(groupsPersisted, membershipsPersisted);
+                throw new GroupStoreException("INTERNAL_ERROR", "Failed to persist group deletion: " + e.getMessage());
+            }
+
+            try {
+                deleteDirectoryRecursively(groupDirectory(groupId));
+            } catch (IOException e) {
+                throw new GroupStoreException(
+                        "INTERNAL_ERROR",
+                        "Removed group metadata but failed to delete group directory: " + e.getMessage());
+            }
+            return new DeleteGroupResult(groupId, group.groupName(), affectedMemberUserIds);
         }
     }
 
@@ -162,7 +245,7 @@ public final class GroupStore {
                         && existing.userId() == userId
                         && existing.status() == JoinRequestStatus.PENDING) {
                     throw new GroupStoreException(
-                            "ALREADY_EXISTS",
+                            "JOIN_REQUEST_EXISTS",
                             "A pending join request already exists (joinRequestId=" + existing.joinRequestId() + ").");
                 }
             }
@@ -208,7 +291,7 @@ public final class GroupStore {
             }
             if (existing.status() != JoinRequestStatus.PENDING) {
                 throw new GroupStoreException(
-                        "BAD_REQUEST",
+                        "JOIN_REQUEST_ALREADY_REVIEWED",
                         "Join request " + joinRequestId + " already reviewed (" + existing.status() + ").");
             }
 
@@ -256,38 +339,193 @@ public final class GroupStore {
 
     public List<JoinRequestSummary> listPendingJoinRequests(long adminUserId, long groupId)
             throws GroupStoreException {
+        return listJoinRequests(adminUserId, groupId, "PENDING");
+    }
+
+    public List<JoinRequestSummary> listJoinRequests(long adminUserId, long groupId, String rawStatusFilter)
+            throws GroupStoreException {
+        String filter = normalizeStatusFilter(rawStatusFilter, "PENDING");
         synchronized (lock) {
             GroupRecord group = requireGroupLocked(groupId);
-            MembershipRecord caller = getMembershipLocked(groupId, adminUserId);
-            if (caller == null || caller.role() != GroupRole.ADMIN) {
-                throw new GroupStoreException("FORBIDDEN_NOT_ADMIN", "Only Group Admin can view pending join requests.");
-            }
+            requireAdminLocked(groupId, adminUserId, "Only Group Admin can view join requests.");
 
-            List<JoinRequestRecord> pending = new ArrayList<>();
+            List<JoinRequestRecord> matches = new ArrayList<>();
             for (JoinRequestRecord r : joinRequestsById.values()) {
-                if (r.groupId() == groupId && r.status() == JoinRequestStatus.PENDING) {
-                    pending.add(r);
+                if (r.groupId() == groupId && matchesStatusFilter(r.status(), filter)) {
+                    matches.add(r);
                 }
             }
-            pending.sort(Comparator.comparingLong(JoinRequestRecord::joinRequestId));
+            matches.sort(Comparator.comparingLong(JoinRequestRecord::joinRequestId));
 
-            List<JoinRequestSummary> result = new ArrayList<>(pending.size());
-            for (JoinRequestRecord r : pending) {
-                Optional<UserRecord> userOpt = userStore.findById(r.userId());
-                String username = userOpt.map(UserRecord::username).orElse("unknown");
-                String fullName = userOpt.map(UserRecord::fullName).orElse("");
-                result.add(new JoinRequestSummary(
-                        r.joinRequestId(),
-                        group.groupId(),
-                        group.groupName(),
-                        r.userId(),
-                        username,
-                        fullName,
-                        r.message(),
-                        r.status(),
-                        r.createdAt()));
+            List<JoinRequestSummary> result = new ArrayList<>(matches.size());
+            for (JoinRequestRecord r : matches) {
+                result.add(toJoinRequestSummary(r, group.groupName()));
             }
             return result;
+        }
+    }
+
+    public List<JoinRequestSummary> listMyJoinRequests(long userId, String rawStatusFilter)
+            throws GroupStoreException {
+        String filter = normalizeStatusFilter(rawStatusFilter, "ALL");
+        synchronized (lock) {
+            List<JoinRequestRecord> matches = new ArrayList<>();
+            for (JoinRequestRecord r : joinRequestsById.values()) {
+                if (r.userId() == userId && matchesStatusFilter(r.status(), filter)) {
+                    matches.add(r);
+                }
+            }
+            matches.sort(Comparator.comparingLong(JoinRequestRecord::joinRequestId));
+
+            List<JoinRequestSummary> result = new ArrayList<>(matches.size());
+            for (JoinRequestRecord r : matches) {
+                GroupRecord group = groupsById.get(r.groupId());
+                String groupName = group != null ? group.groupName() : "unknown";
+                result.add(toJoinRequestSummary(r, groupName));
+            }
+            return result;
+        }
+    }
+
+    public CancelJoinRequestResult cancelJoinRequest(long userId, long joinRequestId)
+            throws GroupStoreException {
+        synchronized (lock) {
+            JoinRequestRecord existing = joinRequestsById.get(joinRequestId);
+            if (existing == null) {
+                throw new GroupStoreException("NOT_FOUND", "Join request not found: " + joinRequestId);
+            }
+            if (existing.userId() != userId) {
+                throw new GroupStoreException("FORBIDDEN_NOT_OWNER", "You can only cancel your own join request.");
+            }
+            if (existing.status() != JoinRequestStatus.PENDING) {
+                throw new GroupStoreException(
+                        "JOIN_REQUEST_ALREADY_REVIEWED",
+                        "Join request " + joinRequestId + " already reviewed (" + existing.status() + ").");
+            }
+
+            GroupRecord group = requireGroupLocked(existing.groupId());
+            UserRecord applicant = userStore.findById(userId)
+                    .orElseThrow(() -> new GroupStoreException("NOT_FOUND", "User account not found: " + userId));
+
+            JoinRequestRecord updated = new JoinRequestRecord(
+                    existing.joinRequestId(),
+                    existing.groupId(),
+                    existing.userId(),
+                    existing.message(),
+                    JoinRequestStatus.CANCELLED,
+                    existing.createdAt(),
+                    System.currentTimeMillis(),
+                    null);
+
+            joinRequestsById.put(joinRequestId, updated);
+            try {
+                persistJoinRequestsLocked();
+            } catch (IOException e) {
+                joinRequestsById.put(joinRequestId, existing);
+                throw new GroupStoreException("INTERNAL_ERROR", "Failed to persist join cancellation: " + e.getMessage());
+            }
+            return new CancelJoinRequestResult(updated, group, applicant);
+        }
+    }
+
+    public KickMemberResult kickMember(long adminUserId, long groupId, long targetUserId)
+            throws GroupStoreException {
+        synchronized (lock) {
+            GroupRecord group = requireGroupLocked(groupId);
+            requireAdminLocked(groupId, adminUserId, "Only Group Admin can kick members.");
+
+            if (targetUserId == group.adminUserId()) {
+                throw new GroupStoreException("CANNOT_KICK_ADMIN", "Cannot kick the Group Admin.");
+            }
+
+            Map<Long, MembershipRecord> groupMembers = membershipsByGroup.get(groupId);
+            MembershipRecord targetMembership = groupMembers == null ? null : groupMembers.get(targetUserId);
+            if (targetMembership == null) {
+                throw new GroupStoreException("NOT_FOUND", "User " + targetUserId + " is not a member of group " + groupId + ".");
+            }
+            if (targetMembership.role() == GroupRole.ADMIN) {
+                throw new GroupStoreException("CANNOT_KICK_ADMIN", "Cannot kick the Group Admin.");
+            }
+
+            groupMembers.remove(targetUserId);
+            try {
+                persistMembershipsLocked();
+            } catch (IOException e) {
+                groupMembers.put(targetUserId, targetMembership);
+                throw new GroupStoreException("INTERNAL_ERROR", "Failed to persist member kick: " + e.getMessage());
+            }
+
+            String kickedUsername = resolveUsername(targetUserId);
+            return new KickMemberResult(group, targetUserId, kickedUsername, sortedMemberUserIdsLocked(groupId));
+        }
+    }
+
+    public TransferAdminResult transferAdmin(long adminUserId, long groupId, long targetUserId)
+            throws GroupStoreException {
+        synchronized (lock) {
+            GroupRecord group = requireGroupLocked(groupId);
+            requireAdminLocked(groupId, adminUserId, "Only Group Admin can transfer admin ownership.");
+
+            if (targetUserId == adminUserId) {
+                throw new GroupStoreException("BAD_REQUEST", "Target user is already the Group Admin.");
+            }
+
+            Map<Long, MembershipRecord> groupMembers = membershipsByGroup.get(groupId);
+            MembershipRecord adminMembership = groupMembers == null ? null : groupMembers.get(adminUserId);
+            MembershipRecord targetMembership = groupMembers == null ? null : groupMembers.get(targetUserId);
+            if (targetMembership == null) {
+                throw new GroupStoreException("NOT_FOUND", "User " + targetUserId + " is not a member of group " + groupId + ".");
+            }
+
+            GroupRecord updatedGroup = new GroupRecord(
+                    group.groupId(),
+                    group.groupName(),
+                    group.description(),
+                    targetUserId,
+                    group.createdAt());
+            MembershipRecord demotedAdmin = new MembershipRecord(
+                    groupId,
+                    adminUserId,
+                    GroupRole.MEMBER,
+                    adminMembership.joinedAt());
+            MembershipRecord promotedTarget = new MembershipRecord(
+                    groupId,
+                    targetUserId,
+                    GroupRole.ADMIN,
+                    targetMembership.joinedAt());
+
+            String normalizedName = normalizeName(group.groupName());
+            groupsById.put(groupId, updatedGroup);
+            groupsByNormalizedName.put(normalizedName, updatedGroup);
+            groupMembers.put(adminUserId, demotedAdmin);
+            groupMembers.put(targetUserId, promotedTarget);
+
+            boolean groupsPersisted = false;
+            try {
+                persistGroupsLocked();
+                groupsPersisted = true;
+                persistMembershipsLocked();
+            } catch (IOException e) {
+                groupsById.put(groupId, group);
+                groupsByNormalizedName.put(normalizedName, group);
+                groupMembers.put(adminUserId, adminMembership);
+                groupMembers.put(targetUserId, targetMembership);
+                if (groupsPersisted) {
+                    try {
+                        persistGroupsLocked();
+                    } catch (IOException ignored) {
+                    }
+                }
+                throw new GroupStoreException("INTERNAL_ERROR", "Failed to persist admin transfer: " + e.getMessage());
+            }
+
+            return new TransferAdminResult(
+                    updatedGroup,
+                    adminUserId,
+                    targetUserId,
+                    resolveUsername(adminUserId),
+                    resolveUsername(targetUserId),
+                    sortedMemberUserIdsLocked(groupId));
         }
     }
 
@@ -372,9 +610,114 @@ public final class GroupStore {
         return g;
     }
 
+    private void requireAdminLocked(long groupId, long userId, String message) throws GroupStoreException {
+        MembershipRecord caller = getMembershipLocked(groupId, userId);
+        if (caller == null || caller.role() != GroupRole.ADMIN) {
+            throw new GroupStoreException("FORBIDDEN_NOT_ADMIN", message);
+        }
+    }
+
     private MembershipRecord getMembershipLocked(long groupId, long userId) {
         Map<Long, MembershipRecord> map = membershipsByGroup.get(groupId);
         return map == null ? null : map.get(userId);
+    }
+
+    private List<Long> sortedMemberUserIdsLocked(long groupId) {
+        Map<Long, MembershipRecord> map = membershipsByGroup.get(groupId);
+        if (map == null || map.isEmpty()) {
+            return List.of();
+        }
+        List<Long> ids = new ArrayList<>(map.keySet());
+        ids.sort(Long::compare);
+        return List.copyOf(ids);
+    }
+
+    private String resolveUsername(long userId) {
+        return userStore.findById(userId).map(UserRecord::username).orElse("unknown");
+    }
+
+    private JoinRequestSummary toJoinRequestSummary(JoinRequestRecord r, String groupName) {
+        Optional<UserRecord> userOpt = userStore.findById(r.userId());
+        String username = userOpt.map(UserRecord::username).orElse("unknown");
+        String fullName = userOpt.map(UserRecord::fullName).orElse("");
+        return new JoinRequestSummary(
+                r.joinRequestId(),
+                r.groupId(),
+                groupName,
+                r.userId(),
+                username,
+                fullName,
+                r.message(),
+                r.status(),
+                r.createdAt(),
+                r.reviewedAt());
+    }
+
+    private static String validateGroupName(String rawGroupName) throws GroupStoreException {
+        String groupName = rawGroupName == null ? "" : rawGroupName.trim();
+        if (groupName.length() < MIN_GROUP_NAME_LEN || groupName.length() > MAX_GROUP_NAME_LEN) {
+            throw new GroupStoreException(
+                    "BAD_REQUEST",
+                    "groupName must be " + MIN_GROUP_NAME_LEN + "-" + MAX_GROUP_NAME_LEN + " characters.");
+        }
+        return groupName;
+    }
+
+    private static String validateDescription(String rawDescription) throws GroupStoreException {
+        String description = rawDescription == null ? "" : rawDescription.trim();
+        if (description.length() > MAX_TEXT_LEN) {
+            throw new GroupStoreException(
+                    "BAD_REQUEST",
+                    "description must not exceed " + MAX_TEXT_LEN + " characters.");
+        }
+        return description;
+    }
+
+    private static String normalizeStatusFilter(String rawFilter, String defaultFilter) throws GroupStoreException {
+        String filter = (rawFilter == null || rawFilter.isBlank())
+                ? defaultFilter
+                : rawFilter.trim().toUpperCase(Locale.ROOT);
+        if ("ALL".equals(filter)) {
+            return filter;
+        }
+        try {
+            JoinRequestStatus.valueOf(filter);
+            return filter;
+        } catch (IllegalArgumentException e) {
+            throw new GroupStoreException(
+                    "BAD_REQUEST",
+                    "status must be ALL, PENDING, ACCEPTED, REJECTED, or CANCELLED.");
+        }
+    }
+
+    private static boolean matchesStatusFilter(JoinRequestStatus status, String filter) {
+        return "ALL".equals(filter) || status.name().equals(filter);
+    }
+
+    private void restorePersistedCsvsBestEffort(boolean restoreGroups, boolean restoreMemberships) {
+        if (restoreGroups) {
+            try {
+                persistGroupsLocked();
+            } catch (IOException ignored) {
+            }
+        }
+        if (restoreMemberships) {
+            try {
+                persistMembershipsLocked();
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    private static void deleteDirectoryRecursively(Path dir) throws IOException {
+        if (!Files.exists(dir)) {
+            return;
+        }
+        try (Stream<Path> walk = Files.walk(dir)) {
+            for (Path p : walk.sorted(Comparator.reverseOrder()).toList()) {
+                Files.deleteIfExists(p);
+            }
+        }
     }
 
     private void loadAllFromDisk() throws IOException {
@@ -526,8 +869,13 @@ public final class GroupStore {
             String name,
             String description,
             String role,
-            String adminName,
+            String adminUsername,
             long adminUserId) {
+
+        @Deprecated
+        public String adminName() {
+            return adminUsername;
+        }
     }
 
     public record MemberSummary(
@@ -547,7 +895,8 @@ public final class GroupStore {
             String fullName,
             String message,
             JoinRequestStatus status,
-            long createdAt) {
+            long createdAt,
+            Long reviewedAt) {
     }
 
     public record CreateJoinRequestResult(
@@ -559,6 +908,34 @@ public final class GroupStore {
     public record ReviewResult(
             JoinRequestRecord request,
             GroupRecord group) {
+    }
+
+    public record DeleteGroupResult(
+            long groupId,
+            String groupName,
+            List<Long> affectedMemberUserIds) {
+    }
+
+    public record CancelJoinRequestResult(
+            JoinRequestRecord request,
+            GroupRecord group,
+            UserRecord applicant) {
+    }
+
+    public record KickMemberResult(
+            GroupRecord group,
+            long kickedUserId,
+            String kickedUsername,
+            List<Long> remainingMemberUserIds) {
+    }
+
+    public record TransferAdminResult(
+            GroupRecord group,
+            long previousAdminUserId,
+            long newAdminUserId,
+            String previousAdminUsername,
+            String newAdminUsername,
+            List<Long> memberUserIds) {
     }
 
     public static final class GroupStoreException extends Exception {

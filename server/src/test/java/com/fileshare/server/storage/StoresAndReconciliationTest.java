@@ -12,6 +12,7 @@ import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -77,7 +78,7 @@ class StoresAndReconciliationTest {
         GroupStore.GroupStoreException dupJoin = assertThrows(
                 GroupStore.GroupStoreException.class,
                 () -> groups.createJoinRequest(bob.userId(), alpha.groupId(), "Second attempt"));
-        assertEquals("ALREADY_EXISTS", dupJoin.errorCode());
+        assertEquals("JOIN_REQUEST_EXISTS", dupJoin.errorCode());
 
         GroupStore.CreateJoinRequestResult charlieReq =
                 groups.createJoinRequest(charlie.userId(), alpha.groupId(), "Hi team");
@@ -90,6 +91,11 @@ class StoresAndReconciliationTest {
                 groups.reviewJoinRequest(alice.userId(), bobReq.request().joinRequestId(), "ACCEPT");
         assertEquals(JoinRequestStatus.ACCEPTED, acceptBob.request().status());
         assertEquals(Optional.of(GroupRole.MEMBER), groups.getRole(alpha.groupId(), bob.userId()));
+
+        GroupStore.GroupStoreException alreadyReviewed = assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.reviewJoinRequest(alice.userId(), bobReq.request().joinRequestId(), "REJECT"));
+        assertEquals("JOIN_REQUEST_ALREADY_REVIEWED", alreadyReviewed.errorCode());
 
         GroupStore.ReviewResult rejectCharlie =
                 groups.reviewJoinRequest(alice.userId(), charlieReq.request().joinRequestId(), "REJECT");
@@ -192,5 +198,223 @@ class StoresAndReconciliationTest {
         assertEquals("recovered", recoveredMeta.author());
         assertEquals(recoveredBytes.length, recoveredMeta.size());
         assertEquals(FileMetadataStore.computeSha256Hex(untrackedDiskFile), recoveredMeta.sha256());
+    }
+
+    @Test
+    void userStoreChangesPasswordRejectsWrongOldPasswordAndPersistsAcrossReload() throws Exception {
+        UserStore store = new UserStore(tempDir);
+        UserRecord alice = store.register("alice", "pass1234", "Alice Example");
+
+        UserStore.UserStoreException wrongOld = assertThrows(
+                UserStore.UserStoreException.class,
+                () -> store.changePassword(alice.userId(), "wrongpass", "newPass567"));
+        assertEquals("INVALID_CREDENTIALS", wrongOld.errorCode());
+
+        UserStore.UserStoreException shortNew = assertThrows(
+                UserStore.UserStoreException.class,
+                () -> store.changePassword(alice.userId(), "pass1234", "123"));
+        assertEquals("BAD_REQUEST", shortNew.errorCode());
+
+        store.changePassword(alice.userId(), "pass1234", "newPass567");
+        assertTrue(store.authenticate("alice", "pass1234").isEmpty());
+        assertTrue(store.authenticate("alice", "newPass567").isPresent());
+
+        UserStore reloaded = new UserStore(tempDir);
+        assertTrue(reloaded.authenticate("alice", "pass1234").isEmpty());
+        assertTrue(reloaded.authenticate("alice", "newPass567").isPresent());
+    }
+
+    @Test
+    void groupStoreSupportsUpdateListMyJoinCancelKickTransferAdminAndDelete() throws Exception {
+        UserStore users = new UserStore(tempDir);
+        UserRecord alice = users.register("alice", "pass1234", "Alice Admin");
+        UserRecord bob = users.register("bob", "pass1234", "Bob Member");
+        UserRecord charlie = users.register("charlie", "pass1234", "Charlie Applicant");
+        UserRecord dave = users.register("dave", "pass1234", "Dave Outsider");
+
+        GroupStore groups = new GroupStore(tempDir, users);
+        GroupRecord alpha = groups.createGroup(alice.userId(), "Team Alpha", "Initial desc");
+        GroupRecord beta = groups.createGroup(bob.userId(), "Team Beta", "Other desc");
+
+        GroupStore.CreateJoinRequestResult bobReq =
+                groups.createJoinRequest(bob.userId(), alpha.groupId(), "Let Bob in");
+        GroupStore.CreateJoinRequestResult charlieReq =
+                groups.createJoinRequest(charlie.userId(), alpha.groupId(), "Let Charlie in");
+        groups.reviewJoinRequest(alice.userId(), bobReq.request().joinRequestId(), "ACCEPT");
+
+        // updateGroup RBAC, duplicate name, and success
+        GroupStore.GroupStoreException nonAdminUpdate = assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.updateGroup(bob.userId(), alpha.groupId(), "Hacked", "Desc"));
+        assertEquals("FORBIDDEN_NOT_ADMIN", nonAdminUpdate.errorCode());
+
+        GroupStore.GroupStoreException dupRename = assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.updateGroup(alice.userId(), alpha.groupId(), "team beta", "Desc"));
+        assertEquals("ALREADY_EXISTS", dupRename.errorCode());
+
+        GroupRecord updatedAlpha = groups.updateGroup(alice.userId(), alpha.groupId(), "Team Alpha v2", "Updated desc");
+        assertEquals("Team Alpha v2", updatedAlpha.groupName());
+        assertEquals("Updated desc", updatedAlpha.description());
+
+        List<GroupStore.GroupSummary> aliceGroups = groups.listGroups(alice.userId(), "MY_GROUPS");
+        assertEquals(1, aliceGroups.size());
+        assertEquals("Team Alpha v2", aliceGroups.get(0).name());
+        assertEquals("alice", aliceGroups.get(0).adminUsername());
+
+        // listMyJoinRequests & listJoinRequests
+        List<GroupStore.JoinRequestSummary> bobMine = groups.listMyJoinRequests(bob.userId(), "ALL");
+        assertEquals(1, bobMine.size());
+        assertEquals(JoinRequestStatus.ACCEPTED, bobMine.get(0).status());
+        assertNotNull(bobMine.get(0).reviewedAt());
+
+        assertEquals(1, groups.listMyJoinRequests(charlie.userId(), "PENDING").size());
+        assertTrue(groups.listMyJoinRequests(charlie.userId(), "ACCEPTED").isEmpty());
+        assertEquals(2, groups.listJoinRequests(alice.userId(), alpha.groupId(), "ALL").size());
+        assertEquals(1, groups.listJoinRequests(alice.userId(), alpha.groupId(), "PENDING").size());
+
+        GroupStore.GroupStoreException nonAdminList = assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.listJoinRequests(bob.userId(), alpha.groupId(), "ALL"));
+        assertEquals("FORBIDDEN_NOT_ADMIN", nonAdminList.errorCode());
+
+        // cancelJoinRequest
+        GroupStore.GroupStoreException notOwnerCancel = assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.cancelJoinRequest(bob.userId(), charlieReq.request().joinRequestId()));
+        assertEquals("FORBIDDEN_NOT_OWNER", notOwnerCancel.errorCode());
+
+        GroupStore.GroupStoreException alreadyReviewedCancel = assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.cancelJoinRequest(bob.userId(), bobReq.request().joinRequestId()));
+        assertEquals("JOIN_REQUEST_ALREADY_REVIEWED", alreadyReviewedCancel.errorCode());
+
+        GroupStore.CancelJoinRequestResult cancelled =
+                groups.cancelJoinRequest(charlie.userId(), charlieReq.request().joinRequestId());
+        assertEquals(JoinRequestStatus.CANCELLED, cancelled.request().status());
+        assertEquals(1, groups.listMyJoinRequests(charlie.userId(), "CANCELLED").size());
+
+        GroupStore.GroupStoreException reviewCancelled = assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.reviewJoinRequest(alice.userId(), charlieReq.request().joinRequestId(), "ACCEPT"));
+        assertEquals("JOIN_REQUEST_ALREADY_REVIEWED", reviewCancelled.errorCode());
+
+        // kickMember
+        GroupStore.GroupStoreException nonAdminKick = assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.kickMember(bob.userId(), alpha.groupId(), alice.userId()));
+        assertEquals("FORBIDDEN_NOT_ADMIN", nonAdminKick.errorCode());
+
+        GroupStore.GroupStoreException kickAdmin = assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.kickMember(alice.userId(), alpha.groupId(), alice.userId()));
+        assertEquals("CANNOT_KICK_ADMIN", kickAdmin.errorCode());
+
+        GroupStore.GroupStoreException kickMissing = assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.kickMember(alice.userId(), alpha.groupId(), dave.userId()));
+        assertEquals("NOT_FOUND", kickMissing.errorCode());
+
+        GroupStore.KickMemberResult kickBob = groups.kickMember(alice.userId(), alpha.groupId(), bob.userId());
+        assertEquals(bob.userId(), kickBob.kickedUserId());
+        assertTrue(groups.getRole(alpha.groupId(), bob.userId()).isEmpty());
+        assertEquals(List.of(alice.userId()), kickBob.remainingMemberUserIds());
+
+        // Re-join Bob and test transferAdmin -> former admin can leaveGroup
+        GroupStore.CreateJoinRequestResult bobRejoin =
+                groups.createJoinRequest(bob.userId(), alpha.groupId(), "Back again");
+        groups.reviewJoinRequest(alice.userId(), bobRejoin.request().joinRequestId(), "ACCEPT");
+
+        GroupStore.GroupStoreException selfTransfer = assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.transferAdmin(alice.userId(), alpha.groupId(), alice.userId()));
+        assertEquals("BAD_REQUEST", selfTransfer.errorCode());
+
+        GroupStore.GroupStoreException outsiderTransfer = assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.transferAdmin(alice.userId(), alpha.groupId(), dave.userId()));
+        assertEquals("NOT_FOUND", outsiderTransfer.errorCode());
+
+        GroupStore.TransferAdminResult transferred =
+                groups.transferAdmin(alice.userId(), alpha.groupId(), bob.userId());
+        assertEquals(alice.userId(), transferred.previousAdminUserId());
+        assertEquals(bob.userId(), transferred.newAdminUserId());
+        assertEquals(Optional.of(GroupRole.ADMIN), groups.getRole(alpha.groupId(), bob.userId()));
+        assertEquals(Optional.of(GroupRole.MEMBER), groups.getRole(alpha.groupId(), alice.userId()));
+
+        // Former admin can now leave
+        groups.leaveGroup(alice.userId(), alpha.groupId());
+        assertTrue(groups.getRole(alpha.groupId(), alice.userId()).isEmpty());
+
+        // deleteGroup RBAC & full cleanup
+        Path dummyDir = groups.groupDirectory(alpha.groupId()).resolve("nested");
+        Files.createDirectories(dummyDir);
+        Files.writeString(dummyDir.resolve("note.txt"), "hello", StandardCharsets.UTF_8);
+
+        GroupStore.GroupStoreException nonAdminDelete = assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.deleteGroup(alpha.groupId(), alice.userId()));
+        assertEquals("FORBIDDEN_NOT_ADMIN", nonAdminDelete.errorCode());
+
+        GroupStore.DeleteGroupResult deleted = groups.deleteGroup(alpha.groupId(), bob.userId());
+        assertEquals(alpha.groupId(), deleted.groupId());
+        assertEquals("Team Alpha v2", deleted.groupName());
+        assertEquals(List.of(bob.userId()), deleted.affectedMemberUserIds());
+        assertFalse(Files.exists(groups.groupDirectory(alpha.groupId())));
+        assertTrue(groups.findGroup(alpha.groupId()).isEmpty());
+        assertTrue(groups.listMemberUserIds(alpha.groupId()).isEmpty());
+        assertTrue(groups.listMyJoinRequests(bob.userId(), "ALL").isEmpty());
+
+        GroupStore reloaded = new GroupStore(tempDir, users);
+        assertTrue(reloaded.findGroup(alpha.groupId()).isEmpty());
+        assertTrue(reloaded.findGroup(beta.groupId()).isPresent());
+        assertTrue(reloaded.listMyJoinRequests(bob.userId(), "ALL").isEmpty());
+    }
+
+    @Test
+    void eventStorePersistsIsolatesPaginatesAndPrunesRingBufferAcrossReload() throws Exception {
+        EventStore store = new EventStore(tempDir, 4);
+        EventRecord e1 = store.recordEvent(1L, "JOIN_ACCEPTED", "{\"groupId\":1}");
+        EventRecord e2 = store.recordEvent(2L, "JOIN_REQUESTED", "{\"groupId\":2}");
+        EventRecord e3 = store.recordEvent(1L, "GROUP_UPDATED", "{\"groupId\":1}");
+        EventRecord e4 = store.recordEvent(1L, "GROUP_ENTRY_ADDED", "{\"path\":\"/a.txt\"}");
+
+        assertEquals(1L, e1.eventId());
+        assertEquals(4L, e4.eventId());
+
+        EventStore.SyncResult user2Sync = store.syncEvents(2L, 0L, 10);
+        assertEquals(List.of(e2), user2Sync.events());
+        assertEquals(e2.eventId(), user2Sync.latestEventId());
+        assertFalse(user2Sync.hasMore());
+
+        EventStore.SyncResult page1 = store.syncEvents(1L, 0L, 2);
+        assertEquals(List.of(e1, e3), page1.events());
+        assertEquals(e3.eventId(), page1.latestEventId());
+        assertTrue(page1.hasMore());
+
+        EventStore.SyncResult page2 = store.syncEvents(1L, page1.latestEventId(), 2);
+        assertEquals(List.of(e4), page2.events());
+        assertEquals(e4.eventId(), page2.latestEventId());
+        assertFalse(page2.hasMore());
+
+        EventStore.SyncResult emptyPage = store.syncEvents(1L, page2.latestEventId(), 2);
+        assertTrue(emptyPage.events().isEmpty());
+        assertEquals(e4.eventId(), emptyPage.latestEventId());
+        assertFalse(emptyPage.hasMore());
+
+        // Trigger ring-buffer pruning (maxEntries=4): recording e5 and e6 evicts e1 and e2
+        EventRecord e5 = store.recordEvent(2L, "GROUP_DELETED", "{\"groupId\":2}");
+        EventRecord e6 = store.recordEvent(1L, "GROUP_MEMBER_JOINED", "{\"userId\":3}");
+        assertEquals(4, store.size());
+        assertTrue(store.syncEvents(2L, 0L, 10).events().equals(List.of(e5)));
+
+        EventStore reloaded = new EventStore(tempDir, 4);
+        assertEquals(4, reloaded.size());
+        EventStore.SyncResult reloadedUser1 = reloaded.syncEvents(1L, 0L, 10);
+        assertEquals(List.of(e3, e4, e6), reloadedUser1.events());
+
+        EventRecord e7 = reloaded.recordEvent(1L, "GROUP_UPDATED", "{\"groupId\":1}");
+        assertEquals(e6.eventId() + 1L, e7.eventId());
+        assertEquals(4, reloaded.size());
     }
 }

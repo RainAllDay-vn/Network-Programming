@@ -48,11 +48,7 @@ public final class UserStore {
                     "BAD_REQUEST",
                     "Username must be 3-32 characters using letters, digits, '_', '.', or '-'.");
         }
-        if (rawPassword == null || rawPassword.length() < MIN_PASSWORD_LENGTH) {
-            throw new UserStoreException(
-                    "BAD_REQUEST",
-                    "Password must be at least " + MIN_PASSWORD_LENGTH + " characters.");
-        }
+        validatePassword(rawPassword);
         if (fullName.isEmpty() || fullName.length() > MAX_FULLNAME_LENGTH) {
             throw new UserStoreException(
                     "BAD_REQUEST",
@@ -107,6 +103,45 @@ public final class UserStore {
             return Optional.empty();
         }
         return Optional.of(record);
+    }
+
+    /**
+     * Validates {@code oldPassword}, verifies {@code newPassword} length, rotates salt/hash,
+     * and persists {@code users.csv} atomically.
+     */
+    public void changePassword(long userId, String oldPassword, String newPassword) throws UserStoreException {
+        synchronized (lock) {
+            UserRecord existing = byId.get(userId);
+            if (existing == null) {
+                throw new UserStoreException("NOT_FOUND", "User account not found: " + userId);
+            }
+            if (oldPassword == null || oldPassword.isEmpty()
+                    || !PasswordHasher.verify(oldPassword, existing.saltHex(), existing.passwordHashHex())) {
+                throw new UserStoreException("INVALID_CREDENTIALS", "Current password is incorrect.");
+            }
+            validatePassword(newPassword);
+
+            String newSaltHex = PasswordHasher.generateSaltHex();
+            String newHashHex = PasswordHasher.hashPasswordHex(newPassword, newSaltHex);
+            UserRecord updated = new UserRecord(
+                    existing.userId(),
+                    existing.username(),
+                    existing.fullName(),
+                    newSaltHex,
+                    newHashHex,
+                    existing.createdAt());
+
+            String normalized = normalizeUsername(existing.username());
+            byId.put(userId, updated);
+            byNormalizedUsername.put(normalized, updated);
+            try {
+                persistLocked();
+            } catch (IOException e) {
+                byId.put(userId, existing);
+                byNormalizedUsername.put(normalized, existing);
+                throw new UserStoreException("INTERNAL_ERROR", "Failed to persist password change: " + e.getMessage());
+            }
+        }
     }
 
     public Optional<UserRecord> findById(long userId) {
@@ -187,6 +222,14 @@ public final class UserStore {
                     Long.toString(u.createdAt())));
         }
         CsvCodec.writeTableAtomically(usersCsvPath, HEADER, rows);
+    }
+
+    private static void validatePassword(String rawPassword) throws UserStoreException {
+        if (rawPassword == null || rawPassword.length() < MIN_PASSWORD_LENGTH) {
+            throw new UserStoreException(
+                    "BAD_REQUEST",
+                    "Password must be at least " + MIN_PASSWORD_LENGTH + " characters.");
+        }
     }
 
     private static String normalizeUsername(String username) {

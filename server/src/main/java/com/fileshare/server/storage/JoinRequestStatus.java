@@ -6,5 +6,6 @@ package com.fileshare.server.storage;
 public enum JoinRequestStatus {
     PENDING,
     ACCEPTED,
-    REJECTED
+    REJECTED,
+    CANCELLED
 }
