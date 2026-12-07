@@ -192,11 +192,12 @@ public final class ServerConnection implements AutoCloseable {
     public void sendFrame(LtvFrame frame) throws IOException {
         Objects.requireNonNull(frame, "frame");
         synchronized (sendLock) {
-            if (!isConnected() || out == null) {
+            OutputStream targetOut = this.out;
+            if (!isConnected() || targetOut == null) {
                 throw new IOException("Not connected to server");
             }
             WireLogger.logTx(peerLabel, frame);
-            LtvCodec.writeFrame(out, frame);
+            LtvCodec.writeFrame(targetOut, frame);
         }
     }
 
