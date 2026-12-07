@@ -24,8 +24,8 @@ public final class LtvFrame {
     public static final byte TYPE_JSON = 0x00;
     public static final byte TYPE_BINARY_CHUNK = 0x01;
 
-    public static final int BINARY_SUBHEADER_BYTES = 28; // 16B UUID + 8B Offset + 4B ChunkLen
-    public static final int MIN_BINARY_FRAME_LENGTH = 1 + BINARY_SUBHEADER_BYTES + 1; // 30
+    public static final int BINARY_SUBHEADER_BYTES = 24; // 16B UUID + 8B Offset
+    public static final int MIN_BINARY_FRAME_LENGTH = 1 + BINARY_SUBHEADER_BYTES + 1; // 26
     public static final int MAX_CHUNK_LEN = 32_768; // 32 KiB
 
     private final byte type;
@@ -85,7 +85,6 @@ public final class LtvFrame {
         buf.putLong(transferId.getMostSignificantBits());
         buf.putLong(transferId.getLeastSignificantBits());
         buf.putLong(offset);
-        buf.putInt(chunkLen);
         buf.put(data, dataOffset, chunkLen);
 
         return new LtvFrame(TYPE_BINARY_CHUNK, payload, transferId, offset, chunkLen);
@@ -118,18 +117,13 @@ public final class LtvFrame {
             long lsb = buf.getLong();
             UUID transferId = new UUID(msb, lsb);
             long offset = buf.getLong();
-            int chunkLen = buf.getInt();
 
             if (offset < 0) {
                 throw new ProtocolException("Type 0x01 negative offset: " + offset);
             }
+            int chunkLen = payload.length - BINARY_SUBHEADER_BYTES;
             if (chunkLen < 1 || chunkLen > MAX_CHUNK_LEN) {
                 throw new ProtocolException("Type 0x01 chunkLen out of range [1, " + MAX_CHUNK_LEN + "]: " + chunkLen);
-            }
-            if (payload.length != BINARY_SUBHEADER_BYTES + chunkLen) {
-                throw new ProtocolException(
-                        "Type 0x01 payload length mismatch: expected " + (BINARY_SUBHEADER_BYTES + chunkLen)
-                                + ", got " + payload.length);
             }
             return new LtvFrame(TYPE_BINARY_CHUNK, payload, transferId, offset, chunkLen);
         }
@@ -201,7 +195,7 @@ public final class LtvFrame {
         if (type != TYPE_BINARY_CHUNK) {
             throw new IllegalStateException("Not a Type 0x01 binary chunk frame");
         }
-        return chunkLen;
+        return payload.length - BINARY_SUBHEADER_BYTES;
     }
 
     public byte[] chunkBytesCopy() {

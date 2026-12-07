@@ -53,6 +53,12 @@ class LtvFramingAndCodecTest {
     }
 
     @Test
+    void binarySubheaderConstantsMatchV2Spec() {
+        assertEquals(24, LtvFrame.BINARY_SUBHEADER_BYTES);
+        assertEquals(26, LtvFrame.MIN_BINARY_FRAME_LENGTH);
+    }
+
+    @Test
     void binaryChunkEnforcesBoundsAndExtractsFields() throws ProtocolException {
         UUID transferId = UUID.fromString("11111111-2222-3333-4444-555555555555");
         byte[] singleByte = new byte[]{0x42};
@@ -69,7 +75,9 @@ class LtvFramingAndCodecTest {
                 () -> LtvFrame.binaryChunk(transferId, 0L, singleByte, 1, 1));
 
         LtvFrame minBinary = LtvFrame.binaryChunk(transferId, 0L, singleByte);
+        assertEquals(26, minBinary.length());
         assertEquals(LtvFrame.MIN_BINARY_FRAME_LENGTH, minBinary.length());
+        assertEquals(1, minBinary.chunkLen());
         assertTrue(minBinary.isBinaryChunk());
         assertFalse(minBinary.isJson());
         assertThrows(IllegalStateException.class, minBinary::jsonText);
@@ -78,10 +86,64 @@ class LtvFramingAndCodecTest {
         maxChunk[0] = (byte) 0xAB;
         maxChunk[maxChunk.length - 1] = (byte) 0xCD;
         LtvFrame maxBinary = LtvFrame.binaryChunk(transferId, 65_536L, maxChunk, 0, maxChunk.length);
+        assertEquals(25 + LtvFrame.MAX_CHUNK_LEN, maxBinary.length());
         assertEquals(transferId, maxBinary.transferId());
         assertEquals(65_536L, maxBinary.offset());
         assertEquals(LtvFrame.MAX_CHUNK_LEN, maxBinary.chunkLen());
         assertArrayEquals(maxChunk, maxBinary.chunkBytesCopy());
+    }
+
+    @Test
+    void binaryChunkWireLayoutUses24ByteSubheaderWithoutChunkLenField() throws IOException {
+        UUID transferId = UUID.fromString("11111111-2222-3333-4444-555555555555");
+        byte[] data = new byte[]{0x11, 0x22, 0x33};
+        LtvFrame frame = LtvFrame.binaryChunk(transferId, 1024L, data);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        LtvCodec.writeFrame(out, frame);
+        byte[] wire = out.toByteArray();
+
+        assertEquals(4 + 25 + data.length, wire.length);
+        ByteBuffer buf = ByteBuffer.wrap(wire);
+        assertEquals(25 + data.length, buf.getInt());
+        assertEquals(LtvFrame.TYPE_BINARY_CHUNK, buf.get());
+        assertEquals(transferId.getMostSignificantBits(), buf.getLong());
+        assertEquals(transferId.getLeastSignificantBits(), buf.getLong());
+        assertEquals(1024L, buf.getLong());
+        byte[] decodedData = new byte[data.length];
+        buf.get(decodedData);
+        assertArrayEquals(data, decodedData);
+        assertFalse(buf.hasRemaining());
+    }
+
+    @Test
+    void fromWireValidates24ByteSubheaderBoundsAndNegativeOffset() throws ProtocolException {
+        assertThrows(ProtocolException.class,
+                () -> LtvFrame.fromWire(LtvFrame.TYPE_BINARY_CHUNK, new byte[24]));
+        assertThrows(ProtocolException.class,
+                () -> LtvFrame.fromWire(LtvFrame.TYPE_BINARY_CHUNK, new byte[24 + 32_769]));
+
+        ByteBuffer negOffsetPayload = ByteBuffer.allocate(25);
+        negOffsetPayload.putLong(1L).putLong(2L).putLong(-1L).put((byte) 0x7F);
+        assertThrows(ProtocolException.class,
+                () -> LtvFrame.fromWire(LtvFrame.TYPE_BINARY_CHUNK, negOffsetPayload.array()));
+
+        ByteBuffer minValid = ByteBuffer.allocate(25);
+        minValid.putLong(10L).putLong(20L).putLong(0L).put((byte) 0x5A);
+        LtvFrame minFrame = LtvFrame.fromWire(LtvFrame.TYPE_BINARY_CHUNK, minValid.array());
+        assertEquals(26, minFrame.length());
+        assertEquals(1, minFrame.chunkLen());
+        assertEquals(new UUID(10L, 20L), minFrame.transferId());
+        assertEquals(0L, minFrame.offset());
+        assertArrayEquals(new byte[]{0x5A}, minFrame.chunkBytesCopy());
+
+        byte[] maxPayload = new byte[24 + LtvFrame.MAX_CHUNK_LEN];
+        ByteBuffer.wrap(maxPayload).putLong(1L).putLong(2L).putLong(4096L);
+        maxPayload[24] = (byte) 0x01;
+        maxPayload[maxPayload.length - 1] = (byte) 0x02;
+        LtvFrame maxFrame = LtvFrame.fromWire(LtvFrame.TYPE_BINARY_CHUNK, maxPayload);
+        assertEquals(25 + LtvFrame.MAX_CHUNK_LEN, maxFrame.length());
+        assertEquals(LtvFrame.MAX_CHUNK_LEN, maxFrame.chunkLen());
     }
 
     @Test
@@ -94,6 +156,20 @@ class LtvFramingAndCodecTest {
         assertEquals("", frame.chunkHeadHex(-3));
         assertEquals("00ab", frame.chunkHeadHex(2));
         assertEquals("00abff10", frame.chunkHeadHex(16));
+    }
+
+    @Test
+    void wireLoggerFormats24ByteBinaryChunkFrame() throws ProtocolException {
+        UUID transferId = UUID.fromString("11111111-2222-3333-4444-555555555555");
+        byte[] data = new byte[]{0x0A, (byte) 0xBC, 0x12};
+        LtvFrame frame = LtvFrame.binaryChunk(transferId, 512L, data);
+        String line = WireLogger.formatFrame("TX ->", "conn#1", frame);
+        assertTrue(line.contains("len=28"));
+        assertTrue(line.contains("type=0x01"));
+        assertTrue(line.contains("uuid=" + transferId));
+        assertTrue(line.contains("offset=512"));
+        assertTrue(line.contains("chunkLen=3"));
+        assertTrue(line.contains("headHex=0abc12"));
     }
 
     @Test
@@ -132,11 +208,11 @@ class LtvFramingAndCodecTest {
 
     @Test
     void writeAndReadConcatenatedAndFragmentedFrames() throws IOException {
-        LtvFrame first = LtvFrame.json("{\"v\":1,\"kind\":\"EVENT\",\"event\":\"PING\"}");
+        LtvFrame first = LtvFrame.json("{\"kind\":\"EVENT\",\"event\":\"PING\"}");
         UUID transferId = UUID.fromString("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
         byte[] chunkBytes = "binary-payload-slice".getBytes(StandardCharsets.UTF_8);
         LtvFrame second = LtvFrame.binaryChunk(transferId, 128L, chunkBytes);
-        LtvFrame third = LtvFrame.json("{\"ok\":true}");
+        LtvFrame third = LtvFrame.json("{\"kind\":\"RESPONSE\",\"reqId\":\"r1\",\"payload\":{}}");
 
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         LtvCodec.writeFrame(out, first);

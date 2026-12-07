@@ -78,9 +78,6 @@ public final class JsonCodec {
     }
 
     public static void validate(Envelope env) throws ProtocolException {
-        if (env.v() != Envelope.PROTOCOL_VERSION) {
-            throw new ProtocolException("Unsupported protocol version v=" + env.v());
-        }
         String kind = env.kind();
         if (kind == null) {
             throw new ProtocolException("Envelope missing 'kind'");
@@ -93,7 +90,7 @@ public final class JsonCodec {
                 if (isBlank(env.cmd())) {
                     throw new ProtocolException("REQUEST missing 'cmd'");
                 }
-                if (env.ok() != null || env.event() != null || env.error() != null) {
+                if (env.event() != null || env.eventId() != null || env.error() != null) {
                     throw new ProtocolException("REQUEST contains forbidden response/event fields");
                 }
             }
@@ -101,29 +98,32 @@ public final class JsonCodec {
                 if (isBlank(env.reqId())) {
                     throw new ProtocolException("RESPONSE missing 'reqId'");
                 }
-                if (isBlank(env.cmd())) {
-                    throw new ProtocolException("RESPONSE missing 'cmd'");
+                if (env.cmd() != null) {
+                    throw new ProtocolException("RESPONSE contains forbidden 'cmd' field");
                 }
-                if (env.ok() == null) {
-                    throw new ProtocolException("RESPONSE missing 'ok'");
+                if (env.event() != null || env.eventId() != null) {
+                    throw new ProtocolException("RESPONSE contains forbidden event fields");
                 }
-                if (env.event() != null) {
-                    throw new ProtocolException("RESPONSE contains forbidden 'event' field");
+                boolean hasPayload = env.payload() != null && !env.payload().isNull();
+                boolean hasError = env.error() != null;
+                if (env.payload() != null && hasError) {
+                    throw new ProtocolException("RESPONSE must not contain both 'payload' and 'error'");
                 }
-                if (Boolean.TRUE.equals(env.ok()) && env.error() != null) {
-                    throw new ProtocolException("Successful RESPONSE must not include 'error'");
+                if (!hasPayload && !hasError) {
+                    throw new ProtocolException("RESPONSE must contain either 'payload' or 'error'");
                 }
-                if (Boolean.FALSE.equals(env.ok())) {
-                    if (env.error() == null || isBlank(env.error().code()) || env.error().message() == null) {
-                        throw new ProtocolException("Error RESPONSE missing valid 'error.code' or 'error.message'");
-                    }
+                if (hasError && (isBlank(env.error().code()) || env.error().message() == null)) {
+                    throw new ProtocolException("Error RESPONSE missing valid 'error.code' or 'error.message'");
                 }
             }
             case Envelope.KIND_EVENT -> {
                 if (isBlank(env.event())) {
                     throw new ProtocolException("EVENT missing 'event'");
                 }
-                if (env.reqId() != null || env.cmd() != null || env.ok() != null || env.error() != null) {
+                if (env.eventId() != null && env.eventId() <= 0) {
+                    throw new ProtocolException("EVENT 'eventId' must be > 0, got: " + env.eventId());
+                }
+                if (env.reqId() != null || env.cmd() != null || env.error() != null) {
                     throw new ProtocolException("EVENT contains forbidden request/response fields");
                 }
             }
