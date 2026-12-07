@@ -22,6 +22,7 @@ public final class ServerMain {
 
     public static final int DEFAULT_PORT = 9090;
     public static final String DEFAULT_STORAGE_DIR = "server/storage";
+    public static final long DEFAULT_MAX_UPLOAD_BYTES = 104_857_600L;
 
     private ServerMain() {
     }
@@ -104,6 +105,10 @@ public final class ServerMain {
     static long parseUploadWatchdogIntervalMs(String[] args) {
         return parseLongArg(
                 args, "--upload-watchdog-interval-ms", UploadStagingManager.DEFAULT_WATCHDOG_INTERVAL_MS);
+    }
+
+    static long parseMaxUploadBytes(String[] args) {
+        return parseLongArg(args, "--max-upload-bytes", DEFAULT_MAX_UPLOAD_BYTES);
     }
 
     private static long parseLongArg(String[] args, String flag, long defaultValue) {

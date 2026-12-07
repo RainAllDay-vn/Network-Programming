@@ -1,6 +1,7 @@
 package com.fileshare.server.tui;
 
 import com.fileshare.server.concurrency.GroupLockManager;
+import com.fileshare.server.concurrency.PathLockManager;
 import com.fileshare.server.net.SessionRegistry;
 import com.fileshare.server.net.TcpServer;
 import com.fileshare.server.net.WireLogger;
@@ -97,12 +98,40 @@ class ServerTuiTest {
 
         String output = captured.toString(StandardCharsets.UTF_8);
         assertTrue(output.contains("Listening on 0.0.0.0:" + port));
+        assertTrue(output.contains("Protocol: v2 LTV Framing over TCP"));
         assertTrue(output.contains("Operator Commands:"));
         assertTrue(output.contains("Active Sessions (0)"));
         assertTrue(output.contains("Active Group Locks (0)"));
         assertTrue(output.contains("Active Staged Uploads (0)"));
         assertTrue(output.contains("[SERVER TUI] Unknown command 'unknown'."));
         assertTrue(output.contains("[SERVER TUI] Shutting down server..."));
+    }
+
+    @Test
+    void pathLockManagerPrintsPathLocksTable() throws Exception {
+        PathLockManager pathLockManager = new PathLockManager();
+        try (PathLockManager.LockLease readLease = pathLockManager.tryReadLock(1L, "/docs/readme.txt").orElseThrow();
+             PathLockManager.LockLease writeLease = pathLockManager.tryWriteLock(2L, "/incoming/data.bin", false).orElseThrow()) {
+            CountDownLatch stopLatch = new CountDownLatch(1);
+            BufferedReader reader = new BufferedReader(new StringReader("locks\nquit\n"));
+            ServerTui tui = new ServerTui(
+                    server, tempDir, pathLockManager, uploadStagingManager, reader, stopLatch);
+
+            PrintStream origOut = System.out;
+            ByteArrayOutputStream captured = new ByteArrayOutputStream();
+            try {
+                System.setOut(new PrintStream(captured, true, StandardCharsets.UTF_8));
+                tui.run();
+            } finally {
+                System.setOut(origOut);
+            }
+
+            String output = captured.toString(StandardCharsets.UTF_8);
+            assertTrue(output.contains("Protocol: v2 LTV Framing over TCP"));
+            assertTrue(output.contains("Active Path Locks (2)"));
+            assertTrue(output.contains("/docs/readme.txt"));
+            assertTrue(output.contains("/incoming/data.bin"));
+        }
     }
 
     @Test

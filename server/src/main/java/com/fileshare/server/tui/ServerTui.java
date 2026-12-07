@@ -1,6 +1,7 @@
 package com.fileshare.server.tui;
 
 import com.fileshare.server.concurrency.GroupLockManager;
+import com.fileshare.server.concurrency.PathLockManager;
 import com.fileshare.server.net.ClientSession;
 import com.fileshare.server.net.TcpServer;
 import com.fileshare.server.net.WireLogger;
@@ -16,6 +17,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
+import java.util.function.Consumer;
 
 /**
  * Interactive console TUI for the File Sharing Server.
@@ -31,12 +33,13 @@ public final class ServerTui {
     private final TcpServer server;
     private final Path storageRoot;
     private final GroupLockManager lockManager;
+    private final PathLockManager pathLockManager;
     private final UploadStagingManager uploadStagingManager;
     private final BufferedReader reader;
     private final CountDownLatch stopLatch;
 
     public ServerTui(TcpServer server, Path storageRoot, CountDownLatch stopLatch) {
-        this(server, storageRoot, null, (UploadStagingManager) null, stopLatch);
+        this(server, storageRoot, (GroupLockManager) null, (UploadStagingManager) null, stopLatch);
     }
 
     public ServerTui(
@@ -45,6 +48,14 @@ public final class ServerTui {
             GroupLockManager lockManager,
             CountDownLatch stopLatch) {
         this(server, storageRoot, lockManager, (UploadStagingManager) null, stopLatch);
+    }
+
+    public ServerTui(
+            TcpServer server,
+            Path storageRoot,
+            PathLockManager pathLockManager,
+            CountDownLatch stopLatch) {
+        this(server, storageRoot, pathLockManager, (UploadStagingManager) null, stopLatch);
     }
 
     public ServerTui(
@@ -65,6 +76,21 @@ public final class ServerTui {
     public ServerTui(
             TcpServer server,
             Path storageRoot,
+            PathLockManager pathLockManager,
+            UploadStagingManager uploadStagingManager,
+            CountDownLatch stopLatch) {
+        this(
+                server,
+                storageRoot,
+                pathLockManager,
+                uploadStagingManager,
+                new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)),
+                stopLatch);
+    }
+
+    public ServerTui(
+            TcpServer server,
+            Path storageRoot,
             GroupLockManager lockManager,
             BufferedReader reader,
             CountDownLatch stopLatch) {
@@ -74,13 +100,44 @@ public final class ServerTui {
     public ServerTui(
             TcpServer server,
             Path storageRoot,
+            PathLockManager pathLockManager,
+            BufferedReader reader,
+            CountDownLatch stopLatch) {
+        this(server, storageRoot, pathLockManager, null, reader, stopLatch);
+    }
+
+    public ServerTui(
+            TcpServer server,
+            Path storageRoot,
             GroupLockManager lockManager,
+            UploadStagingManager uploadStagingManager,
+            BufferedReader reader,
+            CountDownLatch stopLatch) {
+        this(server, storageRoot, lockManager, null, uploadStagingManager, reader, stopLatch);
+    }
+
+    public ServerTui(
+            TcpServer server,
+            Path storageRoot,
+            PathLockManager pathLockManager,
+            UploadStagingManager uploadStagingManager,
+            BufferedReader reader,
+            CountDownLatch stopLatch) {
+        this(server, storageRoot, null, pathLockManager, uploadStagingManager, reader, stopLatch);
+    }
+
+    private ServerTui(
+            TcpServer server,
+            Path storageRoot,
+            GroupLockManager lockManager,
+            PathLockManager pathLockManager,
             UploadStagingManager uploadStagingManager,
             BufferedReader reader,
             CountDownLatch stopLatch) {
         this.server = Objects.requireNonNull(server, "server");
         this.storageRoot = Objects.requireNonNull(storageRoot, "storageRoot");
         this.lockManager = lockManager;
+        this.pathLockManager = pathLockManager;
         this.uploadStagingManager = uploadStagingManager;
         this.reader = Objects.requireNonNull(reader, "reader");
         this.stopLatch = Objects.requireNonNull(stopLatch, "stopLatch");
@@ -127,7 +184,7 @@ public final class ServerTui {
         synchronized (WireLogger.CONSOLE_LOCK) {
             System.out.println("============================================================================");
             System.out.println(" File Sharing Server (TUI) | Listening on 0.0.0.0:" + server.actualPort());
-            System.out.println(" Storage: " + storageRoot + " | Protocol: v1 LTV Framing over TCP");
+            System.out.println(" Storage: " + storageRoot + " | Protocol: v2 LTV Framing over TCP");
             System.out.println("============================================================================");
             System.out.flush();
         }
@@ -137,7 +194,9 @@ public final class ServerTui {
         synchronized (WireLogger.CONSOLE_LOCK) {
             System.out.println("Operator Commands:");
             System.out.println("  sessions (s)  - List active client connections");
-            System.out.println("  locks (l)     - Show active group read/write locks");
+            System.out.println("  locks (l)     - Show active "
+                    + (pathLockManager != null ? "path" : "group")
+                    + " read/write locks");
             System.out.println("  transfers (t) - Show active staged uploads");
             System.out.println("  help (h, ?)   - Show this command list");
             System.out.println("  quit (q)      - Disconnect all clients and stop server");
@@ -173,19 +232,33 @@ public final class ServerTui {
     }
 
     private void printLocks() {
-        List<GroupLockManager.GroupLockStatus> locks =
-                lockManager == null ? List.of() : lockManager.snapshot();
+        if (pathLockManager != null) {
+            printLockTable(
+                    "Active Path Locks",
+                    pathLockManager.snapshot(),
+                    st -> System.out.printf(
+                            " groupId=%-6d path=%-28s readers=%-4d writeLocked=%s%n",
+                            st.groupId(), st.path(), st.activeReaders(), st.writeLocked()));
+            return;
+        }
+        printLockTable(
+                "Active Group Locks",
+                lockManager == null ? List.of() : lockManager.snapshot(),
+                st -> System.out.printf(
+                        " groupId=%-6d readers=%-4d writeLocked=%s%n",
+                        st.groupId(), st.activeReaders(), st.writeLocked()));
+    }
+
+    private <T> void printLockTable(String title, List<T> entries, Consumer<T> rowPrinter) {
         synchronized (WireLogger.CONSOLE_LOCK) {
             System.out.println("----------------------------------------------------------------------------");
-            System.out.println(" Active Group Locks (" + locks.size() + ")");
+            System.out.println(" " + title + " (" + entries.size() + ")");
             System.out.println("----------------------------------------------------------------------------");
-            if (locks.isEmpty()) {
+            if (entries.isEmpty()) {
                 System.out.println(" (no locks held)");
             } else {
-                for (GroupLockManager.GroupLockStatus st : locks) {
-                    System.out.printf(
-                            " groupId=%-6d readers=%-4d writeLocked=%s%n",
-                            st.groupId(), st.activeReaders(), st.writeLocked());
+                for (T entry : entries) {
+                    rowPrinter.accept(entry);
                 }
             }
             System.out.println("----------------------------------------------------------------------------");
