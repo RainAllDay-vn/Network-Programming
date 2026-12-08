@@ -198,6 +198,14 @@ public final class ClientState {
         return List.copyOf(recentNotifications);
     }
 
+    public synchronized void resetSyncWatermarks() {
+        this.lastAuthenticatedUserId = null;
+        this.lastEventId = 0L;
+        this.syncWatermark = 0L;
+        this.lastEventIdByUser.clear();
+        this.seenEventIds.clear();
+    }
+
     public synchronized void clearWorkspace() {
         this.activeGroupId = null;
         this.currentDirPath = "/";

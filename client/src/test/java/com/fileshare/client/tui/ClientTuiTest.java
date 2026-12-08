@@ -414,6 +414,7 @@ class ClientTuiTest {
                 "mv /summary.pdf /archive/summary.pdf",
                 "del /archive/summary.pdf false",
                 "upload " + uploadFile + " /note.txt --overwrite",
+                "download /",
                 "download /big.bin " + downloadDest + " --async",
                 "dabort " + downloadTid,
                 "sync",
@@ -465,9 +466,144 @@ class ClientTuiTest {
         assertTrue(receivedCmds.contains("GROUP_DELETE"));
 
         assertTrue(out.contains("/missed.txt"));
+        assertTrue(out.contains("[CLIENT ERROR] Cannot infer local filename for directory path '/'"));
         assertTrue(out.contains("overwritten=true"));
         assertTrue(out.contains(downloadTid.toString()));
         assertTrue(out.contains("TRANSFER_ABORTED"));
         assertEquals(5L, tui.clientState().lastEventId());
+    }
+
+    @Test
+    void reconnectToSameEndpointPreservesWatermarkAndDifferentEndpointResetsWatermarks() throws Exception {
+        List<Long> syncAfterIds = new ArrayList<>();
+        ServerSocket ssA = new ServerSocket(0);
+        ServerSocket ssB = new ServerSocket(0);
+        int portA = ssA.getLocalPort();
+        int portB = ssB.getLocalPort();
+        CompletableFuture<Void> serverADone = new CompletableFuture<>();
+        CompletableFuture<Void> serverBDone = new CompletableFuture<>();
+
+        Thread threadA = new Thread(() -> {
+            try {
+                for (int connIdx = 0; connIdx < 2; connIdx++) {
+                    final int idx = connIdx;
+                    try (Socket sock = ssA.accept()) {
+                        serveEndpointLoop(sock, syncAfterIds, idx == 0 ? 5L : 0L);
+                    }
+                }
+                serverADone.complete(null);
+            } catch (Throwable t) {
+                serverADone.completeExceptionally(t);
+            }
+        }, "tui-endpoint-A");
+        threadA.setDaemon(true);
+        threadA.start();
+
+        Thread threadB = new Thread(() -> {
+            try (Socket sock = ssB.accept()) {
+                serveEndpointLoop(sock, syncAfterIds, 0L);
+                serverBDone.complete(null);
+            } catch (Throwable t) {
+                serverBDone.completeExceptionally(t);
+            }
+        }, "tui-endpoint-B");
+        threadB.setDaemon(true);
+        threadB.start();
+
+        String commands = String.join("\n",
+                "connect 127.0.0.1 " + portA,
+                "login alice secret",
+                "disconnect",
+                "connect 127.0.0.1 " + portA,
+                "login alice secret",
+                "disconnect",
+                "connect 127.0.0.1 " + portB,
+                "login alice secret",
+                "quit") + "\n";
+
+        BufferedReader reader = new BufferedReader(new StringReader(commands));
+        ServerConnection conn = new ServerConnection();
+        ClientTui tui = new ClientTui(conn, "127.0.0.1", 0, reader);
+
+        PrintStream origOut = System.out;
+        ByteArrayOutputStream captured = new ByteArrayOutputStream();
+        try {
+            System.setOut(new PrintStream(captured, true, StandardCharsets.UTF_8));
+            tui.run();
+        } finally {
+            try {
+                conn.close();
+            } finally {
+                try {
+                    ssA.close();
+                    ssB.close();
+                } finally {
+                    System.setOut(origOut);
+                }
+            }
+        }
+
+        serverADone.get(5, TimeUnit.SECONDS);
+        serverBDone.get(5, TimeUnit.SECONDS);
+        assertEquals(List.of(0L, 5L, 0L), syncAfterIds);
+        assertEquals(0L, tui.clientState().lastEventId());
+    }
+
+    private static void serveEndpointLoop(Socket sock, List<Long> syncAfterIds, long seededEventId) throws IOException {
+        InputStream in = sock.getInputStream();
+        OutputStream out = sock.getOutputStream();
+        LtvFrame frame;
+        while ((frame = LtvCodec.readFrame(in)) != null) {
+            if (frame.isBinaryChunk()) {
+                continue;
+            }
+            Envelope req = JsonCodec.fromFrame(frame);
+            JsonNode p = req.payload();
+            switch (req.cmd()) {
+                case "HELLO" -> {
+                    ObjectNode resp = JsonCodec.newObject()
+                            .put("protocolVersion", 2)
+                            .put("maxFrameBytes", LtvFrame.MAX_FRAME_LENGTH)
+                            .put("maxChunkBytes", LtvFrame.MAX_CHUNK_LEN)
+                            .put("maxUploadBytes", 104_857_600L);
+                    LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), resp)));
+                }
+                case "AUTH_LOGIN" -> {
+                    ObjectNode resp = JsonCodec.newObject()
+                            .put("userId", 10L)
+                            .put("username", "alice")
+                            .put("fullName", "Alice Example");
+                    LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), resp)));
+                }
+                case "EVENT_SYNC" -> {
+                    long after = p.path("afterEventId").asLong();
+                    synchronized (syncAfterIds) {
+                        syncAfterIds.add(after);
+                    }
+                    ObjectNode resp = JsonCodec.newObject();
+                    ArrayNode arr = resp.putArray("events");
+                    if (seededEventId > 0L && after < seededEventId) {
+                        ObjectNode ev = arr.addObject();
+                        ev.put("eventId", seededEventId);
+                        ev.put("event", "GROUP_FILE_ADDED");
+                        ev.set("payload", JsonCodec.newObject()
+                                .put("groupId", 1L)
+                                .put("path", "/missed.txt")
+                                .put("byUser", "bob")
+                                .put("size", 42L)
+                                .put("sha256", "abc")
+                                .put("overwritten", false));
+                        ev.put("createdAt", 1000L);
+                        resp.put("latestEventId", seededEventId);
+                    } else {
+                        resp.put("latestEventId", after);
+                    }
+                    resp.put("hasMore", false);
+                    LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), resp)));
+                }
+                default -> LtvCodec.writeFrame(out, JsonCodec.toFrame(
+                        Envelope.error(req.reqId(), "UNKNOWN_COMMAND", "Unexpected: " + req.cmd())));
+            }
+        }
     }
 }

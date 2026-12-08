@@ -687,13 +687,13 @@ public final class RequestRouter {
 
     private RouteResult handleGroupJoinReview(ClientSession session, String reqId, JsonNode payload) {
         Long joinRequestId = readPositiveLongField(payload, "joinRequestId");
-        String decision = readTextField(payload, "decision");
-        if (joinRequestId == null || decision == null) {
+        if (joinRequestId == null) {
             return RouteResult.replyOnly(Envelope.error(
                     reqId,
                     "BAD_REQUEST",
-                    "GROUP_JOIN_REVIEW requires 'joinRequestId' and 'decision' ('ACCEPT' or 'REJECT')."));
+                    "GROUP_JOIN_REVIEW requires positive numeric 'joinRequestId'."));
         }
+        String decision = readTextField(payload, "decision");
 
         try {
             GroupStore.ReviewResult res = groupStore.reviewJoinRequest(session.userId(), joinRequestId, decision);
@@ -745,6 +745,7 @@ public final class RequestRouter {
 
         try {
             groupStore.leaveGroup(session.userId(), groupId);
+            abortUserGroupTransfers(groupId, session.userId(), "Left group " + groupName + ".");
             ObjectNode resp = JsonCodec.newObject();
             resp.put("groupId", groupId);
             resp.put("left", true);
@@ -778,13 +779,8 @@ public final class RequestRouter {
 
         try {
             GroupStore.KickMemberResult res = groupStore.kickMember(session.userId(), groupId, targetUserId);
-            uploadStagingManager.abortGroupUserUploads(
-                    groupId, targetUserId, "TRANSFER_ABORTED", "Removed from group " + res.group().groupName() + ".");
-            if (sessionRegistry != null) {
-                for (ClientSession targetSession : sessionRegistry.findByUserId(targetUserId)) {
-                    targetSession.abortDownloadsForGroup(groupId, true);
-                }
-            }
+            abortUserGroupTransfers(
+                    groupId, targetUserId, "Removed from group " + res.group().groupName() + ".");
 
             ObjectNode resp = JsonCodec.newObject();
             resp.put("groupId", groupId);
@@ -1071,37 +1067,63 @@ public final class RequestRouter {
             if ("/".equals(source.virtualPath())) {
                 return RouteResult.replyOnly(Envelope.error(reqId, "INVALID_PATH", "Cannot rename group root '/'."));
             }
-            Optional<PathLockManager.LockLease> writeLock =
-                    lockManager.tryWriteLock(groupId, source.virtualPath(), true);
-            if (writeLock.isEmpty()) {
-                return RouteResult.replyOnly(Envelope.error(
-                        reqId, "LOCK_CONFLICT", "Target path is busy with another active operation."));
+            String validatedNewName = FileMetadataStore.validateSegmentName(newName, "newName");
+            String destVirtual = FileMetadataStore.childVirtualPath(
+                    FileMetadataStore.parentVirtualPath(source.virtualPath()), validatedNewName);
+
+            // Delegate same-path renames directly so renameEntry reports NOT_FOUND or ALREADY_EXISTS
+            // without spurious LOCK_CONFLICT from tryMoveWriteLock.
+            if (source.virtualPath().equals(destVirtual)) {
+                FileMetadataStore.RenameResult res =
+                        fileMetadataStore.renameEntry(groupId, source.virtualPath(), validatedNewName, expectedType);
+                return buildRenameRouteResult(session, reqId, groupId, res);
             }
 
-            try (PathLockManager.LockLease ignored = writeLock.get()) {
+            Optional<PathLockManager.LockLease> moveLock =
+                    lockManager.tryMoveWriteLock(groupId, source.virtualPath(), destVirtual);
+            if (moveLock.isEmpty()) {
+                return RouteResult.replyOnly(Envelope.error(
+                        reqId, "LOCK_CONFLICT", "Source or destination path is busy with another active operation."));
+            }
+
+            try (PathLockManager.LockLease ignored = moveLock.get()) {
                 FileMetadataStore.RenameResult res =
-                        fileMetadataStore.renameEntry(groupId, source.virtualPath(), newName, expectedType);
-
-                ObjectNode resp = JsonCodec.newObject();
-                resp.put("groupId", groupId);
-                resp.put("oldPath", res.oldPath());
-                resp.put("newPath", res.newPath());
-                resp.put("isDir", res.isDir());
-                resp.put("modifiedAt", res.modifiedAt());
-
-                ObjectNode eventPayload = JsonCodec.newObject();
-                eventPayload.put("groupId", groupId);
-                eventPayload.put("oldPath", res.oldPath());
-                eventPayload.put("newPath", res.newPath());
-                eventPayload.put("isDir", res.isDir());
-                eventPayload.put("byUser", session.username());
-
-                List<OutboundEvent> events = persistForOtherMembers(
-                        groupId, session.userId(), "GROUP_ENTRY_RENAMED", eventPayload);
-                return new RouteResult(Envelope.ok(reqId, resp), events);
+                        fileMetadataStore.renameEntry(groupId, source.virtualPath(), validatedNewName, expectedType);
+                return buildRenameRouteResult(session, reqId, groupId, res);
             }
         } catch (FileMetadataStore.FileStoreException e) {
             return RouteResult.replyOnly(Envelope.error(reqId, e.errorCode(), e.getMessage()));
+        }
+    }
+
+    private RouteResult buildRenameRouteResult(
+            ClientSession session, String reqId, long groupId, FileMetadataStore.RenameResult res) {
+        ObjectNode resp = JsonCodec.newObject();
+        resp.put("groupId", groupId);
+        resp.put("oldPath", res.oldPath());
+        resp.put("newPath", res.newPath());
+        resp.put("isDir", res.isDir());
+        resp.put("modifiedAt", res.modifiedAt());
+
+        ObjectNode eventPayload = JsonCodec.newObject();
+        eventPayload.put("groupId", groupId);
+        eventPayload.put("oldPath", res.oldPath());
+        eventPayload.put("newPath", res.newPath());
+        eventPayload.put("isDir", res.isDir());
+        eventPayload.put("byUser", session.username());
+
+        List<OutboundEvent> events = persistForOtherMembers(
+                groupId, session.userId(), "GROUP_ENTRY_RENAMED", eventPayload);
+        return new RouteResult(Envelope.ok(reqId, resp), events);
+    }
+
+    private void abortUserGroupTransfers(long groupId, long userId, String uploadMessage) {
+        uploadStagingManager.abortGroupUserUploads(
+                groupId, userId, "TRANSFER_ABORTED", uploadMessage);
+        if (sessionRegistry != null) {
+            for (ClientSession targetSession : sessionRegistry.findByUserId(userId)) {
+                targetSession.abortDownloadsForGroup(groupId, true);
+            }
         }
     }
 

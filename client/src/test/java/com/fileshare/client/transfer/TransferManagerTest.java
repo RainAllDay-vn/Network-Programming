@@ -266,6 +266,7 @@ class TransferManagerTest {
         UUID transferId = UUID.fromString("77777777-7777-7777-7777-777777777777");
 
         CompletableFuture<Void> serverDone = new CompletableFuture<>();
+        CountDownLatch allowClose = new CountDownLatch(1);
         ServerConnection conn = connectToStub((in, out) -> {
             Envelope initReq = JsonCodec.fromFrame(LtvCodec.readFrame(in));
             ObjectNode initOk = JsonCodec.newObject()
@@ -282,10 +283,16 @@ class TransferManagerTest {
                     .put("code", "TRANSFER_TIMEOUT")
                     .put("message", "Upload watchdog expired");
             LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.event("TRANSFER_FAILED", failPayload)));
+            assertTrue(allowClose.await(5, TimeUnit.SECONDS));
         }, serverDone);
 
-        TransferManager.UploadResult res = new TransferManager().uploadFile(
-                conn, 1L, localFile, "/fail-mid.bin", false, null);
+        TransferManager.UploadResult res;
+        try {
+            res = new TransferManager().uploadFile(
+                    conn, 1L, localFile, "/fail-mid.bin", false, null);
+        } finally {
+            allowClose.countDown();
+        }
 
         serverDone.get(5, TimeUnit.SECONDS);
         assertFalse(res.ok());

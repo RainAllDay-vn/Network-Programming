@@ -46,7 +46,7 @@ public final class ClientSession implements Runnable, AutoCloseable {
     private volatile Long userId;
     private volatile String username;
     private volatile String fullName;
-    private volatile boolean closed = false;
+    private final AtomicBoolean closed = new AtomicBoolean(false);
     private volatile OutputStream out;
     private volatile ActiveDownload activeDownload;
     private DownloadHandle activeDownloadHandle;
@@ -115,7 +115,7 @@ public final class ClientSession implements Runnable, AutoCloseable {
     }
 
     public boolean isClosed() {
-        return closed;
+        return closed.get();
     }
 
     public boolean isAuthenticated() {
@@ -123,13 +123,13 @@ public final class ClientSession implements Runnable, AutoCloseable {
     }
 
     public synchronized void markNegotiated() {
-        if (!closed && state == ConnectionState.CONNECTED) {
+        if (!closed.get() && state == ConnectionState.CONNECTED) {
             this.state = ConnectionState.NEGOTIATED;
         }
     }
 
     public synchronized void bindUser(long userId, String username, String fullName) {
-        if (closed || state == ConnectionState.DISCONNECTED) {
+        if (closed.get() || state == ConnectionState.DISCONNECTED) {
             return;
         }
         this.userId = userId;
@@ -142,7 +142,7 @@ public final class ClientSession implements Runnable, AutoCloseable {
         this.userId = null;
         this.username = null;
         this.fullName = null;
-        if (!closed && state != ConnectionState.DISCONNECTED) {
+        if (!closed.get() && state != ConnectionState.DISCONNECTED) {
             this.state = (this.state == ConnectionState.CONNECTED)
                     ? ConnectionState.CONNECTED
                     : ConnectionState.NEGOTIATED;
@@ -166,7 +166,7 @@ public final class ClientSession implements Runnable, AutoCloseable {
         Objects.requireNonNull(task, "task");
 
         synchronized (downloadLock) {
-            if (closed || state == ConnectionState.DISCONNECTED) {
+            if (closed.get() || state == ConnectionState.DISCONNECTED) {
                 throw new IllegalStateException("Session closed: " + connId);
             }
             if (activeDownload != null) {
@@ -182,7 +182,7 @@ public final class ClientSession implements Runnable, AutoCloseable {
                 try {
                     task.accept(aborted);
                 } catch (Exception e) {
-                    if (!aborted.get() && !closed) {
+                    if (!aborted.get() && !closed.get()) {
                         sendTransferFailed(
                                 transferId,
                                 "DOWNLOAD",
@@ -190,13 +190,15 @@ public final class ClientSession implements Runnable, AutoCloseable {
                                 e.getMessage() != null ? e.getMessage() : "Download failed.");
                     }
                 } finally {
-                    workerThread.set(null);
                     synchronized (downloadLock) {
+                        workerThread.set(null);
                         if (activeDownload != null && activeDownload.transferId().equals(transferId)) {
                             activeDownload = null;
                             activeDownloadHandle = null;
                         }
                     }
+                    // Clear any abortDownload() interrupt before returning the thread to a shared pool.
+                    Thread.interrupted();
                     done.countDown();
                 }
             });
@@ -250,7 +252,7 @@ public final class ClientSession implements Runnable, AutoCloseable {
             }
         }
         awaitDownloadExit(handle.done());
-        if (firstAbort && emitFailureEvent && !closed) {
+        if (firstAbort && emitFailureEvent && !closed.get()) {
             sendTransferFailed(
                     handle.download().transferId(),
                     "DOWNLOAD",
@@ -291,7 +293,7 @@ public final class ClientSession implements Runnable, AutoCloseable {
     public void sendFrame(LtvFrame frame) throws IOException {
         Objects.requireNonNull(frame, "frame");
         synchronized (sendLock) {
-            if (closed || out == null) {
+            if (closed.get() || out == null) {
                 throw new IOException("Session closed: " + connId);
             }
             WireLogger.logTx(peerLabel(), frame);
@@ -326,7 +328,7 @@ public final class ClientSession implements Runnable, AutoCloseable {
             this.out = new BufferedOutputStream(s.getOutputStream());
             registry.register(this);
 
-            while (!closed) {
+            while (!closed.get()) {
                 LtvFrame frame = LtvCodec.readFrame(in);
                 if (frame == null) {
                     closeReason = "client EOF";
@@ -361,7 +363,7 @@ public final class ClientSession implements Runnable, AutoCloseable {
         } catch (EOFException e) {
             closeReason = "truncated frame: " + e.getMessage();
         } catch (SocketException e) {
-            closeReason = closed ? "server shutdown" : "socket reset: " + e.getMessage();
+            closeReason = closed.get() ? "server shutdown" : "socket reset: " + e.getMessage();
         } catch (IOException e) {
             closeReason = "I/O error: " + e.getMessage();
         } finally {
@@ -375,11 +377,10 @@ public final class ClientSession implements Runnable, AutoCloseable {
     }
 
     private void closeWithReason(String reason) {
-        if (closed) {
+        if (!closed.compareAndSet(false, true)) {
             return;
         }
         String labelBeforeClear = peerLabel();
-        closed = true;
         abortAllDownloads(false);
         router.onSessionClosed(this);
         clearUser();

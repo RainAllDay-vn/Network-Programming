@@ -41,6 +41,7 @@ public final class TransferManager {
 
     private static final Duration CHUNK_POLL_TIMEOUT = Duration.ofSeconds(15);
     private static final Duration FINISH_TIMEOUT = Duration.ofSeconds(10);
+    private static final long FAILURE_EVENT_GRACE_MS = 100L;
 
     private final ConcurrentHashMap<UUID, ServerConnection.BinaryChunkInbox> activeDownloads =
             new ConcurrentHashMap<>();
@@ -180,7 +181,7 @@ public final class TransferManager {
                     }
                 }
             } catch (IOException streamErr) {
-                Envelope earlyFailure = failureFuture.getNow(null);
+                Envelope earlyFailure = pollFailureEvent(failureFuture);
                 if (earlyFailure != null) {
                     return uploadFailureFromEvent(earlyFailure, remotePath, fileSize, "", chunksSent, startNanos);
                 }
@@ -241,17 +242,38 @@ public final class TransferManager {
             ServerConnection connection,
             ObjectNode finishPayload,
             CompletableFuture<Envelope> failureFuture) throws IOException {
-        ServerConnection.PendingRequest pending = connection.sendRequestAsync("FILE_UPLOAD_FINISH", finishPayload);
+        Envelope preFailure = failureFuture.getNow(null);
+        if (preFailure != null) {
+            return preFailure;
+        }
+        final ServerConnection.PendingRequest pending;
+        try {
+            pending = connection.sendRequestAsync("FILE_UPLOAD_FINISH", finishPayload);
+        } catch (IOException sendErr) {
+            Envelope failure = pollFailureEvent(failureFuture);
+            if (failure != null) {
+                return failure;
+            }
+            throw sendErr;
+        }
         try {
             Object result = CompletableFuture.anyOf(pending.future(), failureFuture)
                     .get(FINISH_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
             return (Envelope) result;
         } catch (TimeoutException e) {
+            Envelope failure = failureFuture.getNow(null);
+            if (failure != null) {
+                return failure;
+            }
             throw new IOException("Request timed out (FILE_UPLOAD_FINISH, reqId=" + pending.reqId() + ")", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IOException("Interrupted waiting for FILE_UPLOAD_FINISH", e);
         } catch (ExecutionException e) {
+            Envelope failure = pollFailureEvent(failureFuture);
+            if (failure != null) {
+                return failure;
+            }
             Throwable cause = e.getCause();
             if (cause instanceof IOException ioEx) {
                 throw ioEx;
@@ -259,6 +281,21 @@ public final class TransferManager {
             throw new IOException("FILE_UPLOAD_FINISH failed: " + cause.getMessage(), cause);
         } finally {
             connection.releasePendingRequest(pending);
+        }
+    }
+
+    private static Envelope pollFailureEvent(CompletableFuture<Envelope> failureFuture) {
+        Envelope immediate = failureFuture.getNow(null);
+        if (immediate != null) {
+            return immediate;
+        }
+        try {
+            return failureFuture.get(FAILURE_EVENT_GRACE_MS, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException | ExecutionException ignored) {
+            return failureFuture.getNow(null);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return failureFuture.getNow(null);
         }
     }
 

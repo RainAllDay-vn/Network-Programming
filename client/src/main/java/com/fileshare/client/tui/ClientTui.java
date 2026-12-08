@@ -21,6 +21,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -51,6 +52,7 @@ public final class ClientTui {
     private final ExecutorService refreshExecutor;
     private final ExecutorService downloadExecutor;
     private volatile boolean awaitingCommandPrompt = false;
+    private Endpoint lastConnectedEndpoint;
 
     public ClientTui(ServerConnection connection, String defaultHost, int defaultPort) {
         this(
@@ -446,6 +448,11 @@ public final class ClientTui {
 
         try {
             connection.connect(host, port);
+            Endpoint currentEndpoint = new Endpoint(host.trim().toLowerCase(Locale.ROOT), port);
+            if (lastConnectedEndpoint != null && !lastConnectedEndpoint.equals(currentEndpoint)) {
+                clientState.resetSyncWatermarks();
+            }
+            lastConnectedEndpoint = currentEndpoint;
             clientState.setMaxUploadBytes(connection.maxUploadBytes());
             printLine("[CLIENT] Connected to " + host + ":" + port
                     + " (v2 negotiated, maxUploadBytes=" + connection.maxUploadBytes() + ")");
@@ -1305,13 +1312,28 @@ public final class ClientTui {
         }
 
         String remotePath = resolveClientPath(rawRemote.trim(), false);
-        String fileName = Path.of(remotePath).getFileName().toString();
+        Path fileNamePath = Path.of(remotePath).getFileName();
+        String fileName = fileNamePath != null ? fileNamePath.toString() : null;
         Path localDest;
         if (rawLocal.isBlank()) {
+            if (fileName == null) {
+                printLine("[CLIENT ERROR] Cannot infer local filename for directory path '"
+                        + remotePath + "'; specify a file path or local destination.");
+                return;
+            }
             localDest = Path.of("client", "downloads", fileName);
         } else {
             Path candidate = Path.of(rawLocal.trim());
-            localDest = Files.isDirectory(candidate) ? candidate.resolve(fileName) : candidate;
+            if (Files.isDirectory(candidate)) {
+                if (fileName == null) {
+                    printLine("[CLIENT ERROR] Cannot infer local filename for directory path '"
+                            + remotePath + "'; specify a file path or local destination.");
+                    return;
+                }
+                localDest = candidate.resolve(fileName);
+            } else {
+                localDest = candidate;
+            }
         }
         localDest = localDest.toAbsolutePath().normalize();
         Path partPath = localDest.resolveSibling(localDest.getFileName().toString() + ".part");
@@ -1990,5 +2012,8 @@ public final class ClientTui {
             }
             System.out.flush();
         }
+    }
+
+    private record Endpoint(String host, int port) {
     }
 }

@@ -274,20 +274,17 @@ public final class GroupStore {
 
     public ReviewResult reviewJoinRequest(long adminUserId, long joinRequestId, String rawDecision)
             throws GroupStoreException {
-        String decision = rawDecision == null ? "" : rawDecision.trim().toUpperCase(Locale.ROOT);
-        if (!"ACCEPT".equals(decision) && !"REJECT".equals(decision)) {
-            throw new GroupStoreException("BAD_REQUEST", "decision must be 'ACCEPT' or 'REJECT'.");
-        }
-
         synchronized (lock) {
             JoinRequestRecord existing = joinRequestsById.get(joinRequestId);
             if (existing == null) {
                 throw new GroupStoreException("NOT_FOUND", "Join request not found: " + joinRequestId);
             }
             GroupRecord group = requireGroupLocked(existing.groupId());
-            MembershipRecord callerMembership = getMembershipLocked(group.groupId(), adminUserId);
-            if (callerMembership == null || callerMembership.role() != GroupRole.ADMIN) {
-                throw new GroupStoreException("FORBIDDEN_NOT_ADMIN", "Only Group Admin can review join requests.");
+            requireAdminLocked(group.groupId(), adminUserId, "Only Group Admin can review join requests.");
+
+            String decision = rawDecision == null ? "" : rawDecision.trim().toUpperCase(Locale.ROOT);
+            if (!"ACCEPT".equals(decision) && !"REJECT".equals(decision)) {
+                throw new GroupStoreException("BAD_REQUEST", "decision must be 'ACCEPT' or 'REJECT'.");
             }
             if (existing.status() != JoinRequestStatus.PENDING) {
                 throw new GroupStoreException(

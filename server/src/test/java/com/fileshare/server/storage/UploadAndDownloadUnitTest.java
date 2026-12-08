@@ -24,6 +24,7 @@ import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -527,6 +528,86 @@ class UploadAndDownloadUnitTest {
                 executor.shutdownNow();
                 registry.closeAll();
             }
+        }
+    }
+
+    @Test
+    void clientSessionClearsInterruptFlagBeforeReusingSharedDownloadExecutor() throws Exception {
+        byte[] bigPayload = new byte[DownloadStreamer.CHUNK_SIZE * 4];
+        Arrays.fill(bigPayload, (byte) 'K');
+        commitFile("conn-seed-pool", "/pooled.bin", bigPayload, false);
+
+        byte[] smallPayload = "clean-second-download".getBytes(StandardCharsets.UTF_8);
+        commitFile("conn-seed-small", "/small.txt", smallPayload, false);
+
+        DownloadStreamer slowStreamer = new DownloadStreamer(
+                fileMetadataStore, lockManager, uploadStagingManager, 40L);
+        SessionRegistry registry = new SessionRegistry();
+        EventStore eventStore = new EventStore(tempDir);
+        RequestRouter dummyRouter = new RequestRouter(
+                userStore,
+                groupStore,
+                fileMetadataStore,
+                lockManager,
+                uploadStagingManager,
+                eventStore,
+                registry);
+
+        ExecutorService sharedSingleThreadPool = Executors.newSingleThreadExecutor();
+        ExecutorService sessionExecutor = Executors.newFixedThreadPool(2);
+        try (ServerSocket ss1 = new ServerSocket(0);
+             Socket client1 = new Socket("127.0.0.1", ss1.getLocalPort());
+             Socket server1 = ss1.accept();
+             ServerSocket ss2 = new ServerSocket(0);
+             Socket client2 = new Socket("127.0.0.1", ss2.getLocalPort());
+             Socket server2 = ss2.accept()) {
+            client1.setSoTimeout(3_000);
+            client2.setSoTimeout(3_000);
+
+            ClientSession session1 = new ClientSession("conn-pool-1", server1, registry, dummyRouter, sharedSingleThreadPool);
+            ClientSession session2 = new ClientSession("conn-pool-2", server2, registry, dummyRouter, sharedSingleThreadPool);
+            Future<?> sf1 = sessionExecutor.submit(session1);
+            Future<?> sf2 = sessionExecutor.submit(session2);
+            long deadline = System.currentTimeMillis() + 2_000L;
+            while (registry.count() < 2 && System.currentTimeMillis() < deadline) {
+                Thread.sleep(10L);
+            }
+            assertEquals(2, registry.count());
+
+            DownloadStreamer.PreparedDownload prep1 = slowStreamer.prepareDownload(
+                    "conn-pool-1", group.groupId(), "/pooled.bin", 0L);
+            session1.startAsyncDownload(prep1.transferId(), group.groupId(),
+                    aborted -> slowStreamer.streamChunks(prep1, session1, aborted));
+
+            LtvFrame firstChunk = LtvCodec.readFrame(client1.getInputStream());
+            assertTrue(firstChunk.isBinaryChunk());
+            assertTrue(session1.abortDownload(prep1.transferId()));
+
+            // Reuse the exact same single worker thread for a second download.
+            DownloadStreamer.PreparedDownload prep2 = downloadStreamer.prepareDownload(
+                    "conn-pool-2", group.groupId(), "/small.txt", 0L);
+            AtomicBoolean workerInterruptedOnEntry = new AtomicBoolean(true);
+            CountDownLatch secondDone = new CountDownLatch(1);
+            session2.startAsyncDownload(prep2.transferId(), group.groupId(), aborted -> {
+                workerInterruptedOnEntry.set(Thread.currentThread().isInterrupted());
+                downloadStreamer.streamChunks(prep2, session2, aborted);
+                secondDone.countDown();
+            });
+
+            LtvFrame secondChunk = LtvCodec.readFrame(client2.getInputStream());
+            assertTrue(secondChunk.isBinaryChunk());
+            assertArrayEquals(smallPayload, secondChunk.chunkBytesCopy());
+            assertTrue(secondDone.await(2, TimeUnit.SECONDS));
+            assertFalse(workerInterruptedOnEntry.get());
+
+            session1.close();
+            session2.close();
+            sf1.get(2, TimeUnit.SECONDS);
+            sf2.get(2, TimeUnit.SECONDS);
+        } finally {
+            sharedSingleThreadPool.shutdownNow();
+            sessionExecutor.shutdownNow();
+            registry.closeAll();
         }
     }
 

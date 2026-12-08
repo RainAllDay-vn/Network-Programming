@@ -247,7 +247,7 @@ class RbacGuardAndRouterTest {
     }
 
     @Test
-    void rbacChecksExecuteBeforePathOffsetOrFlagValidation() {
+    void rbacChecksExecuteBeforePathOffsetOrFlagValidation() throws Exception {
         ClientSession memberSession = newAuthenticatedSession(bob);
         ClientSession outsiderSession = newAuthenticatedSession(charlie);
         long gid = alphaGroup.groupId();
@@ -288,6 +288,36 @@ class RbacGuardAndRouterTest {
                 memberSession, Envelope.request("del-member", "ENTRY_DELETE", badDelete))) {
             assertErrorResponse(res.response(), "FORBIDDEN_NOT_ADMIN");
         }
+
+        // Member calling GROUP_JOIN_REVIEW with invalid/missing decision gets FORBIDDEN_NOT_ADMIN before decision validation
+        GroupStore.CreateJoinRequestResult pendingJoin =
+                groupStore.createJoinRequest(charlie.userId(), gid, "Let me in");
+        long pendingReqId = pendingJoin.request().joinRequestId();
+        try (RequestRouter.RouteResult res = router.route(
+                memberSession,
+                Envelope.request("jrev-member-invalid", "GROUP_JOIN_REVIEW",
+                        JsonCodec.newObject().put("joinRequestId", pendingReqId).put("decision", "MAYBE")))) {
+            assertErrorResponse(res.response(), "FORBIDDEN_NOT_ADMIN");
+        }
+        try (RequestRouter.RouteResult res = router.route(
+                outsiderSession,
+                Envelope.request("jrev-outsider-missing", "GROUP_JOIN_REVIEW",
+                        JsonCodec.newObject().put("joinRequestId", pendingReqId)))) {
+            assertErrorResponse(res.response(), "FORBIDDEN_NOT_ADMIN");
+        }
+        try (RequestRouter.RouteResult res = router.route(
+                memberSession,
+                Envelope.request("jrev-missing-id", "GROUP_JOIN_REVIEW",
+                        JsonCodec.newObject().put("joinRequestId", 999999L).put("decision", "MAYBE")))) {
+            assertErrorResponse(res.response(), "NOT_FOUND");
+        }
+        try (RequestRouter.RouteResult res = router.route(
+                newAuthenticatedSession(alice),
+                Envelope.request("jrev-admin-invalid", "GROUP_JOIN_REVIEW",
+                        JsonCodec.newObject().put("joinRequestId", pendingReqId).put("decision", "MAYBE")))) {
+            assertErrorResponse(res.response(), "BAD_REQUEST");
+        }
+        groupStore.cancelJoinRequest(charlie.userId(), pendingReqId);
 
         // Missing group returns NOT_FOUND before path validation
         ObjectNode missingGroup = JsonCodec.newObject()
@@ -502,6 +532,40 @@ class RbacGuardAndRouterTest {
             assertEquals("GROUP_MEMBER_LEFT", leaveRes.events().get(0).event().event());
         }
 
+        // GROUP_LEAVE aborts departing user's active upload and active download in the left group across sessions
+        GroupStore.CreateJoinRequestResult rejoinCharlie =
+                groupStore.createJoinRequest(charlie.userId(), gid, "rejoin for leave abort");
+        groupStore.reviewJoinRequest(bob.userId(), rejoinCharlie.request().joinRequestId(), "ACCEPT");
+        ClientSession charlieDlSession = newAuthenticatedSession(charlie);
+        try (RequestRouter.RouteResult charlieUpLeave = router.route(
+                charlieSession,
+                Envelope.request("c-up-leave", "FILE_UPLOAD_INIT",
+                        JsonCodec.newObject().put("groupId", gid).put("path", "/charlie-leave.bin").put("fileSize", 10L)))) {
+            assertTrue(charlieUpLeave.response().isOk());
+            assertTrue(uploadStagingManager.hasActiveUpload(charlieSession.connId()));
+        }
+        UUID charlieDlId = UUID.randomUUID();
+        charlieDlSession.startAsyncDownload(charlieDlId, gid, aborted -> {
+            while (!aborted.get()) {
+                try {
+                    Thread.sleep(20L);
+                } catch (InterruptedException ie) {
+                    if (aborted.get()) {
+                        return;
+                    }
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        });
+        assertTrue(charlieDlSession.hasActiveDownloadInGroup(gid));
+        try (RequestRouter.RouteResult charlieLeaveRes = router.route(
+                charlieSession, Envelope.request("glv-charlie", "GROUP_LEAVE", JsonCodec.newObject().put("groupId", gid)))) {
+            assertTrue(charlieLeaveRes.response().isOk());
+            assertFalse(uploadStagingManager.hasActiveUpload(charlieSession.connId()));
+            assertFalse(charlieDlSession.hasActiveDownloadInGroup(gid));
+        }
+
         // Re-join charlie under bob so GROUP_DELETE broadcasts GROUP_DELETED to charlie
         GroupStore.CreateJoinRequestResult rejoin =
                 groupStore.createJoinRequest(charlie.userId(), gid, "rejoin");
@@ -563,6 +627,25 @@ class RbacGuardAndRouterTest {
             assertTrue(search.response().isOk());
             assertEquals(1, search.response().payload().get("matches").size());
             assertEquals("/docs/sub/plan.txt", search.response().payload().get("matches").get(0).get("path").asText());
+        }
+
+        // ENTRY_RENAME returns LOCK_CONFLICT when destination path is locked, and ALREADY_EXISTS on same-name rename
+        try (PathLockManager.LockLease destRenameLock =
+                     lockManager.tryReadLock(gid, "/docs/sub/roadmap.txt").orElseThrow();
+             RequestRouter.RouteResult renameDestLocked = router.route(
+                     aliceSession,
+                     Envelope.request("er-dest-lock", "ENTRY_RENAME",
+                             JsonCodec.newObject().put("groupId", gid).put("path", "/docs/sub/plan.txt")
+                                     .put("newName", "roadmap.txt")))) {
+            assertNotNull(destRenameLock);
+            assertErrorResponse(renameDestLocked.response(), "LOCK_CONFLICT");
+        }
+        try (RequestRouter.RouteResult renameSameName = router.route(
+                aliceSession,
+                Envelope.request("er-same", "ENTRY_RENAME",
+                        JsonCodec.newObject().put("groupId", gid).put("path", "/docs/sub/plan.txt")
+                                .put("newName", "plan.txt")))) {
+            assertErrorResponse(renameSameName.response(), "ALREADY_EXISTS");
         }
 
         // ENTRY_RENAME

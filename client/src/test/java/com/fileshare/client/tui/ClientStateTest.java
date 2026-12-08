@@ -220,4 +220,28 @@ class ClientStateTest {
         assertTrue(notes.get(0).timestampMs() > 0L);
         assertThrows(UnsupportedOperationException.class, () -> notes.clear());
     }
+
+    @Test
+    void resetSyncWatermarksClearsPerUserAndDeduplicationState() {
+        ClientState state = new ClientState();
+        state.setUser(42L, "alice", "Alice Example");
+        assertTrue(state.markEventSeen(12L));
+        state.setUser(99L, "bob", "Bob Example");
+        assertTrue(state.markEventSeen(25L));
+        assertEquals(25L, state.lastEventId());
+
+        state.resetSyncWatermarks();
+        assertEquals(0L, state.lastEventId());
+
+        // Re-authenticating as alice or bob starts at 0 and accepts earlier event IDs again.
+        state.setUser(42L, "alice", "Alice Example");
+        assertEquals(0L, state.lastEventId());
+        assertTrue(state.markEventSeen(5L));
+        assertEquals(5L, state.lastEventId());
+
+        state.setUser(99L, "bob", "Bob Example");
+        assertEquals(0L, state.lastEventId());
+        assertTrue(state.markEventSeen(10L));
+        assertEquals(10L, state.lastEventId());
+    }
 }

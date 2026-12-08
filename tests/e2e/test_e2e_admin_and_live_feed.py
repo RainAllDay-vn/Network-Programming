@@ -107,6 +107,10 @@ def test_e2e_admin_and_live_feed(server_factory, client_factory):
         rf"\[NOTIFICATION\] Group #{group_id} file moved '/docs/memo\.txt' -> '/staging/memo\.txt' by alice\.",
         since=bob_mark,
     )
+    bob.wait_for_output(
+        r'\[RX <-\][^\r\n]*"kind":"RESPONSE"[^\r\n]*"path":"/docs"',
+        since=bob_mark,
+    )
 
     bob_mark = bob.mark()
     assert "[CLIENT] ENTRY_MOVE OK" in alice.mv("/staging/memo.txt", "/docs/memo.txt")

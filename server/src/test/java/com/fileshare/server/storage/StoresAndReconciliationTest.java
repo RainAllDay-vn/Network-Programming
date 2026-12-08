@@ -690,4 +690,34 @@ class StoresAndReconciliationTest {
         assertEquals(1, combined.size());
         assertEquals("/reports/q1-plan.pdf", combined.get(0).path());
     }
+
+    @Test
+    void groupStoreReviewJoinRequestChecksExistenceAndAdminRbacBeforeDecisionValidation() throws Exception {
+        UserStore users = new UserStore(tempDir);
+        UserRecord alice = users.register("alice", "pass1234", "Alice Admin");
+        UserRecord bob = users.register("bob", "pass1234", "Bob Member");
+        UserRecord charlie = users.register("charlie", "pass1234", "Charlie Applicant");
+
+        GroupStore groups = new GroupStore(tempDir, users);
+        GroupRecord alpha = groups.createGroup(alice.userId(), "Alpha", "Desc");
+        GroupStore.CreateJoinRequestResult bobReq = groups.createJoinRequest(bob.userId(), alpha.groupId(), "hi");
+        groups.reviewJoinRequest(alice.userId(), bobReq.request().joinRequestId(), "ACCEPT");
+        GroupStore.CreateJoinRequestResult charlieReq =
+                groups.createJoinRequest(charlie.userId(), alpha.groupId(), "let me in");
+
+        GroupStore.GroupStoreException missingReq = assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.reviewJoinRequest(bob.userId(), 99999L, "MAYBE"));
+        assertEquals("NOT_FOUND", missingReq.errorCode());
+
+        GroupStore.GroupStoreException nonAdminInvalidDecision = assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.reviewJoinRequest(bob.userId(), charlieReq.request().joinRequestId(), "MAYBE"));
+        assertEquals("FORBIDDEN_NOT_ADMIN", nonAdminInvalidDecision.errorCode());
+
+        GroupStore.GroupStoreException adminInvalidDecision = assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.reviewJoinRequest(alice.userId(), charlieReq.request().joinRequestId(), "MAYBE"));
+        assertEquals("BAD_REQUEST", adminInvalidDecision.errorCode());
+    }
 }

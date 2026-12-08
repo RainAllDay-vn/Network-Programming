@@ -713,7 +713,7 @@ public final class FileMetadataStore {
         }
     }
 
-    private static String parentVirtualPath(String virtualPath) {
+    public static String parentVirtualPath(String virtualPath) {
         int lastSlash = virtualPath.lastIndexOf('/');
         return lastSlash <= 0 ? "/" : virtualPath.substring(0, lastSlash);
     }
@@ -841,7 +841,7 @@ public final class FileMetadataStore {
         return HexFormat.of().formatHex(digest.digest());
     }
 
-    private static String childVirtualPath(String parentVirtualPath, String childName) {
+    public static String childVirtualPath(String parentVirtualPath, String childName) {
         return "/".equals(parentVirtualPath)
                 ? "/" + childName
                 : parentVirtualPath + "/" + childName;
