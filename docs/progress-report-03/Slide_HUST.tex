@@ -32,7 +32,7 @@
 \newcommand{\compactcontract}[2][1.18]{%
   \par\smallskip
   \begingroup\footnotesize\renewcommand{\arraystretch}{#1}%
-  \begin{tabularx}{\linewidth}{@{}p{3.25cm}YY@{}}
+  \begin{tabularx}{\linewidth}{@{}p{3.35cm}YY@{}}
     \toprule
     \textbf{Command} & \textbf{Request payload} & \textbf{Successful response payload} \\
     \midrule
@@ -69,7 +69,7 @@
 \renewcommand{\hustInstAlign}{\alignLeft}
 
 \title{BUILDING A FILE SHARING APPLICATION}
-\subtitle{3rd Progress Report: Protocol Behavior \& Live Demo}
+\subtitle{3rd Progress Report: Protocol v2 Behavior \& Live Demo}
 \author[Cao Van Dong, Luong Ngoc Vu Long, Tran Le Minh]{%
 Cao Van Dong \texorpdfstring{\\}{, }
 Luong Ngoc Vu Long \texorpdfstring{\\}{, }
@@ -116,28 +116,28 @@ Tran Le Minh}
 \begin{frame}{How the implementation is organized}
 \small
 \begin{center}
-\textbf{Client terminals}\quad $\stackrel{\mbox{\scriptsize TCP / LTV}}{\longleftrightarrow}$\quad
+\textbf{Client terminals}\quad $\stackrel{\mbox{\scriptsize TCP / LTV (v=2)}}{\longleftrightarrow}$\quad
 \textbf{Server}\quad $\longleftrightarrow$\quad
 \textbf{Group storage}
 \end{center}
 \begin{block}{Connections and messages}
-Each client opens one TCP connection. The server reads complete frames and returns a response, pushes an event, or streams file chunks as the operation requires.
+Each client opens one TCP connection, negotiates \texttt{HELLO} (\texttt{v=2}), and exchanges LTV frames for requests, replies, persisted/ephemeral events, and binary chunks.
 \end{block}
 \begin{block}{Accounts and group workspaces}
-The server binds an authenticated user to each connection. It checks the user's role in the selected group and stores accounts, memberships, and file metadata in CSV. Shared files live on disk.
+The server binds an authenticated user to each connection, enforces RBAC per group, and persists users, groups, entries, and missed events (\texttt{events.csv}) on disk.
 \end{block}
 \begin{block}{File transfer}
-The server stages uploads before publishing them. Downloads support resuming at a byte offset, with SHA-256 verification on the client.
+Uploads stage atomically (\texttt{.tmp}), support Admin \texttt{--overwrite}, and preserve staging on \texttt{LOCK\_CONFLICT}. Downloads stream asynchronously with \texttt{FILE\_DOWNLOAD\_ABORT} and \texttt{.part} resume.
 \end{block}
 \smallskip
-\footnotesize Implementation and rehearsal on \texttt{dev} at \texttt{0028f70}.
+\footnotesize Protocol \texttt{v=2} implementation, raw-wire black-box suite, and interactive TUI.
 \end{frame}
 
 \section{Transport and message format}
 
 \begin{frame}{LTV turns the TCP byte stream into frames}
 \small
-\begin{block}{Outer frame}
+\begin{block}{Outer frame (5-byte big-endian header)}
 \begin{center}
 \begin{tabular}{|c|c|c|}
 \hline
@@ -145,47 +145,55 @@ Length $N$ (4 bytes, big-endian) & Type (1 byte) & Payload ($N-1$ bytes) \\
 \hline
 \end{tabular}
 \end{center}
-The receiver reads the length first, checks $1\leq N\leq 1{,}048{,}576$, and reads exactly the remaining bytes. The next read starts at the next frame even if TCP split or combined the writes.
+The receiver reads $N$, checks $1\leq N\leq 1{,}048{,}576$ (1 MiB), and reads exact bytes.
 \end{block}
-\begin{block}{Payload types}
+\begin{block}{Type \texttt{0x00} (JSON) and Type \texttt{0x01} (Binary Chunk, 24-byte subheader)}
 \begin{itemize}
-  \item \texttt{0x00} carries a UTF-8 JSON envelope with version \texttt{v=1}.
-  \item \texttt{0x01} carries a 16-byte transfer UUID, an 8-byte offset, a 4-byte chunk length, and up to 32 KiB of file data.
+  \item \texttt{0x00}: UTF-8 JSON envelope (\texttt{HELLO} negotiates \texttt{v=2} once; no per-frame \texttt{v}).
+  \item \texttt{0x01}: 24B subheader + 1--32{,}768B data ($26 \leq N \leq 32{,}793$; no \texttt{ChunkLen} field):
 \end{itemize}
+\begin{center}
+\begin{tabular}{|c|c|c|}
+\hline
+Transfer UUID (16 bytes) & Offset (8 bytes, BE, $\ge 0$) & Raw File Bytes ($N-25$ bytes) \\
+\hline
+\end{tabular}
+\end{center}
 \end{block}
 \end{frame}
 
 \begin{frame}{The JSON envelope separates requests, replies, and events}
-\small All four forms carry \texttt{v: 1}. The receiver checks the version and envelope fields before command handling.
+\small Protocol \texttt{v=2} negotiates version and limits once via \texttt{HELLO}. Envelopes omit redundant \texttt{v}, and \texttt{RESPONSE} omits \texttt{cmd} and \texttt{ok}.
 \medskip
-\begin{tabularx}{\linewidth}{@{}p{3.6cm}Y@{}}
+\begin{tabularx}{\linewidth}{@{}p{4.0cm}Y@{}}
 \toprule
-\textbf{Envelope} & \textbf{Fields in addition to \texttt{v}} \\
+\textbf{Envelope} & \textbf{Wire fields} \\
 \midrule
-\texttt{kind: "REQUEST"} & \texttt{reqId}, \texttt{cmd}, and the command's \texttt{payload} when needed. \\
-\texttt{kind: "RESPONSE"} & Same \texttt{reqId} and \texttt{cmd}, \texttt{ok: true}, and a result \texttt{payload}. \\
-\texttt{kind: "RESPONSE"} & Same \texttt{reqId} and \texttt{cmd}, \texttt{ok: false}, and \texttt{error: \{code, message\}}. \\
-\texttt{kind: "EVENT"} & \texttt{event} and its \texttt{payload}. Events have no \texttt{reqId}. \\
+\texttt{kind: "REQUEST"} & \texttt{reqId}, \texttt{cmd}, and optional command \texttt{payload}. \\
+\texttt{kind: "RESPONSE"} (OK) & Matching \texttt{reqId} and result \texttt{payload} (no \texttt{cmd}, \texttt{ok}, or \texttt{v}). \\
+\texttt{kind: "RESPONSE"} (Error) & Matching \texttt{reqId} and \texttt{error: \{code, message\}}. \\
+\texttt{kind: "EVENT"} & \texttt{event}, optional \texttt{eventId} ($\ge 1$ when persisted; omitted on \texttt{TRANSFER\_FAILED}), and \texttt{payload}. \\
 \bottomrule
 \end{tabularx}
 \medskip
-A decoded request with an unknown command gets \texttt{UNKNOWN\_COMMAND}. A frame or envelope rejected by the codec closes the current server session.
+Commands before \texttt{HELLO} return \texttt{HANDSHAKE\_REQUIRED}; unsupported versions return \texttt{UNSUPPORTED\_VERSION}; unknown/removed commands return \texttt{UNKNOWN\_COMMAND}. Malformed frames or forbidden envelope fields (\texttt{v}, \texttt{ok}, response \texttt{cmd}) close the socket.
 \end{frame}
 
-\begin{frame}[fragile]{Heartbeat request and response schema}
-\small \texttt{HEARTBEAT\_PING} is available to a connected guest. The server echoes \texttt{timestamp} if supplied and adds \texttt{pong} and \texttt{serverTime} in epoch milliseconds.
-\begin{block}{Request and response from the rehearsal, formatted for reading}
+\begin{frame}[fragile]{HELLO handshake and Heartbeat wire schemas}
+\small \texttt{HELLO} transitions \texttt{CONNECTED} $\rightarrow$ \texttt{NEGOTIATED} and returns server limits. \texttt{HEARTBEAT\_PING} works in \texttt{CONNECTED}, \texttt{NEGOTIATED}, and \texttt{AUTHENTICATED}.
+\begin{block}{Wire exchange (no \texttt{v}, no response \texttt{cmd} or \texttt{ok})}
 \footnotesize
 \begin{verbatim}
-{"v":1,"kind":"REQUEST","reqId":"r1","cmd":"HEARTBEAT_PING",
- "payload":{"timestamp":1796111051716}}
+{"kind":"REQUEST","reqId":"r1","cmd":"HELLO","payload":{"protocolVersion":2}}
+{"kind":"RESPONSE","reqId":"r1","payload":{"protocolVersion":2,
+  "maxFrameBytes":1048576,"maxChunkBytes":32768,"maxUploadBytes":104857600}}
 
-{"v":1,"kind":"RESPONSE","reqId":"r1","cmd":"HEARTBEAT_PING",
- "ok":true,"payload":{"pong":true,"timestamp":1796111051716,
-                      "serverTime":1796111051943}}
+{"kind":"REQUEST","reqId":"r2","cmd":"HEARTBEAT_PING",
+  "payload":{"timestamp":1796111051716}}
+{"kind":"RESPONSE","reqId":"r2","payload":{"pong":true,"timestamp":1796111051716,
+  "serverTime":1796111051943}}
 \end{verbatim}
 \end{block}
-Run \texttt{ping} and match \texttt{reqId} across client TX, server RX, server TX, and client RX.
 \end{frame}
 
 \section{Accounts and group workspace}
@@ -201,18 +209,18 @@ Run \texttt{ping} and match \texttt{reqId} across client TX, server RX, server T
   failarr/.style={-{Stealth[length=4pt]},thick,draw=secdeny!80}
 ]
 \node[gate] (g1) {\textbf{1. Dispatch}\\[2pt]\texttt{RequestRouter}\\\texttt{.route()}\\[3pt]{\tiny Valid \texttt{REQUEST} \&\\known \texttt{cmd}}};
-\node[gate,right=0.45cm of g1] (g2) {\textbf{2. Session}\\[2pt]\texttt{RbacGuard}\\\texttt{.authorize()}\\[3pt]{\tiny \texttt{CONNECTED} vs.\\bound \texttt{AUTHENTICATED}}};
-\node[gate,right=0.45cm of g2] (g3) {\textbf{3. Group Role}\\[2pt]\texttt{RbacGuard} /\\\texttt{GroupStore}\\[3pt]{\tiny Member vs. Admin\\for target \texttt{groupId}}};
-\node[pass,right=0.45cm of g3] (g4) {\textbf{4. Lock \& Store}\\[2pt]\texttt{GroupLockManager}\\\texttt{resolveSafePath()}\\[3pt]{\tiny \texttt{User/Group/File}\\CSV + disk $\rightarrow$ reply}};
+\node[gate,right=0.45cm of g1] (g2) {\textbf{2. Session FSM}\\[2pt]\texttt{RbacGuard}\\\texttt{.authorize()}\\[3pt]{\tiny \texttt{CONNECTED} $\to$ \texttt{NEGOTIATED}\\$\to$ \texttt{AUTHENTICATED}}};
+\node[gate,right=0.45cm of g2] (g3) {\textbf{3. Group Role}\\[2pt]\texttt{RbacGuard} /\\\texttt{GroupStore}\\[3pt]{\tiny RBAC check before\\path/arg validation}};
+\node[pass,right=0.45cm of g3] (g4) {\textbf{4. Path Lock \& Store}\\[2pt]\texttt{PathLockManager}\\\texttt{resolveSafePath()}\\[3pt]{\tiny CSV + \texttt{EventStore} +\\disk $\rightarrow$ reply}};
 
 \draw[arr] (g1) -- (g2);
 \draw[arr] (g2) -- (g3);
 \draw[arr] (g3) -- (g4);
 
 \node[fail,below=0.42cm of g1] (f1) {\texttt{BAD\_REQUEST}\\\texttt{UNKNOWN\_COMMAND}};
-\node[fail,below=0.42cm of g2] (f2) {\texttt{UNAUTHENTICATED}\\\texttt{ALREADY\_AUTHENTICATED}};
+\node[fail,below=0.42cm of g2] (f2) {\texttt{HANDSHAKE\_REQUIRED}\\\texttt{UNAUTHENTICATED}};
 \node[fail,below=0.42cm of g3] (f3) {\texttt{NOT\_FOUND}\\\texttt{FORBIDDEN\_NOT\_*}};
-\node[fail,draw=secpass!80,fill=secpassbg,below=0.42cm of g4] (f4) {\texttt{RESPONSE} to caller\\+ \texttt{OutboundEvent} push};
+\node[fail,draw=secpass!80,fill=secpassbg,below=0.42cm of g4] (f4) {\texttt{RESPONSE} to caller\\+ persisted \texttt{EVENT}};
 
 \draw[failarr] (g1) -- (f1);
 \draw[failarr] (g2) -- (f2);
@@ -224,45 +232,49 @@ Run \texttt{ping} and match \texttt{reqId} across client TX, server RX, server T
 \footnotesize
 \begin{tikzpicture}
 \node[rounded corners=3pt,draw=hustprimary!50,fill=secneutralbg,text width=14.4cm,inner sep=5pt] {%
-  \textbf{\color{hustprimary}Key ownership:} \texttt{RbacGuard} guards workspace/transfer handlers; \texttt{GroupStore} enforces group-management roles; \texttt{FileMetadataStore} resolves safe paths. \textbf{Who decides whether Bob may delete?} \texttt{RbacGuard.requireGroupAdmin()} inside \texttt{handleFileDelete()}—before any write lock or disk change.};
+  \textbf{\color{hustprimary}Guard ordering:} Group-scoped handlers verify \texttt{groupId} existence and \texttt{RbacGuard} membership/admin role \emph{before} validating paths, offsets, or acquiring \texttt{PathLockManager} locks (e.g., \texttt{requireGroupAdmin()} in \texttt{handleEntryDelete()}).};
 \end{tikzpicture}
 \end{frame}
 
-\begin{frame}{Session lifecycle: registration, login, and logout}
+\begin{frame}{Session lifecycle: handshake, auth, password change, and sync}
 \vspace{-0.1cm}
 \begin{columns}[T,onlytextwidth]
   \begin{column}{0.38\textwidth}
     \centering
     \begin{tikzpicture}[
-      st/.style={rectangle,rounded corners=3pt,draw=hustprimary,thick,fill=secbg,text width=4.5cm,align=center,font=\scriptsize,inner sep=4pt},
+      st/.style={rectangle,rounded corners=3pt,draw=hustprimary,thick,fill=secbg,text width=4.6cm,align=center,font=\scriptsize,inner sep=3.5pt},
       arr/.style={-{Stealth[length=4pt]},thick,draw=hustprimary}
     ]
-    \node[st,draw=secneutral,fill=secneutralbg] (s0) {\textbf{\texttt{DISCONNECTED}}\\{\tiny Socket closed / pre-connect}};
-    \node[st,below=0.42cm of s0] (s1) {\textbf{\texttt{CONNECTED}} {\tiny (Guest)}\\[2pt]{\tiny Allowed: \texttt{HEARTBEAT\_PING},\\\texttt{AUTH\_REGISTER}, \texttt{AUTH\_LOGIN}}};
-    \node[st,draw=secpass,fill=secpassbg,below=0.58cm of s1] (s2) {\textbf{\texttt{AUTHENTICATED}}\\[2pt]{\tiny \texttt{ClientSession.bindUser()}\\All workspace \& transfer cmds}};
+    \node[st,draw=secneutral,fill=secneutralbg] (s0) {\textbf{\texttt{DISCONNECTED}} {\tiny (Pre-connect)}};
+    \node[st,below=0.34cm of s0] (s1) {\textbf{\texttt{CONNECTED}} {\tiny (\texttt{HELLO}, \texttt{PING})}};
+    \node[st,below=0.38cm of s1] (s2) {\textbf{\texttt{NEGOTIATED}} {\tiny (Guest)}\\{\tiny \texttt{AUTH\_REGISTER}, \texttt{AUTH\_LOGIN}}};
+    \node[st,draw=secpass,fill=secpassbg,below=0.48cm of s2] (s3) {\textbf{\texttt{AUTHENTICATED}}\\{\tiny \texttt{ClientSession.bindUser()}\\All user/group/file commands}};
 
     \draw[arr] (s0) -- node[right,font=\tiny]{\texttt{TCP accept}} (s1);
-    \draw[arr] ([xshift=-0.7cm]s1.south) -- node[left,font=\tiny,align=right]{\texttt{AUTH\_LOGIN}\\(verified)} ([xshift=-0.7cm]s2.north);
-    \draw[arr] ([xshift=0.7cm]s2.north) -- node[right,font=\tiny,align=left]{\texttt{AUTH\_LOGOUT}\\(keeps TCP)} ([xshift=0.7cm]s1.south);
+    \draw[arr] (s1) -- node[right,font=\tiny]{\texttt{HELLO (v=2)}} (s2);
+    \draw[arr] ([xshift=-0.7cm]s2.south) -- node[left,font=\tiny,align=right]{\texttt{AUTH\_LOGIN}} ([xshift=-0.7cm]s3.north);
+    \draw[arr] ([xshift=0.7cm]s3.north) -- node[right,font=\tiny,align=left]{\texttt{AUTH\_LOGOUT}} ([xshift=0.7cm]s2.south);
     \end{tikzpicture}
     \par\smallskip
     \raggedright\scriptsize
-    \textbf{\color{hustprimary}State rule:} Logout clears user identity and aborts any active staged upload without closing the socket.
+    \textbf{\color{hustprimary}State rule:} Logout clears identity and aborts active uploads/downloads without closing TCP. Login triggers auto-\texttt{EVENT\_SYNC}.
   \end{column}
   \begin{column}{0.59\textwidth}
-    \scriptsize\renewcommand{\arraystretch}{1.22}%
-    \begin{tabularx}{\linewidth}{@{}p{2.2cm}YY@{}}
+    \scriptsize\renewcommand{\arraystretch}{1.04}%
+    \begin{tabularx}{\linewidth}{@{}p{3.45cm}YY@{}}
       \toprule
       \textbf{Command} & \textbf{Request payload} & \textbf{Response payload} \\
       \midrule
       \texttt{AUTH\_REGISTER} & \texttt{username}, \texttt{password}, \texttt{fullName} & \texttt{userId}, \texttt{username}, \texttt{fullName}. \\
-      \texttt{AUTH\_LOGIN} & \texttt{username}, \texttt{password} & Same identity fields + session bind. \\
-      \texttt{AUTH\_LOGOUT} & No required fields & \texttt{loggedOut: true} (socket stays open). \\
+      \texttt{AUTH\_LOGIN} & \texttt{username}, \texttt{password} & Identity fields + bind. \\
+      \texttt{AUTH\_CHANGE\_PASSWORD} & \texttt{oldPassword}, \texttt{newPassword} & \texttt{changed: true}. \\
+      \texttt{AUTH\_LOGOUT} & \texttt{\{\}} & \texttt{loggedOut: true}. \\
+      \texttt{EVENT\_SYNC} & Optional \texttt{afterEventId}, \texttt{limit} ($\le 500$) & \texttt{events[]}, \texttt{latestEventId}, \texttt{hasMore}. \\
       \bottomrule
     \end{tabularx}
-    \par\medskip
-    \begin{block}{Validation in \texttt{UserStore} (\texttt{users.csv}) \& \texttt{RbacGuard}}
-    \footnotesize
+    \par\vspace{0.06cm}
+    \begin{block}{\scriptsize Validation in \texttt{UserStore} (\texttt{users.csv}) \& \texttt{EventStore}}
+    \scriptsize
     Username: 3--32 chars (\texttt{[a-zA-Z0-9\_.-]}); password: $\geq 4$ chars; full name: 1--100 chars.
     \par\smallskip
     Errors: \errcode{USERNAME\_TAKEN} \;\errcode{INVALID\_CREDENTIALS} \;\errcode{ALREADY\_AUTHENTICATED}
@@ -275,21 +287,40 @@ Run \texttt{ping} and match \texttt{reqId} across client TX, server RX, server T
 \begin{tikzpicture}
 \node[rcard=secneutral] (r0) at (0,0) {{\scriptsize\bfseries\color{secneutral}NONE} — Non-member\\Browse \texttt{GROUP\_LIST(ALL)}, apply via \texttt{GROUP\_JOIN\_REQ}.};
 \node[rcard=hustprimary] (r1) at (4.95,0) {{\scriptsize\bfseries\color{hustprimary}MEMBER} — Approved member\\View \texttt{GROUP\_MEMBERS}, leave via \texttt{GROUP\_LEAVE}.};
-\node[rcard=secpass] (r2) at (9.90,0) {{\scriptsize\bfseries\color{secpass}ADMIN} — Group creator\\Assigned on \texttt{GROUP\_CREATE}; gets \texttt{ADMIN\_CANNOT\_LEAVE}.};
+\node[rcard=secpass] (r2) at (9.90,0) {{\scriptsize\bfseries\color{secpass}ADMIN} — Group admin\\Manage group, transfer role, or delete group.};
 \end{tikzpicture}
 \par\vspace{0.08cm}
 \compactcontract[1.06]{
 \texttt{GROUP\_CREATE} & \texttt{groupName}; optional \texttt{description}. &
-\texttt{groupId}, \texttt{groupName}, \texttt{description}, \texttt{role: "ADMIN"}. \\
+\texttt{groupId}, \texttt{groupName}, \texttt{description}, \texttt{adminUserId}, \texttt{adminUsername}, \texttt{role: "ADMIN"}. \\
 \texttt{GROUP\_LIST} & Optional \texttt{filter}: \texttt{ALL} (default) or \texttt{MY\_GROUPS}. &
-\texttt{filter}, \texttt{groups[]} (\texttt{groupId}, \texttt{name}, \texttt{description}, \texttt{role}, \texttt{adminName}). \\
+\texttt{filter}, \texttt{groups[]} (\texttt{groupId}, \texttt{groupName}, \texttt{description}, \texttt{role}, \texttt{adminUserId}, \texttt{adminUsername}). \\
 \texttt{GROUP\_MEMBERS} & \texttt{groupId}. Requires group membership. &
 \texttt{groupId}, \texttt{members[]} (\texttt{userId}, \texttt{username}, \texttt{fullName}, \texttt{role}, \texttt{joinedAt}). \\
-\texttt{GROUP\_LEAVE} & \texttt{groupId}. Requires group membership. &
+\texttt{GROUP\_LEAVE} & \texttt{groupId}. Requires non-Admin member. &
 \texttt{groupId}, \texttt{left: true} (admin gets \texttt{ADMIN\_CANNOT\_LEAVE}). \\
 }
 \par\vspace{0.06cm}
 \scriptsize\texttt{GroupStore} (\texttt{groups.csv}, \texttt{memberships.csv}): \texttt{groupId} $>0$; \texttt{groupName} is 3--64 chars; unjoined groups return \texttt{role: "NONE"}.
+\end{frame}
+
+\begin{frame}{Group administration: update, kick, role transfer, and delete}
+\small All four administrative operations require \texttt{GroupRole.ADMIN} via \texttt{RbacGuard.requireGroupAdmin()} before payload/target validation.
+\compactcontract[1.12]{
+\texttt{GROUP\_UPDATE} & \texttt{groupId}; optional \texttt{groupName}, \texttt{description}. &
+\texttt{groupId}, \texttt{groupName}, \texttt{description} (+ \texttt{GROUP\_UPDATED} event). \\
+\texttt{GROUP\_KICK} & \texttt{groupId}, \texttt{targetUserId}. &
+\texttt{groupId}, \texttt{userId}, \texttt{removed: true} (aborts target's active transfers). \\
+\texttt{GROUP\_TRANSFER\_ADMIN} & \texttt{groupId}, \texttt{targetUserId} (existing member). &
+\texttt{groupId}, \texttt{previousAdminUserId}, \texttt{newAdminUserId}. \\
+\texttt{GROUP\_DELETE} & \texttt{groupId}. Acquires root write lock on \texttt{/}. &
+\texttt{groupId}, \texttt{deleted: true} (returns \texttt{LOCK\_CONFLICT} if busy). \\
+}
+\par\vspace{0.08cm}
+\scriptsize
+\textbf{Guard errors:} \errcode{FORBIDDEN\_NOT\_ADMIN} \;\errcode{CANNOT\_KICK\_ADMIN} \;\errcode{NOT\_FOUND} \;\errcode{BAD\_REQUEST} \;\errcode{LOCK\_CONFLICT}
+\par\smallskip
+When a member is kicked (\texttt{GROUP\_KICK}), the server immediately aborts their active uploads and async downloads in that group, releases \texttt{PathLockManager} leases, and emits \texttt{TRANSFER\_FAILED} (\texttt{TRANSFER\_ABORTED}) + \texttt{GROUP\_MEMBER\_REMOVED}.
 \end{frame}
 
 \begin{frame}{Join approval sequence and real-time event fan-out}
@@ -315,86 +346,92 @@ Run \texttt{ping} and match \texttt{reqId} across client TX, server RX, server T
 \draw[req] (0,-0.75) -- node[above,lbl]{\texttt{1. GROUP\_JOIN\_REQ(groupId)}} (4.25,-0.75);
 \node[fill=secneutralbg,draw=secneutral!50,rounded corners=2pt,font=\tiny,inner sep=2pt] at (4.25,-1.20) {writes \texttt{PENDING} to \texttt{join\_requests.csv}};
 \draw[resp] (4.25,-1.65) -- node[above,lbl]{\texttt{2. RESPONSE (status: PENDING)}} (0,-1.65);
-\draw[evt] (4.25,-2.12) -- node[above,lbl]{lookup admin} (8.55,-2.12);
+\draw[evt] (4.25,-2.12) -- node[above,lbl]{persist \texttt{eventId}} (8.55,-2.12);
 \draw[evt] (8.55,-2.12) -- node[above,lbl]{\texttt{3. EVENT: JOIN\_REQUESTED}} (12.45,-2.12);
 
 \draw[req] (12.45,-2.72) -- node[above,lbl,pos=0.30]{\texttt{4. GROUP\_JOIN\_REVIEW(reqId, ACCEPT)}} (4.25,-2.72);
 \node[fill=secpassbg,draw=secpass!60,rounded corners=2pt,font=\tiny,inner sep=2pt] at (4.25,-3.18) {verifies admin \& adds \texttt{MEMBER} in \texttt{memberships.csv}};
 \draw[resp] (4.25,-3.65) -- node[above,lbl,pos=0.30]{\texttt{5. RESPONSE (ACCEPTED)}} (12.45,-3.65);
-\draw[evt] (4.25,-4.08) -- node[above,lbl]{applicant sessions} (8.55,-4.08);
+\draw[evt] (4.25,-4.08) -- node[above,lbl]{persist \texttt{eventId}} (8.55,-4.08);
 \draw[evt] (8.55,-4.28) -- node[above,lbl,pos=0.72]{\texttt{6. EVENT: JOIN\_ACCEPTED}} (0,-4.28);
 \end{tikzpicture}
 \par\vspace{0.08cm}
 \raggedright\scriptsize
-\textbf{Rejections:} \errcode{ALREADY\_MEMBER} \;\errcode{ALREADY\_EXISTS} \;\errcode{NOT\_FOUND} \;\errcode{FORBIDDEN\_NOT\_ADMIN}
+\textbf{Rejections:} \errcode{ALREADY\_MEMBER} \;\errcode{JOIN\_REQUEST\_EXISTS} \;\errcode{NOT\_FOUND} \;\errcode{FORBIDDEN\_NOT\_ADMIN}
 \end{frame}
 
-\begin{frame}{Join requests and review schemas}
+\begin{frame}{Join requests, applicant cancellation, and review schemas}
 \centering
 \begin{tikzpicture}[
-  st/.style={rectangle,rounded corners=2pt,draw=hustprimary!70,fill=secbg,font=\scriptsize,inner xsep=7pt,inner ysep=3pt},
+  st/.style={rectangle,rounded corners=2pt,draw=hustprimary!70,fill=secbg,font=\scriptsize,inner xsep=5pt,inner ysep=2.5pt},
   arr/.style={-{Stealth[length=4pt]},thick,draw=hustprimary}
 ]
-\node[st] (p) {\textbf{\texttt{PENDING}} {\tiny (on \texttt{GROUP\_JOIN\_REQ})}};
-\node[st,draw=secpass,fill=secpassbg,right=1.2cm of p] (a) {\textbf{\texttt{ACCEPTED}} {\tiny ($\rightarrow$ \texttt{MEMBER} + \texttt{JOIN\_ACCEPTED})}};
-\node[st,draw=secdeny,fill=secwarnbg,right=0.6cm of a] (r) {\textbf{\texttt{REJECTED}} {\tiny ($\rightarrow$ \texttt{JOIN\_REJECTED})}};
+\node[st] (p) {\textbf{\texttt{PENDING}} {\tiny (\texttt{JOIN\_REQ})}};
+\node[st,draw=secpass,fill=secpassbg,right=0.65cm of p] (a) {\textbf{\texttt{ACCEPTED}} {\tiny ($\rightarrow$ \texttt{MEMBER})}};
+\node[st,draw=secdeny,fill=secwarnbg,right=0.45cm of a] (r) {\textbf{\texttt{REJECTED}} {\tiny (\texttt{JOIN\_REJECTED})}};
+\node[st,draw=secneutral,fill=secneutralbg,right=0.45cm of r] (c) {\textbf{\texttt{CANCELLED}} {\tiny (\texttt{JOIN\_CANCELLED})}};
 \draw[arr] (p) -- node[above,font=\tiny]{\texttt{ACCEPT}} (a);
-\draw[arr] (p.south) to[out=-8,in=-172] node[below,font=\tiny]{\texttt{REJECT}} (r.south);
+\draw[arr] (p.south) to[out=-10,in=-170] node[below,font=\tiny]{\texttt{REJECT}} (r.south);
+\draw[arr] (p.north) to[out=10,in=170] node[above,font=\tiny]{\texttt{jcancel}} (c.north);
 \end{tikzpicture}
-\par\vspace{0.08cm}
+\par\vspace{0.06cm}
 \raggedright
-\compactcontract[1.10]{
+\compactcontract[1.04]{
 \texttt{GROUP\_JOIN\_REQ} & \texttt{groupId}; optional \texttt{message} ($\leq 256$ chars). &
 \texttt{joinRequestId}, \texttt{groupId}, \texttt{status: "PENDING"}. \\
-\texttt{GROUP\_JOIN\_LIST} & \texttt{groupId}. Admin only. &
-\texttt{groupId}, \texttt{requests[]} (\texttt{joinRequestId}, \texttt{userId}, \texttt{username}, \texttt{fullName}, \texttt{message}, \texttt{status}, \texttt{createdAt}). \\
-\texttt{GROUP\_JOIN\_REVIEW} & \texttt{joinRequestId}, \texttt{decision}: \texttt{ACCEPT} or \texttt{REJECT} (fallback \texttt{action}). &
-\texttt{joinRequestId}, \texttt{groupId}, \texttt{userId}, \texttt{status}: \texttt{ACCEPTED} or \texttt{REJECTED}. \\
+\texttt{GROUP\_JOIN\_MINE} & Optional \texttt{status} (\texttt{ALL} | \texttt{PENDING} | \texttt{ACCEPTED} | \texttt{REJECTED} | \texttt{CANCELLED}). &
+\texttt{requests[]} (\texttt{joinRequestId}, \texttt{groupId}, \texttt{groupName}, \texttt{message}, \texttt{status}, \texttt{createdAt}, \texttt{reviewedAt}). \\
+\texttt{GROUP\_JOIN\_CANCEL} & \texttt{joinRequestId} (owner only; else \texttt{FORBIDDEN\_NOT\_OWNER}). &
+\texttt{joinRequestId}, \texttt{groupId}, \texttt{status: "CANCELLED"}. \\
+\texttt{GROUP\_JOIN\_LIST} & \texttt{groupId}; optional \texttt{status} (default \texttt{PENDING}). Admin only. &
+\texttt{groupId}, \texttt{requests[]} (with \texttt{userId}, \texttt{username}, \texttt{fullName}). \\
+\texttt{GROUP\_JOIN\_REVIEW} & \texttt{joinRequestId}, \texttt{decision}: \texttt{ACCEPT} or \texttt{REJECT}. &
+\texttt{joinRequestId}, \texttt{groupId}, \texttt{userId}, \texttt{status}. \\
 }
-\par\vspace{0.08cm}
-\scriptsize Persisted in \texttt{GroupStore} (\texttt{join\_requests.csv}). \texttt{joinRequestId} $>0$; \texttt{GROUP\_JOIN\_LIST} requires group admin role.
 \end{frame}
 
 \begin{frame}{One join approval produces two different outputs}
 \small Alice runs \texttt{gcreate ProtocolDemo}. Bob runs \texttt{gjoin <groupId>}. After receiving \texttt{JOIN\_REQUESTED}, Alice runs \texttt{greview <requestId> ACCEPT}.
 \demowalkthrough{04-membership.png}{Review response and acceptance event}{%
-  \texttt{RequestRouter.handleGroupJoinReview()} checks Alice's admin role, updates \texttt{GroupStore}, and sends her reply plus an \texttt{OutboundEvent} via \texttt{SessionRegistry}.
+  \texttt{RequestRouter.handleGroupJoinReview()} checks Alice's admin role, updates \texttt{GroupStore}, persists an \texttt{eventId} in \texttt{EventStore}, and pushes \texttt{JOIN\_ACCEPTED}.
 }{%
-  Alice receives a \texttt{RESPONSE} with her \texttt{reqId} (\texttt{r6}). Bob receives a separate \texttt{JOIN\_ACCEPTED} event with \texttt{joinRequestId=1} and can now select the group.
+  Alice receives a \texttt{RESPONSE} matching her \texttt{reqId} (no \texttt{cmd}/\texttt{ok}). Bob receives \texttt{JOIN\_ACCEPTED} live or via auto-\texttt{EVENT\_SYNC} when logging back in.
 }
 \end{frame}
 
-\begin{frame}{Group workspace storage and member operations}
+\begin{frame}{Group workspace storage, info, and cross-group search}
 \begin{tikzpicture}[
-  box/.style={rectangle,rounded corners=3pt,draw=hustprimary!80,fill=secbg,text width=6.9cm,minimum height=1.18cm,align=left,font=\tiny,inner sep=5pt}
+  box/.style={rectangle,rounded corners=3pt,draw=hustprimary!80,fill=secbg,text width=6.9cm,minimum height=1.12cm,align=left,font=\tiny,inner sep=5pt}
 ]
 \node[box] (s1) at (0,0) {{\scriptsize\bfseries\color{hustprimary}Workspace index \& disk layout} (\texttt{FileMetadataStore})\\Index: \texttt{db/entries.csv} (metadata, author, SHA-256).\\Disk: \texttt{groups/<groupId>/} stores committed file bytes.};
 \node[box,draw=secpass!80,fill=secpassbg] (s2) at (7.45,0) {{\scriptsize\bfseries\color{secpass}Path traversal guard} (\texttt{resolveSafePath()})\\\textbf{\color{secpass}Allow:} \texttt{"/demo.txt"} $\rightarrow$ \texttt{groups/1/demo.txt}\\
 \textbf{\color{secdeny}Block:} \texttt{"../secret"} $\rightarrow$ \textbf{\texttt{\color{secdeny}INVALID\_PATH}}};
 \end{tikzpicture}
-\par\vspace{0.08cm}
-\compactcontract[1.14]{
-\texttt{DIR\_LIST} & \texttt{groupId}; optional \texttt{dirPath} (default \texttt{/}). &
-\texttt{groupId}, \texttt{dirPath}, \texttt{entries[]} (\texttt{name}, \texttt{isDir}, \texttt{size}, \texttt{modified}, \texttt{author}). \\
-\texttt{DIR\_CREATE} & \texttt{groupId}, \texttt{parentPath}, \texttt{dirName}. &
-\texttt{groupId}, \texttt{path}, \texttt{dirName}, \texttt{author}, \texttt{modified}. \\
-\texttt{FILE\_INFO} & \texttt{groupId}, \texttt{filePath}. &
-\texttt{groupId}, \texttt{path}, \texttt{size}, \texttt{sha256}, \texttt{author}, \texttt{timestamp}. \\
-}
 \par\vspace{0.06cm}
-\scriptsize\rolebadge{MEMBER / ADMIN}{hustprimary}\; Both members and admins may invoke all three commands; non-members receive \errcode{FORBIDDEN\_NOT\_MEMBER}.
+\compactcontract[1.08]{
+\texttt{DIR\_LIST} & \texttt{groupId}; optional \texttt{path} (default \texttt{/}). &
+\texttt{groupId}, \texttt{path}, \texttt{entries[]} (\texttt{name}, \texttt{isDir}, \texttt{size}, \texttt{sha256}, \texttt{author}, \texttt{modifiedAt}). \\
+\texttt{DIR\_CREATE} & \texttt{groupId}, \texttt{path}; optional \texttt{createParents}. &
+\texttt{groupId}, \texttt{path}, \texttt{author}, \texttt{modifiedAt}. \\
+\texttt{ENTRY\_INFO} & \texttt{groupId}, \texttt{path} (files or directories). &
+\texttt{groupId}, \texttt{path}, \texttt{isDir}, \texttt{size}, \texttt{sha256}, \texttt{author}, \texttt{modifiedAt}. \\
+\texttt{FILE\_SEARCH} & Optional \texttt{groupId}, \texttt{query}, \texttt{type} (\texttt{ALL|FILE|DIR}), \texttt{author}. &
+\texttt{matches[]} (\texttt{groupId}, \texttt{groupName}, \texttt{path}, \texttt{isDir}, \texttt{size}, \texttt{sha256}, \texttt{author}, \texttt{modifiedAt}). \\
+}
+\par\vspace{0.05cm}
+\scriptsize\rolebadge{MEMBER / ADMIN}{hustprimary}\; \texttt{FILE\_SEARCH} reads a synchronized snapshot without taking \texttt{PathLockManager} locks across joined groups.
 \end{frame}
 
-\begin{frame}{Admin rename, delete, and guard ordering}
+\begin{frame}{Admin entry rename, move, delete, and guard ordering}
 \centering
 \begin{tikzpicture}[
-  stepbox/.style={rectangle,rounded corners=3pt,draw=hustprimary,fill=secbg,text width=3.00cm,minimum height=0.88cm,align=center,font=\tiny,inner sep=4pt},
+  stepbox/.style={rectangle,rounded corners=3pt,draw=hustprimary,fill=secbg,text width=3.05cm,minimum height=0.86cm,align=center,font=\tiny,inner sep=4pt},
   arr/.style={-{Stealth[length=4pt]},thick,draw=hustprimary}
 ]
-\node[stepbox] (a1) {\textbf{\scriptsize 1. Validate fields}\\Bad payload $\rightarrow$ \textbf{\texttt{\color{secdeny}BAD\_REQUEST}}};
-\node[stepbox,right=0.34cm of a1] (a2) {\textbf{\scriptsize 2. \texttt{requireGroupAdmin()}}\\Not admin $\rightarrow$ \textbf{\texttt{\color{secdeny}FORBIDDEN\_NOT\_ADMIN}}};
-\node[stepbox,right=0.34cm of a2] (a3) {\textbf{\scriptsize 3. \texttt{tryWriteLock()}}\\Busy group $\rightarrow$ \textbf{\texttt{\color{secdeny}LOCK\_CONFLICT}}};
-\node[stepbox,draw=secpass,fill=secpassbg,right=0.34cm of a3] (a4) {\textbf{\scriptsize 4. Mutate \& notify}\\Update CSV/disk + \texttt{GROUP\_*} event};
+\node[stepbox] (a1) {\textbf{\scriptsize 1. Envelope \& Role}\\ \texttt{requireGroupAdmin()}\\Not admin $\rightarrow$ \textbf{\texttt{\color{secdeny}FORBIDDEN\_NOT\_ADMIN}}};
+\node[stepbox,right=0.34cm of a1] (a2) {\textbf{\scriptsize 2. Validate path}\\Bad field $\rightarrow$ \textbf{\texttt{\color{secdeny}BAD\_REQUEST}}\\Traversal $\rightarrow$ \textbf{\texttt{\color{secdeny}INVALID\_PATH}}};
+\node[stepbox,right=0.34cm of a2] (a3) {\textbf{\scriptsize 3. \texttt{PathLockManager}}\\Subtree write lock\\Busy $\rightarrow$ \textbf{\texttt{\color{secdeny}LOCK\_CONFLICT}}};
+\node[stepbox,draw=secpass,fill=secpassbg,right=0.34cm of a3] (a4) {\textbf{\scriptsize 4. Mutate \& notify}\\Update CSV/disk + \texttt{GROUP\_ENTRY\_*}};
 \draw[arr] (a1) -- (a2);
 \draw[arr] (a2) -- (a3);
 \draw[arr] (a3) -- (a4);
@@ -402,88 +439,86 @@ Run \texttt{ping} and match \texttt{reqId} across client TX, server RX, server T
 \par\vspace{0.08cm}
 \raggedright
 \compactcontract[1.10]{
-\texttt{FILE\_RENAME} & \texttt{groupId}, \texttt{filePath}, \texttt{newName}. &
-\texttt{groupId}, \texttt{oldPath}, \texttt{newPath}, \texttt{modified}. \\
-\texttt{DIR\_RENAME} & \texttt{groupId}, \texttt{path}, \texttt{newName}. & Same fields as file rename. \\
-\texttt{FILE\_DELETE} & \texttt{groupId}, \texttt{filePath}. &
-\texttt{groupId}, \texttt{path}, \texttt{deleted: true}. \\
-\texttt{DIR\_DELETE} & \texttt{groupId}, \texttt{path}; optional \texttt{recursive} (default \texttt{false}). &
-\texttt{groupId}, \texttt{path}, \texttt{deleted: true}, \texttt{removedEntries}. \\
+\texttt{ENTRY\_RENAME} & \texttt{groupId}, \texttt{path}, \texttt{newName}; optional \texttt{expectedType} (\texttt{ANY|FILE|DIR}). &
+\texttt{groupId}, \texttt{oldPath}, \texttt{newPath}, \texttt{isDir}, \texttt{modifiedAt}. \\
+\texttt{ENTRY\_MOVE} & \texttt{groupId}, \texttt{path}, \texttt{destPath} (atomic dual-subtree write lock). &
+\texttt{groupId}, \texttt{oldPath}, \texttt{newPath}, \texttt{isDir}, \texttt{modifiedAt}. \\
+\texttt{ENTRY\_DELETE} & \texttt{groupId}, \texttt{path}; optional \texttt{recursive} (default \texttt{false}). &
+\texttt{groupId}, \texttt{path}, \texttt{isDir}, \texttt{deleted: true}, \texttt{removedEntries}. \\
 }
 \par\vspace{0.06cm}
-\scriptsize Keys: file ops use \texttt{filePath}; dir ops use \texttt{path}. See \textit{Section 3} (locks) and \textit{Appendix} (events).
+\scriptsize Consolidated \texttt{ENTRY\_*} commands replace \texttt{v=1} split file/dir commands and use standardized \texttt{path} / \texttt{destPath} / \texttt{modifiedAt} fields.
 \end{frame}
 
 \begin{frame}{A rejected delete fails before locking or disk changes}
-\small Bob runs \texttt{fdelete /demo.txt}, then \texttt{ls}. The admin check runs before any write lock or filesystem mutation.
+\small Bob runs \texttt{del /demo.txt}, then \texttt{ls}. The admin check runs before any path validation, write lock, or filesystem mutation.
 \demowalkthrough{05-permission.png}{Rejected delete and unchanged directory listing}{%
-  \texttt{RequestRouter.handleFileDelete()} calls \texttt{RbacGuard.requireGroupAdmin()} first—returning \texttt{FORBIDDEN\_NOT\_ADMIN} without locking or touching disk.
+  \texttt{RequestRouter.handleEntryDelete()} calls \texttt{RbacGuard.requireGroupAdmin()} first—returning \texttt{FORBIDDEN\_NOT\_ADMIN} without locking or touching disk.
 }{%
-  Bob's \texttt{r9} \texttt{FILE\_DELETE} receives \texttt{FORBIDDEN\_NOT\_ADMIN}. The follow-up \texttt{ls} (\texttt{DIR\_LIST}) still lists \texttt{demo.txt} (\texttt{14} bytes).
+  Bob's \texttt{ENTRY\_DELETE} receives \texttt{FORBIDDEN\_NOT\_ADMIN}. The follow-up \texttt{ls} (\texttt{DIR\_LIST}) still lists \texttt{demo.txt}.
 }
 \end{frame}
 
 \section{File transfer and lifecycle}
 
-\begin{frame}{Upload command and binary chunk schemas}
+\begin{frame}{Upload command, Admin overwrite, and binary chunk schemas}
 \small
 \contract{
-\texttt{FILE\_UPLOAD\_INIT} & \texttt{groupId}, \texttt{path}, \texttt{fileSize} (integer bytes $\geq 0$). &
-\texttt{transferId} (UUID text), \texttt{chunkSize: 32768}, \texttt{nextOffset: 0}. \\
+\texttt{FILE\_UPLOAD\_INIT} & \texttt{groupId}, \texttt{path}, \texttt{fileSize} ($\ge 0$); optional \texttt{overwrite} (Admin only). &
+\texttt{transferId} (UUID text), \texttt{chunkSize: 32768}. \\
 \texttt{FILE\_UPLOAD\_FINISH} & \texttt{transferId}, \texttt{sha256} (64 hex characters). &
-\texttt{groupId}, \texttt{path}, \texttt{size}, \texttt{sha256}, \texttt{author}, \texttt{modified}. \\
+\texttt{groupId}, \texttt{path}, \texttt{size}, \texttt{sha256}, \texttt{author}, \texttt{modifiedAt}, \texttt{overwritten}. \\
 \texttt{FILE\_UPLOAD\_ABORT} & \texttt{transferId}. &
 \texttt{transferId}, \texttt{aborted: true}. \\
 }
 \medskip
-\begin{block}{What the server checks}
-The server checks transfer ownership and the next byte offset. Accepted chunks have no individual reply. On rejection the server sends \texttt{cmd="BINARY\_CHUNK"}, \texttt{reqId="n/a"}, and an error such as \texttt{INVALID\_OFFSET}. FINISH can return \texttt{SIZE\_MISMATCH} or \texttt{HASH\_MISMATCH}.
+\begin{block}{What the server checks in \texttt{v=2}}
+Accepted Type \texttt{0x01} chunks have no reply. On fatal chunk mismatch, watchdog timeout (\texttt{TRANSFER\_TIMEOUT}), or unauthenticated chunk, the server pushes \texttt{EVENT: TRANSFER\_FAILED} (\texttt{transferId}, \texttt{direction}, \texttt{code}, \texttt{message})—no synthetic \texttt{reqId="n/a"} replies. If \texttt{FILE\_UPLOAD\_FINISH} hits \texttt{LOCK\_CONFLICT}, the staged \texttt{.tmp} file is preserved so the client can retry immediately.
 \end{block}
 \end{frame}
 
 \begin{frame}{Upload evidence ties the three phases to one UUID}
-\small Bob runs \texttt{upload demo.txt /demo.txt} in the selected group.
+\small Bob runs \texttt{upload demo.txt /demo.txt} in the selected group (Admins may pass \texttt{--overwrite}).
 \demowalkthrough{02-upload.png}{Upload handshake, chunk, and commit}{%
-  The server allocates a transfer for the destination and size. It accepts chunks for that connection and publishes the file after FINISH passes size and SHA-256 checks.
+  The server allocates a staged upload for the path and size, streams Type \texttt{0x01} frames (24B subheader), and atomically publishes after FINISH passes size and SHA-256 checks.
 }{%
-  Match the UUID in the INIT reply, binary TX and RX, and FINISH request. Check the expected byte offset and the client's \texttt{UPLOAD OK}.
+  Match the UUID in the INIT reply, binary TX and RX, and FINISH request. Verify \texttt{overwritten} and the client's \texttt{UPLOAD OK}.
 }
 \end{frame}
 
-\begin{frame}{Download reply and resume schema}
+\begin{frame}{Async download, abort, and resume schema}
 \small
 \contract{
-\texttt{FILE\_DOWNLOAD\_INIT} & \texttt{groupId}, \texttt{filePath}; optional integer \texttt{offset} (default 0). &
-\texttt{transferId}, \texttt{fileSize}, \texttt{sha256}, \texttt{offset}. Type \texttt{0x01} chunks follow. \\
+\texttt{FILE\_DOWNLOAD\_INIT} & \texttt{groupId}, \texttt{path}; optional integer \texttt{offset} (default 0). &
+\texttt{transferId}, \texttt{fileSize}, \texttt{sha256}, \texttt{offset}. Async \texttt{0x01} stream follows. \\
+\texttt{FILE\_DOWNLOAD\_ABORT} & \texttt{transferId}. &
+\texttt{transferId}, \texttt{aborted: true} (stops stream \& frees read lock). \\
 }
 \medskip
-\begin{block}{How completion is determined}
-For resume, the client sends the size of its \texttt{.part} file as the offset. The server returns the confirmed offset and streams from there. The client checks total size and digest before saving.
-\end{block}
-\begin{block}{Failure cases}
-An offset outside the file range returns \texttt{INVALID\_OFFSET}. If the group read lock is unavailable the server returns \texttt{LOCK\_CONFLICT}. A digest mismatch is detected by the client.
+\begin{block}{Async streaming and \texttt{.part} resume}
+\texttt{FILE\_DOWNLOAD\_INIT} replies immediately and streams chunks on a background executor so \texttt{HEARTBEAT\_PING} and \texttt{FILE\_DOWNLOAD\_ABORT} stay responsive. On mid-stream I/O errors, the server sends \texttt{EVENT: TRANSFER\_FAILED} (\texttt{INTERNAL\_ERROR}). Clients resume from local \texttt{.part} size and verify SHA-256 before moving to the final file.
 \end{block}
 \end{frame}
 
 \begin{frame}{Download evidence shows the same bytes at both ends}
-\small Bob runs \texttt{download /demo.txt received.txt}.
+\small Bob runs \texttt{download /demo.txt received.txt} (or \texttt{--async} + \texttt{dabort <transferId>}).
 \demowalkthrough{03-download.png}{Download reply, matching binary frame, and saved file}{%
-  The server checks membership and the requested offset. It returns the total size and digest, then streams bytes from the confirmed offset.
+  The server acquires a \texttt{PathLockManager} read lease, validates the offset, returns total size and digest, and streams bytes asynchronously.
 }{%
-  Match the UUID and offset in the server's binary TX and Bob's RX. The client compares the downloaded file's digest with the INIT reply and prints \texttt{DOWNLOAD VERIFIED OK}.
+  Match the UUID and offset in the server's binary TX and Bob's RX. The client verifies the SHA-256 digest and prints \texttt{DOWNLOAD VERIFIED OK}.
 }
 \end{frame}
 
-\begin{frame}{How the server handles busy groups and interrupted transfers}
+\begin{frame}{Hierarchical path locking and interrupted transfers}
 \small
-\begin{block}{Concurrent access}
-Downloads hold a shared lock for their group. A rename, delete, or upload commit needs an exclusive lock for that same group. If the lock is busy, the server replies with \texttt{LOCK\_CONFLICT}.
+\begin{block}{Hierarchical \texttt{PathLockManager} (replaces whole-group lock)}
+Downloads hold a path-scoped read lease on \texttt{(groupId, path)}. Uploading to or creating a folder in another path proceeds concurrently. Deleting or renaming an ancestor (e.g. \texttt{/reports} while \texttt{/reports/q1.pdf} downloads) returns \texttt{LOCK\_CONFLICT}; \texttt{ENTRY\_MOVE} locks source and destination subtrees atomically.
 \end{block}
 \begin{block}{Interrupted upload}
-The server discards the staged file on disconnect or timeout. Failed size and digest checks also prevent publication. The client can start a fresh upload.
+Disconnect or watchdog timeout aborts the staged \texttt{.tmp} file and emits \texttt{TRANSFER\_FAILED} (\texttt{TRANSFER\_TIMEOUT}) if open. A \texttt{LOCK\_CONFLICT} on \texttt{FILE\_UPLOAD\_FINISH} keeps \texttt{.tmp} intact for retry.
 \end{block}
 \begin{block}{Interrupted download}
-The client can request a new stream starting at the size of its local \texttt{.part} file. It verifies the full file before saving it under the final name.
+\texttt{FILE\_DOWNLOAD\_ABORT} stops streaming cleanly and preserves partial bytes in \texttt{.part}. Subsequent \texttt{download} resumes from \texttt{.part} size and verifies SHA-256.
 \end{block}
 \end{frame}
 
@@ -493,48 +528,48 @@ The client can request a new stream starting at the size of its local \texttt{.p
 \small Start the server on port \texttt{9090} with a fresh storage directory. Open two client terminals with disposable accounts. Put a small \texttt{demo.txt} in Bob's working directory.
 \begin{enumerate}
   \setlength{\itemsep}{0.18cm}
-  \item \textbf{Request and response.} Connect both clients and run \texttt{ping}. Match the request and reply at both ends.
-  \item \textbf{Group access.} Register and log in. Alice creates a group, Bob requests access, and Alice approves. Bob selects the group after receiving the event.
-  \item \textbf{Transfer.} Bob uploads and downloads \texttt{demo.txt}. Compare the files with \texttt{Get-FileHash -Path demo.txt,received.txt}.
-  \item \textbf{Permission error.} Bob runs \texttt{fdelete /demo.txt}, then \texttt{ls}. Show the rejection and the file still in the listing.
+  \item \textbf{Handshake \& heartbeat.} Connect both clients (\texttt{HELLO v2} auto-negotiated) and run \texttt{ping}. Match \texttt{reqId} across TX and RX.
+  \item \textbf{Group access \& sync.} Alice creates a group, Bob requests access (\texttt{gjoin}), Alice approves (\texttt{greview}). Reconnecting clients auto-sync missed events via \texttt{EVENT\_SYNC}.
+  \item \textbf{Transfer, search \& abort.} Upload/download \texttt{demo.txt}, run cross-group \texttt{search}, and verify \texttt{download --async} + \texttt{dabort} + \texttt{.part} resume.
+  \item \textbf{Permission error.} Bob runs \texttt{del /demo.txt}, then \texttt{ls}. Show \texttt{FORBIDDEN\_NOT\_ADMIN} and the file still present.
 \end{enumerate}
 \end{frame}
 
 \begin{frame}{What the wire trace must demonstrate}
 \small
 \begin{block}{Show both terminals live}
-TX prints before the socket write. RX prints as soon as a complete frame is read and before processing. Follow the same message at the sender and receiver.
+TX prints before the socket write. RX prints as soon as a complete frame is read and before processing. Follow the same \texttt{reqId}, \texttt{eventId}, or \texttt{transferId} at sender and receiver.
 \end{block}
-\begin{block}{What the rehearsal verified}
-The group approval event reached Bob, the upload and download completed, and the source and downloaded files had the same SHA-256 digest. The server rejected Bob's delete request.
-\end{block}
-\begin{block}{Full binary logging remains open}
-The current build prints the original JSON payload and up to 16 binary data bytes. The rehearsal file was 14 bytes. Verify complete binary-frame output at both endpoints with a file larger than 16 bytes before claiming the logging requirement is met.
+\begin{block}{What \texttt{v=2} wire verification covers}
+\texttt{HELLO} version negotiation, minimal \texttt{RESPONSE} envelopes (no \texttt{v}/\texttt{cmd}/\texttt{ok}), 24-byte \texttt{0x01} subheaders without \texttt{ChunkLen}, \texttt{PathLockManager} isolation, \texttt{EVENT\_SYNC} recovery, and \texttt{TRANSFER\_FAILED} async notifications.
 \end{block}
 \end{frame}
 
 \appendix
 \section{Wire reference}
 
-\begin{frame}{Push event payloads by recipient}
-\footnotesize
+\begin{frame}{Push event payloads by recipient (\texttt{kind: "EVENT"})}
+\scriptsize
 \smallskip
-\renewcommand{\arraystretch}{1.32}
-\begin{tabularx}{\linewidth}{@{}p{4.25cm}p{2.25cm}Y@{}}
+\renewcommand{\arraystretch}{1.15}
+\begin{tabularx}{\linewidth}{@{}p{4.35cm}p{2.35cm}Y@{}}
 \toprule
 \textbf{Event name} & \textbf{Recipient} & \textbf{Payload fields} \\
 \midrule
-\texttt{JOIN\_REQUESTED} & Group admin & \texttt{joinRequestId}, \texttt{groupId}, \texttt{groupName}, \texttt{applicantUserId}, \texttt{applicantUsername}, \texttt{message}. \\
+\texttt{JOIN\_REQUESTED}, \texttt{JOIN\_CANCELLED} & Group admin & \texttt{joinRequestId}, \texttt{groupId}, \texttt{groupName}, \texttt{applicantUserId}, \texttt{applicantUsername} (+ \texttt{message}). \\
 \texttt{JOIN\_ACCEPTED}, \texttt{JOIN\_REJECTED} & Applicant & \texttt{joinRequestId}, \texttt{groupId}, \texttt{groupName}. \\
+\texttt{GROUP\_MEMBER\_JOINED}, \texttt{\_LEFT}, \texttt{\_REMOVED} & Group members (+ kicked user) & \texttt{groupId}, \texttt{groupName}, \texttt{userId}, \texttt{username} (+ \texttt{byUser}). \\
+\texttt{GROUP\_ADMIN\_TRANSFERRED} & All group members & \texttt{groupId}, \texttt{groupName}, \texttt{previousAdminUserId}, \texttt{newAdminUserId}, \texttt{newAdminUsername}. \\
+\texttt{GROUP\_UPDATED}, \texttt{GROUP\_DELETED} & Other members & \texttt{groupId}, \texttt{groupName}, \texttt{byUser} (+ \texttt{description} on update). \\
 \texttt{GROUP\_DIR\_CREATED} & Other members & \texttt{groupId}, \texttt{path}, \texttt{byUser}. \\
-\texttt{GROUP\_FILE\_ADDED} & Other members & \texttt{groupId}, \texttt{path}, \texttt{byUser}, \texttt{size}, \texttt{sha256}. \\
-\texttt{GROUP\_FILE\_RENAMED}, \texttt{GROUP\_DIR\_RENAMED} & Other members & \texttt{groupId}, \texttt{oldPath}, \texttt{newPath}, \texttt{byUser}. \\
-\texttt{GROUP\_FILE\_DELETED} & Other members & \texttt{groupId}, \texttt{path}, \texttt{byUser}. \\
-\texttt{GROUP\_DIR\_DELETED} & Other members & \texttt{groupId}, \texttt{path}, \texttt{recursive}, \texttt{byUser}. \\
+\texttt{GROUP\_FILE\_ADDED} & Other members & \texttt{groupId}, \texttt{path}, \texttt{byUser}, \texttt{size}, \texttt{sha256}, \texttt{overwritten}. \\
+\texttt{GROUP\_ENTRY\_RENAMED}, \texttt{\_MOVED} & Other members & \texttt{groupId}, \texttt{oldPath}, \texttt{newPath}, \texttt{isDir}, \texttt{byUser}. \\
+\texttt{GROUP\_ENTRY\_DELETED} & Other members & \texttt{groupId}, \texttt{path}, \texttt{isDir}, \texttt{recursive}, \texttt{removedEntries}, \texttt{byUser}. \\
+\texttt{TRANSFER\_FAILED} {\tiny (ephemeral, no \texttt{eventId})} & Transfer session & \texttt{transferId}, \texttt{direction} (\texttt{UPLOAD|DOWNLOAD}), \texttt{code}, \texttt{message}. \\
 \bottomrule
 \end{tabularx}
 \par\smallskip
-The server sends the requester's response first and then pushes each event to the recipient's active sessions.
+Persisted group/join events include \texttt{eventId} ($\ge 1$) and are replayable via \texttt{EVENT\_SYNC}; \texttt{TRANSFER\_FAILED} is ephemeral.
 \end{frame}
 
 \end{document}

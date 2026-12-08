@@ -20,6 +20,14 @@ def extract_json_int(output: str, field: str) -> int:
     return int(matches[-1])
 
 
+def extract_transfer_id(output: str) -> str:
+    """Extract the transferId UUID printed by 'download ... --async'."""
+    matches = re.findall(r"transferId=([0-9a-fA-F-]+)", output)
+    if not matches:
+        raise AssertionError(f"Expected transferId=<uuid> in TUI output:\n{output}")
+    return matches[-1]
+
+
 def connect_and_login(
     driver: ClientTuiDriver,
     host: str,
@@ -29,10 +37,11 @@ def connect_and_login(
     full_name: str,
     *,
     register: bool = True,
-) -> None:
-    """Connect a TUI client, optionally register an account, and log in."""
+) -> int:
+    """Connect a TUI client (v2 HELLO), optionally register an account, log in, and return userId."""
     conn_out = driver.send_command(f"connect {host} {port}")
     assert f"[CLIENT] Connected to {host}:{port}" in conn_out, conn_out
+    assert "v2 negotiated" in conn_out, conn_out
 
     if register:
         reg_out = driver.send_command(f"register {username} {password} {full_name}")
@@ -41,3 +50,4 @@ def connect_and_login(
     login_out = driver.send_command(f"login {username} {password}")
     assert "[CLIENT] AUTH_LOGIN OK" in login_out, login_out
     assert f"| user={username} (id=" in login_out, login_out
+    return extract_json_int(login_out, "userId")

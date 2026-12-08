@@ -16,7 +16,7 @@ class TuiTimeoutError(TimeoutError):
 
 
 class ClientTuiDriver:
-    """Interactive subprocess driver for com.fileshare.client.ClientMain TUI."""
+    """Interactive subprocess driver for com.fileshare.client.ClientMain TUI (Protocol v2)."""
 
     def __init__(
         self,
@@ -209,6 +209,103 @@ class ClientTuiDriver:
         self._proc.stdin.write(line.encode("utf-8"))
         self._proc.stdin.flush()
         return self.wait_for_prompt(timeout=timeout)
+
+    def passwd(self, old_password: str, new_password: str, timeout: float = 5.0) -> str:
+        return self.send_command(f"passwd {old_password} {new_password}", timeout=timeout)
+
+    def gupdate(self, group_id: int, group_name: str, description: str = "", timeout: float = 5.0) -> str:
+        cmd = f"gupdate {group_id} {group_name}" + (f" {description}" if description else "")
+        return self.send_command(cmd, timeout=timeout)
+
+    def gdelete(self, group_id: int, timeout: float = 5.0) -> str:
+        return self.send_command(f"gdelete {group_id}", timeout=timeout)
+
+    def myrequests(self, status: str | None = None, timeout: float = 5.0) -> str:
+        cmd = "myrequests" + (f" {status}" if status else "")
+        return self.send_command(cmd, timeout=timeout)
+
+    def jcancel(self, join_request_id: int, timeout: float = 5.0) -> str:
+        return self.send_command(f"jcancel {join_request_id}", timeout=timeout)
+
+    def kick(self, group_id: int, target_user_id: int, timeout: float = 5.0) -> str:
+        return self.send_command(f"kick {group_id} {target_user_id}", timeout=timeout)
+
+    def transferadmin(self, group_id: int, target_user_id: int, timeout: float = 5.0) -> str:
+        return self.send_command(f"transferadmin {group_id} {target_user_id}", timeout=timeout)
+
+    def info(self, path: str, timeout: float = 5.0) -> str:
+        return self.send_command(f"info {path}", timeout=timeout)
+
+    def search(
+        self,
+        query: str | None = None,
+        *,
+        group_id: int | None = None,
+        entry_type: str | None = None,
+        author: str | None = None,
+        timeout: float = 5.0,
+    ) -> str:
+        parts = ["search"]
+        if query is not None:
+            parts.append(query)
+        if group_id is not None:
+            parts.extend(["--group", str(group_id)])
+        if entry_type is not None:
+            parts.extend(["--type", entry_type])
+        if author is not None:
+            parts.extend(["--author", author])
+        return self.send_command(" ".join(parts), timeout=timeout)
+
+    def upload(
+        self,
+        local_path: str,
+        remote_path: str | None = None,
+        *,
+        overwrite: bool = False,
+        timeout: float = 10.0,
+    ) -> str:
+        parts = ["upload", local_path]
+        if remote_path is not None:
+            parts.append(remote_path)
+        if overwrite:
+            parts.append("--overwrite")
+        return self.send_command(" ".join(parts), timeout=timeout)
+
+    def download(
+        self,
+        remote_path: str,
+        local_path: str | None = None,
+        *,
+        async_mode: bool = False,
+        timeout: float = 10.0,
+    ) -> str:
+        parts = ["download", remote_path]
+        if local_path is not None:
+            parts.append(local_path)
+        if async_mode:
+            parts.append("--async")
+        return self.send_command(" ".join(parts), timeout=timeout)
+
+    def dabort(self, transfer_id: str, timeout: float = 5.0) -> str:
+        return self.send_command(f"dabort {transfer_id}", timeout=timeout)
+
+    def rename(self, path: str, new_name: str, expected_type: str | None = None, timeout: float = 5.0) -> str:
+        cmd = f"rename {path} {new_name}" + (f" {expected_type}" if expected_type else "")
+        return self.send_command(cmd, timeout=timeout)
+
+    def mv(self, path: str, dest_path: str, timeout: float = 5.0) -> str:
+        return self.send_command(f"mv {path} {dest_path}", timeout=timeout)
+
+    def delete(self, path: str, recursive: bool = False, timeout: float = 5.0) -> str:
+        return self.send_command(f"del {path} {'true' if recursive else 'false'}", timeout=timeout)
+
+    def sync(self, after_event_id: int | None = None, limit: int | None = None, timeout: float = 5.0) -> str:
+        parts = ["sync"]
+        if after_event_id is not None:
+            parts.append(str(after_event_id))
+            if limit is not None:
+                parts.append(str(limit))
+        return self.send_command(" ".join(parts), timeout=timeout)
 
     def wait_for_output(
         self,

@@ -4,7 +4,7 @@ import hashlib
 
 import pytest
 
-from e2e.helpers import connect_and_login, extract_json_int
+from e2e.helpers import connect_and_login, extract_json_int, extract_transfer_id
 
 
 @pytest.mark.e2e
@@ -66,16 +66,44 @@ def test_e2e_files_and_resume(server_factory, client_factory):
     assert "mid.bin" in ls_out
     assert "large.bin" in ls_out
 
-    info_out = alice.send_command("info mid.bin")
-    assert "[CLIENT] FILE_INFO OK" in info_out
-    assert "File Info: /projects/specs/mid.bin" in info_out
+    info_out = alice.info("mid.bin")
+    assert "[CLIENT] ENTRY_INFO OK" in info_out
+    assert "Entry Info: /projects/specs/mid.bin" in info_out
+    assert "Type     : FILE" in info_out
     assert "77777 bytes" in info_out
     assert mid_sha in info_out
     assert "Author   : alice" in info_out
 
+    dir_info_out = alice.info("/projects/specs")
+    assert "[CLIENT] ENTRY_INFO OK" in dir_info_out
+    assert "Entry Info: /projects/specs" in dir_info_out
+    assert "Type     : DIR" in dir_info_out
+
+    # Alice creates a second group and verifies cross-group FILE_SEARCH
+    search_gid = extract_json_int(
+        alice.send_command("gcreate search_grp Cross group search target"),
+        "groupId",
+    )
+    assert "[CLIENT] DIR_LIST OK" in alice.send_command(f"use {search_gid}")
+    (alice.work_dir / "cross_find.txt").write_text("cross-group search content\n", encoding="utf-8")
+    assert "[CLIENT] UPLOAD OK" in alice.upload("cross_find.txt", "/cross_find.txt")
+
+    alice_search = alice.search(author="alice")
+    assert "[CLIENT] FILE_SEARCH OK" in alice_search
+    assert "/projects/specs/mid.bin" in alice_search
+    assert "/cross_find.txt" in alice_search
+    assert "files_grp" in alice_search
+    assert "search_grp" in alice_search
+
     connect_and_login(bob, "127.0.0.1", server.port, "bob", "pass1234", "Bob Member")
     req_id = extract_json_int(bob.send_command(f"gjoin {group_id} files access"), "joinRequestId")
     assert "[CLIENT] GROUP_JOIN_REVIEW OK" in alice.send_command(f"greview {req_id} ACCEPT")
+
+    # Bob's cross-group search only sees groups he belongs to (files_grp, never search_grp)
+    bob_search = bob.search("bin", entry_type="FILE")
+    assert "[CLIENT] FILE_SEARCH OK" in bob_search
+    assert "/projects/specs/mid.bin" in bob_search
+    assert "/cross_find.txt" not in bob_search
 
     bob_use = bob.send_command(f"use {group_id}")
     assert f"| group=#{group_id} dir=/" in bob_use
@@ -128,6 +156,59 @@ def test_e2e_files_and_resume(server_factory, client_factory):
     assert "resumedFrom=0" in res_corrupt
     assert (bob.work_dir / "resume_corrupt.bin").read_bytes() == large_bytes
     assert not (bob.work_dir / "resume_corrupt.bin.part").exists()
+
+    assert alice.quit() == 0
+    assert bob.quit() == 0
+
+
+@pytest.mark.e2e
+def test_e2e_async_download_abort_and_part_resume(server_factory, client_factory):
+    # Throttle server download chunks so async download can be aborted mid-stream deterministically
+    server = server_factory(chunk_delay_ms=150)
+    alice = client_factory(server.port, name="alice")
+    bob = client_factory(server.port, name="bob")
+
+    connect_and_login(alice, "127.0.0.1", server.port, "alice", "pass1234", "Alice Admin")
+    group_id = extract_json_int(alice.send_command("gcreate async_grp Async download"), "groupId")
+    assert "[CLIENT] DIR_LIST OK" in alice.send_command(f"use {group_id}")
+
+    big_bytes = bytes((i * 41 + 13) % 256 for i in range(256 * 1024))  # 8 x 32 KiB chunks
+    (alice.work_dir / "stream.bin").write_bytes(big_bytes)
+    assert "[CLIENT] UPLOAD OK" in alice.upload("stream.bin", "/stream.bin", timeout=10.0)
+
+    connect_and_login(bob, "127.0.0.1", server.port, "bob", "pass1234", "Bob Downloader")
+    req_id = extract_json_int(bob.send_command(f"gjoin {group_id} async dl"), "joinRequestId")
+    assert "[CLIENT] GROUP_JOIN_REVIEW OK" in alice.send_command(f"greview {req_id} ACCEPT")
+    assert "[CLIENT] DIR_LIST OK" in bob.send_command(f"use {group_id}")
+
+    dl_mark = bob.mark()
+    async_out = bob.download("/stream.bin", "stream_dl.bin", async_mode=True, timeout=10.0)
+    assert "[CLIENT] Async download started transferId=" in async_out
+    transfer_id = extract_transfer_id(async_out)
+
+    # Wait until at least the first 32 KiB chunk has been written to stream_dl.bin.part
+    bob.wait_for_output(r"\[DOWNLOAD\][^\r\n]*bytes\)", since=dl_mark, timeout=5.0)
+
+    abort_out = bob.dabort(transfer_id)
+    assert "[CLIENT] FILE_DOWNLOAD_ABORT OK" in abort_out
+    assert '"aborted":true' in abort_out
+
+    bob.wait_for_output(r"\[CLIENT\] DOWNLOAD ERROR[^\r\n]*code=TRANSFER_ABORTED", since=dl_mark, timeout=5.0)
+
+    part_file = bob.work_dir / "stream_dl.bin.part"
+    dest_file = bob.work_dir / "stream_dl.bin"
+    assert part_file.is_file()
+    assert not dest_file.exists()
+    partial_size = part_file.stat().st_size
+    assert 0 < partial_size < len(big_bytes)
+
+    # Resume from the aborted .part file and complete SHA-256 verification
+    resumed_out = bob.download("/stream.bin", "stream_dl.bin", timeout=15.0)
+    assert f"[RESUME] Found partial file ({partial_size} bytes)" in resumed_out
+    assert "[CLIENT] DOWNLOAD VERIFIED OK" in resumed_out
+    assert f"resumedFrom={partial_size}" in resumed_out
+    assert dest_file.read_bytes() == big_bytes
+    assert not part_file.exists()
 
     assert alice.quit() == 0
     assert bob.quit() == 0
