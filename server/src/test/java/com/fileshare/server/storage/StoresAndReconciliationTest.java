@@ -162,7 +162,7 @@ class StoresAndReconciliationTest {
         FileMetadataStore.FileStoreException nonRecursiveDelete = assertThrows(
                 FileMetadataStore.FileStoreException.class,
                 () -> fileStore.deleteDirectory(gid, "/archive", false));
-        assertEquals("BAD_REQUEST", nonRecursiveDelete.errorCode());
+        assertEquals("DIR_NOT_EMPTY", nonRecursiveDelete.errorCode());
 
         FileMetadataStore.DeleteResult deleted = fileStore.deleteDirectory(gid, "/archive", true);
         assertEquals("/archive", deleted.deletedPath());
@@ -416,5 +416,276 @@ class StoresAndReconciliationTest {
         EventRecord e7 = reloaded.recordEvent(1L, "GROUP_UPDATED", "{\"groupId\":1}");
         assertEquals(e6.eventId() + 1L, e7.eventId());
         assertEquals(4, reloaded.size());
+    }
+
+    @Test
+    void fileMetadataStoreListCreateParentsGetEntryInfoAndNormalizedErrors() throws Exception {
+        UserStore users = new UserStore(tempDir);
+        UserRecord alice = users.register("alice", "pass1234", "Alice Admin");
+        GroupStore groups = new GroupStore(tempDir, users);
+        GroupRecord group = groups.createGroup(alice.userId(), "Workspace", "Docs");
+        long gid = group.groupId();
+        FileMetadataStore fileStore = new FileMetadataStore(tempDir, groups);
+
+        // createDirectory with createParents=true creates top-down records
+        List<FileMetadataStore.CreateDirResult> created =
+                fileStore.createDirectory(gid, "/a/b/c", true, "alice");
+        assertEquals(3, created.size());
+        assertEquals(List.of("/a", "/a/b", "/a/b/c"),
+                created.stream().map(FileMetadataStore.CreateDirResult::relativePath).toList());
+        assertTrue(Files.isDirectory(groups.groupDirectory(gid).resolve("a/b/c")));
+
+        // Second call on existing leaf fails with ALREADY_EXISTS
+        FileMetadataStore.FileStoreException dupLeaf = assertThrows(
+                FileMetadataStore.FileStoreException.class,
+                () -> fileStore.createDirectory(gid, "/a/b/c", true, "alice"));
+        assertEquals("ALREADY_EXISTS", dupLeaf.errorCode());
+
+        // Root creation rejected with INVALID_PATH
+        FileMetadataStore.FileStoreException rootCreate = assertThrows(
+                FileMetadataStore.FileStoreException.class,
+                () -> fileStore.createDirectory(gid, "/", true, "alice"));
+        assertEquals("INVALID_PATH", rootCreate.errorCode());
+
+        // createParents=false rejects missing parent with NOT_FOUND
+        FileMetadataStore.FileStoreException missingParent = assertThrows(
+                FileMetadataStore.FileStoreException.class,
+                () -> fileStore.createDirectory(gid, "/missing/child", false, "alice"));
+        assertEquals("NOT_FOUND", missingParent.errorCode());
+
+        // Put a file and verify createDirectory under a file ancestor fails with TYPE_MISMATCH
+        Path leafFile = groups.groupDirectory(gid).resolve("plain.txt");
+        byte[] fileBytes = "hello sha256".getBytes(StandardCharsets.UTF_8);
+        Files.write(leafFile, fileBytes);
+        String expectedSha = FileMetadataStore.computeSha256Hex(leafFile);
+        fileStore.putEntry(new FileEntryRecord(gid, "/plain.txt", false, fileBytes.length, expectedSha, "alice", 5000L));
+
+        FileMetadataStore.FileStoreException fileAncestor = assertThrows(
+                FileMetadataStore.FileStoreException.class,
+                () -> fileStore.createDirectory(gid, "/plain.txt/sub/deep", true, "alice"));
+        assertEquals("TYPE_MISMATCH", fileAncestor.errorCode());
+
+        // listDirectory includes sha256 on files and "" on dirs
+        List<FileMetadataStore.DirectoryEntry> rootEntries = fileStore.listDirectory(gid, "/");
+        assertEquals(2, rootEntries.size());
+        FileMetadataStore.DirectoryEntry dirEntry = rootEntries.get(0);
+        assertTrue(dirEntry.isDir());
+        assertEquals("a", dirEntry.name());
+        assertEquals("", dirEntry.sha256());
+
+        FileMetadataStore.DirectoryEntry fileEntry = rootEntries.get(1);
+        assertFalse(fileEntry.isDir());
+        assertEquals("plain.txt", fileEntry.name());
+        assertEquals(expectedSha, fileEntry.sha256());
+        assertEquals("alice", fileEntry.author());
+        assertEquals(5000L, fileEntry.modifiedAt());
+
+        FileMetadataStore.FileStoreException listFileEx = assertThrows(
+                FileMetadataStore.FileStoreException.class,
+                () -> fileStore.listDirectory(gid, "/plain.txt"));
+        assertEquals("TYPE_MISMATCH", listFileEx.errorCode());
+
+        // getEntryInfo on "/", subfolder, file, and missing path
+        FileEntryRecord rootInfo = fileStore.getEntryInfo(gid, "/");
+        assertEquals("/", rootInfo.relativePath());
+        assertTrue(rootInfo.isDir());
+        assertEquals("", rootInfo.sha256());
+
+        FileEntryRecord subInfo = fileStore.getEntryInfo(gid, "/a/b");
+        assertEquals("/a/b", subInfo.relativePath());
+        assertTrue(subInfo.isDir());
+        assertEquals("", subInfo.sha256());
+        assertEquals("alice", subInfo.author());
+
+        FileEntryRecord plainInfo = fileStore.getEntryInfo(gid, "/plain.txt");
+        assertEquals("/plain.txt", plainInfo.relativePath());
+        assertFalse(plainInfo.isDir());
+        assertEquals(expectedSha, plainInfo.sha256());
+
+        FileMetadataStore.FileStoreException missingInfo = assertThrows(
+                FileMetadataStore.FileStoreException.class,
+                () -> fileStore.getEntryInfo(gid, "/does-not-exist"));
+        assertEquals("NOT_FOUND", missingInfo.errorCode());
+
+        // Normalized errors for renameEntry / deleteFile / deleteDirectory
+        FileMetadataStore.FileStoreException renameDirAsFile = assertThrows(
+                FileMetadataStore.FileStoreException.class,
+                () -> fileStore.renameEntry(gid, "/a", "a2", "FILE"));
+        assertEquals("TYPE_MISMATCH", renameDirAsFile.errorCode());
+
+        FileMetadataStore.FileStoreException renameFileAsDir = assertThrows(
+                FileMetadataStore.FileStoreException.class,
+                () -> fileStore.renameEntry(gid, "/plain.txt", "plain2.txt", "DIR"));
+        assertEquals("TYPE_MISMATCH", renameFileAsDir.errorCode());
+
+        FileMetadataStore.FileStoreException deleteDirAsFile = assertThrows(
+                FileMetadataStore.FileStoreException.class,
+                () -> fileStore.deleteFile(gid, "/a"));
+        assertEquals("TYPE_MISMATCH", deleteDirAsFile.errorCode());
+
+        FileMetadataStore.FileStoreException deleteFileAsDir = assertThrows(
+                FileMetadataStore.FileStoreException.class,
+                () -> fileStore.deleteDirectory(gid, "/plain.txt", false));
+        assertEquals("TYPE_MISMATCH", deleteFileAsDir.errorCode());
+
+        FileMetadataStore.FileStoreException renameRoot = assertThrows(
+                FileMetadataStore.FileStoreException.class,
+                () -> fileStore.renameEntry(gid, "/", "root2", "ANY"));
+        assertEquals("INVALID_PATH", renameRoot.errorCode());
+
+        FileMetadataStore.FileStoreException deleteRoot = assertThrows(
+                FileMetadataStore.FileStoreException.class,
+                () -> fileStore.deleteDirectory(gid, "/", true));
+        assertEquals("INVALID_PATH", deleteRoot.errorCode());
+
+        FileMetadataStore.FileStoreException nonEmpty = assertThrows(
+                FileMetadataStore.FileStoreException.class,
+                () -> fileStore.deleteDirectory(gid, "/a", false));
+        assertEquals("DIR_NOT_EMPTY", nonEmpty.errorCode());
+    }
+
+    @Test
+    void fileMetadataStoreMoveEntryUpdatesFilesSubtreesAndEnforcesGuards() throws Exception {
+        UserStore users = new UserStore(tempDir);
+        UserRecord alice = users.register("alice", "pass1234", "Alice Admin");
+        GroupStore groups = new GroupStore(tempDir, users);
+        GroupRecord group = groups.createGroup(alice.userId(), "MoveGroup", "Files");
+        long gid = group.groupId();
+        FileMetadataStore fileStore = new FileMetadataStore(tempDir, groups);
+
+        fileStore.createDirectory(gid, "/src/nested", true, "alice");
+        fileStore.createDirectory(gid, "/dest", false, "alice");
+
+        Path srcFile = groups.groupDirectory(gid).resolve("src/nested/report.txt");
+        byte[] reportBytes = "quarterly-report".getBytes(StandardCharsets.UTF_8);
+        Files.write(srcFile, reportBytes);
+        String reportSha = FileMetadataStore.computeSha256Hex(srcFile);
+        fileStore.putEntry(new FileEntryRecord(
+                gid, "/src/nested/report.txt", false, reportBytes.length, reportSha, "alice", 1000L));
+
+        Path blockerFile = groups.groupDirectory(gid).resolve("blocker.txt");
+        Files.writeString(blockerFile, "occupied", StandardCharsets.UTF_8);
+        fileStore.putEntry(new FileEntryRecord(
+                gid, "/blocker.txt", false, 8L, FileMetadataStore.computeSha256Hex(blockerFile), "alice", 1000L));
+
+        // Invalid root / descendant moves
+        assertEquals("INVALID_PATH", assertThrows(
+                FileMetadataStore.FileStoreException.class,
+                () -> fileStore.moveEntry(gid, "/", "/dest/root")).errorCode());
+        assertEquals("INVALID_PATH", assertThrows(
+                FileMetadataStore.FileStoreException.class,
+                () -> fileStore.moveEntry(gid, "/src", "/")).errorCode());
+        assertEquals("INVALID_PATH", assertThrows(
+                FileMetadataStore.FileStoreException.class,
+                () -> fileStore.moveEntry(gid, "/src", "/src/nested/moved")).errorCode());
+
+        // Missing source or destination parent
+        assertEquals("NOT_FOUND", assertThrows(
+                FileMetadataStore.FileStoreException.class,
+                () -> fileStore.moveEntry(gid, "/no-such", "/dest/x")).errorCode());
+        assertEquals("NOT_FOUND", assertThrows(
+                FileMetadataStore.FileStoreException.class,
+                () -> fileStore.moveEntry(gid, "/src", "/no-parent/x")).errorCode());
+
+        // File as destination parent -> TYPE_MISMATCH
+        assertEquals("TYPE_MISMATCH", assertThrows(
+                FileMetadataStore.FileStoreException.class,
+                () -> fileStore.moveEntry(gid, "/src", "/blocker.txt/sub")).errorCode());
+
+        // Occupied destination -> ALREADY_EXISTS
+        assertEquals("ALREADY_EXISTS", assertThrows(
+                FileMetadataStore.FileStoreException.class,
+                () -> fileStore.moveEntry(gid, "/src", "/blocker.txt")).errorCode());
+
+        // Move file first
+        FileMetadataStore.MoveResult fileMove =
+                fileStore.moveEntry(gid, "/src/nested/report.txt", "/dest/q1.txt");
+        assertEquals("/src/nested/report.txt", fileMove.oldPath());
+        assertEquals("/dest/q1.txt", fileMove.newPath());
+        assertFalse(fileMove.isDir());
+        assertFalse(Files.exists(srcFile));
+        assertTrue(Files.exists(groups.groupDirectory(gid).resolve("dest/q1.txt")));
+        assertEquals(reportSha, fileStore.getEntryInfo(gid, "/dest/q1.txt").sha256());
+
+        // Move directory subtree recursively
+        fileStore.moveEntry(gid, "/dest/q1.txt", "/src/nested/q1.txt");
+        FileMetadataStore.MoveResult dirMove =
+                fileStore.moveEntry(gid, "/src", "/dest/archived-src");
+        assertEquals("/src", dirMove.oldPath());
+        assertEquals("/dest/archived-src", dirMove.newPath());
+        assertTrue(dirMove.isDir());
+        assertFalse(Files.exists(groups.groupDirectory(gid).resolve("src")));
+        assertTrue(Files.exists(groups.groupDirectory(gid).resolve("dest/archived-src/nested/q1.txt")));
+
+        assertEquals("NOT_FOUND", assertThrows(
+                FileMetadataStore.FileStoreException.class,
+                () -> fileStore.getEntryInfo(gid, "/src/nested/q1.txt")).errorCode());
+
+        FileEntryRecord movedDescendant = fileStore.getEntryInfo(gid, "/dest/archived-src/nested/q1.txt");
+        assertEquals(reportSha, movedDescendant.sha256());
+        assertEquals("alice", movedDescendant.author());
+
+        // Persistence across reload with zero reconciliation drift
+        FileMetadataStore reloaded = new FileMetadataStore(tempDir, groups);
+        assertFalse(reloaded.lastReconciliationReport().hasChanges());
+        assertEquals(reportSha, reloaded.getEntryInfo(gid, "/dest/archived-src/nested/q1.txt").sha256());
+    }
+
+    @Test
+    void fileMetadataStoreSearchEntriesFiltersByQueryTypeAuthorAcrossGroups() throws Exception {
+        UserStore users = new UserStore(tempDir);
+        UserRecord alice = users.register("alice", "pass1234", "Alice Admin");
+        UserRecord bob = users.register("bob", "pass1234", "Bob Member");
+        GroupStore groups = new GroupStore(tempDir, users);
+        GroupRecord g1 = groups.createGroup(alice.userId(), "Alpha", "G1");
+        GroupRecord g2 = groups.createGroup(bob.userId(), "Beta", "G2");
+        FileMetadataStore fileStore = new FileMetadataStore(tempDir, groups);
+
+        fileStore.createDirectory(g1.groupId(), "/reports", false, "alice");
+        Path f1 = groups.groupDirectory(g1.groupId()).resolve("reports/q1-plan.pdf");
+        Files.writeString(f1, "pdf1", StandardCharsets.UTF_8);
+        String sha1 = FileMetadataStore.computeSha256Hex(f1);
+        fileStore.putEntry(new FileEntryRecord(
+                g1.groupId(), "/reports/q1-plan.pdf", false, 4L, sha1, "alice", 100L));
+
+        fileStore.createDirectory(g2.groupId(), "/notes", false, "bob");
+        Path f2 = groups.groupDirectory(g2.groupId()).resolve("notes/q1-notes.txt");
+        Files.writeString(f2, "txt2", StandardCharsets.UTF_8);
+        String sha2 = FileMetadataStore.computeSha256Hex(f2);
+        fileStore.putEntry(new FileEntryRecord(
+                g2.groupId(), "/notes/q1-notes.txt", false, 4L, sha2, "bob", 200L));
+
+        // Empty query rejected when no other filter is given
+        FileMetadataStore.FileStoreException emptySearch = assertThrows(
+                FileMetadataStore.FileStoreException.class,
+                () -> fileStore.searchEntries(List.of(g1, g2), "", "ALL", ""));
+        assertEquals("BAD_REQUEST", emptySearch.errorCode());
+
+        // Empty query allowed when type != ALL
+        List<FileMetadataStore.SearchMatch> allDirs =
+                fileStore.searchEntries(List.of(g1, g2), "", "DIR", "");
+        assertEquals(2, allDirs.size());
+        assertTrue(allDirs.stream().allMatch(m -> m.isDir() && m.sha256().isEmpty()));
+
+        // Empty query allowed when author is specified
+        List<FileMetadataStore.SearchMatch> bobEntries =
+                fileStore.searchEntries(List.of(g1, g2), "", "ALL", "BOB");
+        assertEquals(2, bobEntries.size());
+        assertTrue(bobEntries.stream().allMatch(m -> m.groupId() == g2.groupId()));
+
+        // Substring query on path across multiple groups
+        List<FileMetadataStore.SearchMatch> q1Files =
+                fileStore.searchEntries(List.of(g1, g2), "Q1-", "FILE", "");
+        assertEquals(2, q1Files.size());
+        assertEquals("Alpha", q1Files.get(0).groupName());
+        assertEquals(sha1, q1Files.get(0).sha256());
+        assertEquals("Beta", q1Files.get(1).groupName());
+        assertEquals(sha2, q1Files.get(1).sha256());
+
+        // Combined query + author + typeFilter
+        List<FileMetadataStore.SearchMatch> combined =
+                fileStore.searchEntries(List.of(g1), "reports", "FILE", "alice");
+        assertEquals(1, combined.size());
+        assertEquals("/reports/q1-plan.pdf", combined.get(0).path());
     }
 }
