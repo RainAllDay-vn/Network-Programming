@@ -518,12 +518,6 @@ The server checks transfer ownership and the next byte offset. Accepted chunks h
 \end{block}
 \end{frame}
 
-\begin{frame}{Upload evidence ties the three phases to one UUID}
-\small Bob runs \texttt{upload demo.txt /demo.txt}. Top: Bob's terminal. Bottom: the server's terminal.
-\terminalshot{transfer-upload.png}{5.2cm}
-\footnotesize The \texttt{transferId} from the INIT reply appears again in the \texttt{0x01} chunk (\texttt{offset=0}, \texttt{chunkLen=14}) and in FINISH. Both ends report the same SHA-256, and Alice receives \texttt{GROUP\_FILE\_ADDED}.
-\end{frame}
-
 \begin{frame}{The server stages an upload and publishes it in one step}
 \small
 \begingroup\footnotesize\renewcommand{\arraystretch}{1.38}%
@@ -558,12 +552,6 @@ An offset outside the file range returns \texttt{INVALID\_OFFSET}. If the group 
 \end{block}
 \end{frame}
 
-\begin{frame}{Download evidence shows the same bytes at both ends}
-\small Bob runs \texttt{download /demo.txt received.txt}, then \texttt{shasum}. Top: Bob. Bottom: server.
-\terminalshot{transfer-download.png}{5.0cm}
-\footnotesize The server's \texttt{0x01} TX and Bob's RX carry the same UUID and \texttt{offset=0}. The digest in the INIT reply, the client's \texttt{DOWNLOAD VERIFIED OK}, and \texttt{shasum} of both files are identical.
-\end{frame}
-
 \begin{frame}{The client verifies a download before giving it its final name}
 \small
 \begin{enumerate}
@@ -576,12 +564,6 @@ An offset outside the file range returns \texttt{INVALID\_OFFSET}. If the group 
 \begin{block}{Recovery from a stale \texttt{.part}}
 If the server answers \texttt{INVALID\_OFFSET}, or a resumed file fails the digest check, the client deletes the \texttt{.part} and downloads once more from offset 0.
 \end{block}
-\end{frame}
-
-\begin{frame}{Resume evidence: the second download starts where the first stopped}
-\small Bob stops a 160\,000-byte download with Ctrl-C, restarts the client, and repeats the command.
-\terminalshot{transfer-resume.png}{5.35cm}
-\footnotesize The \texttt{.part} holds 98\,304 bytes. The new request sends \texttt{"offset":98304}, the first chunk has \texttt{offset=98304}, and the client prints \texttt{resumedFrom=98304 chunks=2} with the full file's SHA-256.
 \end{frame}
 
 \begin{frame}{The group read lock keeps a file stable while it streams}
@@ -611,11 +593,6 @@ If the server answers \texttt{INVALID\_OFFSET}, or a resumed file fails the dige
 Other members can download the same file in parallel, since readers share the lock.
 \end{column}
 \end{columns}
-\end{frame}
-
-\begin{frame}{Lock evidence: Alice's delete is refused while Bob downloads}
-\terminalshot{transfer-lock.png}{5.75cm}
-\footnotesize \texttt{locks} shows \texttt{readers=1} while Bob's chunks stream. Alice's \texttt{r8} gets \texttt{LOCK\_CONFLICT}, and Bob's chunks continue to \texttt{offset=131072}. After the last chunk, Alice's \texttt{r9} succeeds and \texttt{locks} shows no lock held.
 \end{frame}
 
 \begin{frame}{What happens when a transfer stops halfway}
