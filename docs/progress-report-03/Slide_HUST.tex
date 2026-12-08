@@ -163,6 +163,35 @@ A decoded request with an unknown command gets \texttt{UNKNOWN\_COMMAND}. A fram
 Run \texttt{ping} and match \texttt{reqId} across client TX, server RX, server TX, and client RX.
 \end{frame}
 
+\begin{frame}{The decoder handles split and combined TCP writes}
+\small The Slice 0 runner exercises both cases on the same LTV reader.
+\begin{center}
+  % End the excerpt at the Test 3 result.
+  \includegraphics[width=\linewidth,trim=0 36.5bp 0 0,clip]{rehearsal/layer1-test2+3.png}
+\end{center}
+\begin{block}{Test 2. One frame across many writes}
+The runner sends the bytes one at a time. The server waits for a complete frame before processing the heartbeat. The excerpt shows the test result.
+\end{block}
+\begin{block}{Test 3. Two frames in one write}
+The server consumes one declared frame length at a time. The trace shows separate RX and TX pairs for \texttt{r-cat-1} and \texttt{r-cat-2} on \texttt{conn\#3}.
+\end{block}
+\end{frame}
+
+\begin{frame}{An oversized frame closes the affected connection}
+\small The receiver checks the LTV length before reading the payload.
+\begin{center}
+  % Show the complete Test 5 result line. The next line belongs to Test 6.
+  \includegraphics[width=\linewidth,trim=0 10.5bp 0 0,clip]{rehearsal/layer1-test5.png}
+\end{center}
+\begin{block}{Input}
+The runner declares a length of \texttt{1,048,577}, one byte above the maximum of \texttt{1,048,576}.
+\end{block}
+\begin{block}{Expected and observed result}
+The decoder rejects the length and the server closes the affected connection before command handling. The test checks that the connection closes.
+\end{block}
+\footnotesize Overall rehearsal result: \texttt{ALL 8 SLICE 0 TESTS PASSED}.
+\end{frame}
+
 \section{Accounts and group workspace}
 
 \begin{frame}{What the server checks before executing a command}
