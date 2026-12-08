@@ -22,11 +22,16 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
- * Interactive console TUI for the File Sharing Client.
+ * Interactive console TUI for the File Sharing Client (Protocol v2).
  *
  * <p>Synchronizes terminal rendering on {@link WireLogger#CONSOLE_LOCK} so mandatory
  * TX/RX wire traces and unsolicited push events print cleanly alongside prompts.
@@ -35,6 +40,7 @@ public final class ClientTui {
 
     private static final DateTimeFormatter TIME_FMT =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneId.systemDefault());
+    private static final int DEFAULT_SYNC_LIMIT = 100;
 
     private final ServerConnection connection;
     private final ClientState clientState;
@@ -43,6 +49,7 @@ public final class ClientTui {
     private final int defaultPort;
     private final BufferedReader reader;
     private final ExecutorService refreshExecutor;
+    private final ExecutorService downloadExecutor;
     private volatile boolean awaitingCommandPrompt = false;
 
     public ClientTui(ServerConnection connection, String defaultHost, int defaultPort) {
@@ -66,6 +73,11 @@ public final class ClientTui {
         this.reader = Objects.requireNonNull(reader, "reader");
         this.refreshExecutor = Executors.newSingleThreadExecutor(r -> {
             Thread t = new Thread(r, "client-cache-refresh");
+            t.setDaemon(true);
+            return t;
+        });
+        this.downloadExecutor = Executors.newCachedThreadPool(r -> {
+            Thread t = new Thread(r, "client-async-download");
             t.setDaemon(true);
             return t;
         });
@@ -107,28 +119,36 @@ public final class ClientTui {
                     case "2", "register" -> handleRegister(parts);
                     case "3", "login" -> handleLogin(parts);
                     case "4", "logout" -> handleLogout();
-                    case "5", "ping" -> handlePing();
-                    case "6", "unknown" -> handleUnknownCommand(parts);
+                    case "5", "passwd" -> handleChangePassword(parts);
+                    case "6", "ping" -> handlePing();
                     case "7", "disconnect" -> handleDisconnect();
                     case "8", "groups" -> handleGroupList(parts);
                     case "9", "gcreate" -> handleGroupCreate(parts);
-                    case "10", "gjoin" -> handleGroupJoinReq(parts);
-                    case "11", "gpending" -> handleGroupPending(parts);
-                    case "12", "greview" -> handleGroupReview(parts);
-                    case "13", "gmembers" -> handleGroupMembers(parts);
-                    case "14", "gleave" -> handleGroupLeave(parts);
-                    case "15", "use" -> handleUseGroup(parts);
-                    case "16", "ls" -> handleDirList(parts);
-                    case "17", "cd" -> handleChangeDir(parts);
-                    case "18", "mkdir" -> handleDirCreate(parts);
-                    case "19", "info" -> handleFileInfo(parts);
-                    case "20", "upload" -> handleUpload(parts);
-                    case "21", "download" -> handleDownload(parts);
-                    case "22", "frename" -> handleAdminRename(parts, false);
-                    case "23", "drename" -> handleAdminRename(parts, true);
-                    case "24", "fdelete" -> handleFileDelete(parts);
-                    case "25", "ddelete" -> handleDirDelete(parts);
-                    case "26", "events", "notif" -> handleEvents();
+                    case "10", "gupdate" -> handleGroupUpdate(parts);
+                    case "11", "gdelete" -> handleGroupDelete(parts);
+                    case "12", "gjoin" -> handleGroupJoinReq(parts);
+                    case "13", "myrequests" -> handleGroupJoinMine(parts);
+                    case "14", "jcancel" -> handleGroupJoinCancel(parts);
+                    case "15", "gpending" -> handleGroupPending(parts);
+                    case "16", "greview" -> handleGroupReview(parts);
+                    case "17", "gmembers" -> handleGroupMembers(parts);
+                    case "18", "gleave" -> handleGroupLeave(parts);
+                    case "19", "kick" -> handleGroupKick(parts);
+                    case "20", "transferadmin" -> handleGroupTransferAdmin(parts);
+                    case "21", "use" -> handleUseGroup(parts);
+                    case "22", "ls" -> handleDirList(parts);
+                    case "23", "cd" -> handleChangeDir(parts);
+                    case "24", "mkdir" -> handleDirCreate(parts);
+                    case "25", "info" -> handleEntryInfo(parts);
+                    case "26", "search" -> handleFileSearch(parts);
+                    case "27", "upload" -> handleUpload(parts);
+                    case "28", "download" -> handleDownload(parts);
+                    case "29", "dabort" -> handleDownloadAbort(parts);
+                    case "30", "rename" -> handleEntryRename(parts);
+                    case "31", "mv" -> handleEntryMove(parts);
+                    case "32", "del" -> handleEntryDelete(parts);
+                    case "33", "sync" -> handleSync(parts);
+                    case "34", "events", "notif" -> handleEvents();
                     case "help", "h", "?" -> printMenu();
                     case "0", "quit", "exit", "q" -> {
                         if (connection.isConnected()) {
@@ -143,93 +163,196 @@ public final class ClientTui {
         } finally {
             awaitingCommandPrompt = false;
             refreshExecutor.shutdownNow();
+            downloadExecutor.shutdownNow();
         }
     }
 
     private void handleServerEvent(Envelope env) {
-        JsonNode p = env.payload();
-        String eventName = env.event();
+        processIncomingEvent(env.eventId(), env.event(), env.payload(), false);
+    }
+
+    private void processIncomingEvent(Long eventId, String eventName, JsonNode p, boolean fromSync) {
+        if (eventName == null || eventName.isBlank()) {
+            return;
+        }
+        if (!clientState.markEventSeen(eventId)) {
+            return;
+        }
+        JsonNode payload = p != null ? p : JsonCodec.newObject();
+
         String formatted = switch (eventName) {
             case "JOIN_REQUESTED" -> String.format(
                     "[NOTIFICATION] New join request #%d for group #%d (%s) from %s: \"%s\"",
-                    p.path("joinRequestId").asLong(),
-                    p.path("groupId").asLong(),
-                    p.path("groupName").asText(),
-                    p.path("applicantUsername").asText(),
-                    p.path("message").asText(""));
+                    payload.path("joinRequestId").asLong(),
+                    payload.path("groupId").asLong(),
+                    payload.path("groupName").asText(),
+                    payload.path("applicantUsername").asText(),
+                    payload.path("message").asText(""));
+            case "JOIN_CANCELLED" -> String.format(
+                    "[NOTIFICATION] Join request #%d for group #%d (%s) was cancelled by %s.",
+                    payload.path("joinRequestId").asLong(),
+                    payload.path("groupId").asLong(),
+                    payload.path("groupName").asText(),
+                    payload.path("applicantUsername").asText());
             case "JOIN_ACCEPTED" -> {
                 clientState.invalidateGroupCache();
-                scheduleGroupCacheRefresh();
+                if (!fromSync) {
+                    scheduleGroupCacheRefresh();
+                }
                 yield String.format(
                         "[NOTIFICATION] Your join request #%d for group #%d (%s) was ACCEPTED!",
-                        p.path("joinRequestId").asLong(),
-                        p.path("groupId").asLong(),
-                        p.path("groupName").asText());
+                        payload.path("joinRequestId").asLong(),
+                        payload.path("groupId").asLong(),
+                        payload.path("groupName").asText());
             }
             case "JOIN_REJECTED" -> {
                 clientState.invalidateGroupCache();
                 yield String.format(
                         "[NOTIFICATION] Your join request #%d for group #%d (%s) was REJECTED.",
-                        p.path("joinRequestId").asLong(),
-                        p.path("groupId").asLong(),
-                        p.path("groupName").asText());
+                        payload.path("joinRequestId").asLong(),
+                        payload.path("groupId").asLong(),
+                        payload.path("groupName").asText());
+            }
+            case "GROUP_MEMBER_JOINED" -> String.format(
+                    "[NOTIFICATION] User %s joined group #%d (%s) (approved by %s).",
+                    payload.path("username").asText(),
+                    payload.path("groupId").asLong(),
+                    payload.path("groupName").asText(),
+                    payload.path("byUser").asText());
+            case "GROUP_MEMBER_LEFT" -> String.format(
+                    "[NOTIFICATION] User %s left group #%d (%s).",
+                    payload.path("username").asText(),
+                    payload.path("groupId").asLong(),
+                    payload.path("groupName").asText());
+            case "GROUP_MEMBER_REMOVED" -> {
+                long gid = payload.path("groupId").asLong();
+                long kickedUid = payload.path("userId").asLong(-1L);
+                if (Objects.equals(clientState.userId(), kickedUid)) {
+                    clientState.invalidateGroupCache();
+                    if (Objects.equals(clientState.activeGroupId(), gid)) {
+                        clientState.clearWorkspace();
+                    }
+                }
+                yield String.format(
+                        "[NOTIFICATION] User %s was removed from group #%d (%s) by %s.",
+                        payload.path("username").asText(),
+                        gid,
+                        payload.path("groupName").asText(),
+                        payload.path("byUser").asText());
+            }
+            case "GROUP_ADMIN_TRANSFERRED" -> {
+                clientState.invalidateGroupCache();
+                if (!fromSync) {
+                    scheduleGroupCacheRefresh();
+                }
+                yield String.format(
+                        "[NOTIFICATION] Group #%d (%s) admin transferred to %s (id=%d).",
+                        payload.path("groupId").asLong(),
+                        payload.path("groupName").asText(),
+                        payload.path("newAdminUsername").asText(),
+                        payload.path("newAdminUserId").asLong());
+            }
+            case "GROUP_UPDATED" -> {
+                clientState.invalidateGroupCache();
+                if (!fromSync) {
+                    scheduleGroupCacheRefresh();
+                }
+                yield String.format(
+                        "[NOTIFICATION] Group #%d updated to '%s' by %s.",
+                        payload.path("groupId").asLong(),
+                        payload.path("groupName").asText(),
+                        payload.path("byUser").asText());
+            }
+            case "GROUP_DELETED" -> {
+                long gid = payload.path("groupId").asLong();
+                clientState.applyGroupDelete(gid);
+                if (!fromSync) {
+                    scheduleGroupCacheRefresh();
+                }
+                yield String.format(
+                        "[NOTIFICATION] Group #%d (%s) was deleted by %s.",
+                        gid,
+                        payload.path("groupName").asText(),
+                        payload.path("byUser").asText());
             }
             case "GROUP_DIR_CREATED" -> {
-                long gid = p.path("groupId").asLong();
+                long gid = payload.path("groupId").asLong();
                 clientState.invalidateDirectoryCache(gid);
-                scheduleActiveDirectoryRefresh(gid);
+                if (!fromSync) {
+                    scheduleActiveDirectoryRefresh(gid);
+                }
                 yield String.format(
                         "[NOTIFICATION] Group #%d new folder '%s' created by %s.",
-                        gid, p.path("path").asText(), p.path("byUser").asText());
+                        gid, payload.path("path").asText(), payload.path("byUser").asText());
             }
             case "GROUP_FILE_ADDED" -> {
-                long gid = p.path("groupId").asLong();
+                long gid = payload.path("groupId").asLong();
                 clientState.invalidateDirectoryCache(gid);
-                scheduleActiveDirectoryRefresh(gid);
+                if (!fromSync) {
+                    scheduleActiveDirectoryRefresh(gid);
+                }
+                String verb = payload.path("overwritten").asBoolean(false) ? "overwrote" : "uploaded";
                 yield String.format(
-                        "[NOTIFICATION] Group #%d new file '%s' (%d bytes) uploaded by %s.",
-                        gid, p.path("path").asText(), p.path("size").asLong(), p.path("byUser").asText());
+                        "[NOTIFICATION] Group #%d file '%s' (%d bytes) %s by %s.",
+                        gid,
+                        payload.path("path").asText(),
+                        payload.path("size").asLong(),
+                        verb,
+                        payload.path("byUser").asText());
             }
-            case "GROUP_FILE_RENAMED" -> {
-                long gid = p.path("groupId").asLong();
-                clientState.invalidateDirectoryCache(gid);
-                scheduleActiveDirectoryRefresh(gid);
+            case "GROUP_ENTRY_RENAMED" -> {
+                long gid = payload.path("groupId").asLong();
+                String oldPath = payload.path("oldPath").asText();
+                String newPath = payload.path("newPath").asText();
+                clientState.applyEntryMove(gid, oldPath, newPath);
+                if (!fromSync) {
+                    scheduleActiveDirectoryRefresh(gid);
+                }
+                String kind = payload.path("isDir").asBoolean(false) ? "folder" : "file";
                 yield String.format(
-                        "[NOTIFICATION] Group #%d file renamed '%s' -> '%s' by %s.",
-                        gid, p.path("oldPath").asText(), p.path("newPath").asText(), p.path("byUser").asText());
+                        "[NOTIFICATION] Group #%d %s renamed '%s' -> '%s' by %s.",
+                        gid, kind, oldPath, newPath, payload.path("byUser").asText());
             }
-            case "GROUP_DIR_RENAMED" -> {
-                long gid = p.path("groupId").asLong();
-                String oldPath = p.path("oldPath").asText();
-                String newPath = p.path("newPath").asText();
-                clientState.applyDirRename(gid, oldPath, newPath);
-                scheduleActiveDirectoryRefresh(gid);
+            case "GROUP_ENTRY_MOVED" -> {
+                long gid = payload.path("groupId").asLong();
+                String oldPath = payload.path("oldPath").asText();
+                String newPath = payload.path("newPath").asText();
+                clientState.applyEntryMove(gid, oldPath, newPath);
+                if (!fromSync) {
+                    scheduleActiveDirectoryRefresh(gid);
+                }
+                String kind = payload.path("isDir").asBoolean(false) ? "folder" : "file";
                 yield String.format(
-                        "[NOTIFICATION] Group #%d folder renamed '%s' -> '%s' by %s.",
-                        gid, oldPath, newPath, p.path("byUser").asText());
+                        "[NOTIFICATION] Group #%d %s moved '%s' -> '%s' by %s.",
+                        gid, kind, oldPath, newPath, payload.path("byUser").asText());
             }
-            case "GROUP_FILE_DELETED" -> {
-                long gid = p.path("groupId").asLong();
-                clientState.invalidateDirectoryCache(gid);
-                scheduleActiveDirectoryRefresh(gid);
+            case "GROUP_ENTRY_DELETED" -> {
+                long gid = payload.path("groupId").asLong();
+                String delPath = payload.path("path").asText();
+                clientState.applyEntryDelete(gid, delPath);
+                if (!fromSync) {
+                    scheduleActiveDirectoryRefresh(gid);
+                }
+                String kind = payload.path("isDir").asBoolean(false) ? "folder" : "file";
                 yield String.format(
-                        "[NOTIFICATION] Group #%d file '%s' deleted by %s.",
-                        gid, p.path("path").asText(), p.path("byUser").asText());
+                        "[NOTIFICATION] Group #%d %s '%s' deleted by %s.",
+                        gid, kind, delPath, payload.path("byUser").asText());
             }
-            case "GROUP_DIR_DELETED" -> {
-                long gid = p.path("groupId").asLong();
-                String delPath = p.path("path").asText();
-                clientState.applyDirDelete(gid, delPath);
-                scheduleActiveDirectoryRefresh(gid);
-                yield String.format(
-                        "[NOTIFICATION] Group #%d folder '%s' deleted by %s.",
-                        gid, delPath, p.path("byUser").asText());
-            }
-            default -> "[EVENT <-] " + eventName + " payload=" + p;
+            case "TRANSFER_FAILED" -> String.format(
+                    "[NOTIFICATION] Transfer failed (%s id=%s): code=%s message=%s",
+                    payload.path("direction").asText("TRANSFER"),
+                    payload.path("transferId").asText(""),
+                    payload.path("code").asText("TRANSFER_FAILED"),
+                    payload.path("message").asText(""));
+            default -> "[EVENT <-] " + eventName + " payload=" + payload;
         };
 
         clientState.recordNotification(eventName, formatted);
-        printAsyncLine(formatted);
+        if (fromSync) {
+            printLine(formatted);
+        } else {
+            printAsyncLine(formatted);
+        }
     }
 
     private void scheduleGroupCacheRefresh() {
@@ -269,10 +392,10 @@ public final class ClientTui {
             try {
                 ObjectNode payload = JsonCodec.newObject();
                 payload.put("groupId", currentGroup);
-                payload.put("dirPath", targetDir);
+                payload.put("path", targetDir);
                 Envelope response = connection.sendRequest("DIR_LIST", payload);
                 if (response != null && response.isOk() && response.payload() != null) {
-                    String canonical = response.payload().path("dirPath").asText(targetDir);
+                    String canonical = response.payload().path("path").asText(targetDir);
                     cacheDirectoryFromPayload(currentGroup, canonical, response.payload().path("entries"));
                 } else if (response != null && response.error() != null
                         && "NOT_FOUND".equals(response.error().code())) {
@@ -323,7 +446,9 @@ public final class ClientTui {
 
         try {
             connection.connect(host, port);
-            printLine("[CLIENT] Connected to " + host + ":" + port);
+            clientState.setMaxUploadBytes(connection.maxUploadBytes());
+            printLine("[CLIENT] Connected to " + host + ":" + port
+                    + " (v2 negotiated, maxUploadBytes=" + connection.maxUploadBytes() + ")");
         } catch (IOException | IllegalArgumentException e) {
             printLine("[CLIENT ERROR] Connect failed: " + e.getMessage());
         }
@@ -402,6 +527,7 @@ public final class ClientTui {
             String respFullName = p.path("fullName").asText("");
             clientState.setUser(userId, respUser, respFullName);
             connection.setAuthenticated(true);
+            syncEvents(clientState.lastEventId(), DEFAULT_SYNC_LIMIT, false);
         }
     }
 
@@ -416,6 +542,32 @@ public final class ClientTui {
         }
     }
 
+    private void handleChangePassword(String[] parts) throws IOException {
+        if (!requireConnected()) {
+            return;
+        }
+        String oldPassword;
+        String newPassword;
+        if (parts.length >= 3) {
+            oldPassword = parts[1];
+            newPassword = parts[2];
+        } else {
+            oldPassword = promptInput("Current password: ");
+            if (oldPassword == null) {
+                return;
+            }
+            newPassword = promptInput("New password (min 4 chars): ");
+            if (newPassword == null) {
+                return;
+            }
+        }
+
+        ObjectNode payload = JsonCodec.newObject();
+        payload.put("oldPassword", oldPassword);
+        payload.put("newPassword", newPassword);
+        sendAndPrint("AUTH_CHANGE_PASSWORD", payload);
+    }
+
     private void handlePing() {
         if (!requireConnected()) {
             return;
@@ -423,14 +575,6 @@ public final class ClientTui {
         ObjectNode payload = JsonCodec.newObject();
         payload.put("timestamp", System.currentTimeMillis());
         sendAndPrint("HEARTBEAT_PING", payload);
-    }
-
-    private void handleUnknownCommand(String[] parts) {
-        if (!requireConnected()) {
-            return;
-        }
-        String cmdName = parts.length >= 2 ? parts[1] : "NOOP_TEST";
-        sendAndPrint(cmdName, JsonCodec.newObject());
     }
 
     private void handleDisconnect() {
@@ -465,9 +609,9 @@ public final class ClientTui {
                         System.out.printf(
                                 " %-5d %-22s %-10s %-16s %s%n",
                                 g.path("groupId").asLong(),
-                                g.path("name").asText(),
+                                g.path("groupName").asText(),
                                 g.path("role").asText(),
-                                g.path("adminName").asText(),
+                                g.path("adminUsername").asText(),
                                 g.path("description").asText(""));
                     }
                 }
@@ -505,6 +649,68 @@ public final class ClientTui {
         sendAndPrint("GROUP_CREATE", payload);
     }
 
+    private void handleGroupUpdate(String[] parts) throws IOException {
+        if (!requireConnected()) {
+            return;
+        }
+        long groupId = resolvePositiveId(parts, 1, "Group ID: ");
+        if (groupId < 0) {
+            return;
+        }
+        String groupName = null;
+        String description = null;
+        if (parts.length >= 3) {
+            groupName = parts[2];
+            if (parts.length >= 4) {
+                description = String.join(" ", Arrays.copyOfRange(parts, 3, parts.length));
+            }
+        } else {
+            String nameInput = promptInput("New group name (Enter to keep current): ");
+            if (nameInput == null) {
+                return;
+            }
+            if (!nameInput.isBlank()) {
+                groupName = nameInput.trim();
+            }
+            String descInput = promptInput("New description (Enter to keep current): ");
+            if (descInput == null) {
+                return;
+            }
+            if (!descInput.isBlank()) {
+                description = descInput.trim();
+            }
+        }
+
+        ObjectNode payload = JsonCodec.newObject();
+        payload.put("groupId", groupId);
+        if (groupName != null) {
+            payload.put("groupName", groupName.trim());
+        }
+        if (description != null) {
+            payload.put("description", description.trim());
+        }
+        Envelope resp = sendAndPrint("GROUP_UPDATE", payload);
+        if (resp != null && resp.isOk()) {
+            clientState.invalidateGroupCache();
+        }
+    }
+
+    private void handleGroupDelete(String[] parts) throws IOException {
+        if (!requireConnected()) {
+            return;
+        }
+        long groupId = resolvePositiveId(parts, 1, "Group ID to delete: ");
+        if (groupId < 0) {
+            return;
+        }
+        ObjectNode payload = JsonCodec.newObject();
+        payload.put("groupId", groupId);
+        Envelope resp = sendAndPrint("GROUP_DELETE", payload);
+        if (resp != null && resp.isOk()) {
+            clientState.applyGroupDelete(groupId);
+        }
+    }
+
     private void handleGroupJoinReq(String[] parts) throws IOException {
         if (!requireConnected()) {
             return;
@@ -531,6 +737,55 @@ public final class ClientTui {
         sendAndPrint("GROUP_JOIN_REQ", payload);
     }
 
+    private void handleGroupJoinMine(String[] parts) {
+        if (!requireConnected()) {
+            return;
+        }
+        ObjectNode payload = JsonCodec.newObject();
+        if (parts.length >= 2 && !parts[1].isBlank()) {
+            payload.put("status", parts[1].trim().toUpperCase());
+        }
+        Envelope response = sendAndPrint("GROUP_JOIN_MINE", payload);
+        if (response != null && response.isOk() && response.payload() != null) {
+            JsonNode requests = response.payload().path("requests");
+            synchronized (WireLogger.CONSOLE_LOCK) {
+                System.out.println("----------------------------------------------------------------------------");
+                System.out.println(" My Join Requests (" + requests.size() + ")");
+                System.out.println("----------------------------------------------------------------------------");
+                if (requests.isEmpty()) {
+                    System.out.println(" (none)");
+                } else {
+                    System.out.printf(" %-7s %-8s %-20s %-10s %s%n",
+                            "REQ_ID", "GROUP_ID", "GROUP_NAME", "STATUS", "MESSAGE");
+                    for (JsonNode r : requests) {
+                        System.out.printf(
+                                " %-7d %-8d %-20s %-10s %s%n",
+                                r.path("joinRequestId").asLong(),
+                                r.path("groupId").asLong(),
+                                r.path("groupName").asText(),
+                                r.path("status").asText(),
+                                r.path("message").asText(""));
+                    }
+                }
+                System.out.println("----------------------------------------------------------------------------");
+                System.out.flush();
+            }
+        }
+    }
+
+    private void handleGroupJoinCancel(String[] parts) throws IOException {
+        if (!requireConnected()) {
+            return;
+        }
+        long joinRequestId = resolvePositiveId(parts, 1, "Join request ID to cancel: ");
+        if (joinRequestId < 0) {
+            return;
+        }
+        ObjectNode payload = JsonCodec.newObject();
+        payload.put("joinRequestId", joinRequestId);
+        sendAndPrint("GROUP_JOIN_CANCEL", payload);
+    }
+
     private void handleGroupPending(String[] parts) throws IOException {
         if (!requireConnected()) {
             return;
@@ -542,24 +797,29 @@ public final class ClientTui {
 
         ObjectNode payload = JsonCodec.newObject();
         payload.put("groupId", groupId);
+        if (parts.length >= 3 && !parts[2].isBlank()) {
+            payload.put("status", parts[2].trim().toUpperCase());
+        }
         Envelope response = sendAndPrint("GROUP_JOIN_LIST", payload);
         if (response != null && response.isOk() && response.payload() != null) {
             JsonNode requests = response.payload().path("requests");
             synchronized (WireLogger.CONSOLE_LOCK) {
                 System.out.println("----------------------------------------------------------------------------");
-                System.out.println(" Pending Join Requests for Group #" + groupId + " (" + requests.size() + ")");
+                System.out.println(" Join Requests for Group #" + groupId + " (" + requests.size() + ")");
                 System.out.println("----------------------------------------------------------------------------");
                 if (requests.isEmpty()) {
-                    System.out.println(" (no pending requests)");
+                    System.out.println(" (no matching requests)");
                 } else {
-                    System.out.printf(" %-7s %-8s %-16s %-20s %s%n", "REQ_ID", "USER_ID", "USERNAME", "FULL_NAME", "MESSAGE");
+                    System.out.printf(" %-7s %-8s %-14s %-18s %-10s %s%n",
+                            "REQ_ID", "USER_ID", "USERNAME", "FULL_NAME", "STATUS", "MESSAGE");
                     for (JsonNode r : requests) {
                         System.out.printf(
-                                " %-7d %-8d %-16s %-20s %s%n",
+                                " %-7d %-8d %-14s %-18s %-10s %s%n",
                                 r.path("joinRequestId").asLong(),
                                 r.path("userId").asLong(),
                                 r.path("username").asText(),
                                 r.path("fullName").asText(),
+                                r.path("status").asText(),
                                 r.path("message").asText(""));
                     }
                 }
@@ -643,6 +903,45 @@ public final class ClientTui {
         }
     }
 
+    private void handleGroupKick(String[] parts) throws IOException {
+        if (!requireConnected()) {
+            return;
+        }
+        long groupId = resolvePositiveId(parts, 1, "Group ID: ");
+        if (groupId < 0) {
+            return;
+        }
+        long targetUserId = resolvePositiveId(parts, 2, "Target User ID to kick: ");
+        if (targetUserId < 0) {
+            return;
+        }
+        ObjectNode payload = JsonCodec.newObject();
+        payload.put("groupId", groupId);
+        payload.put("targetUserId", targetUserId);
+        sendAndPrint("GROUP_KICK", payload);
+    }
+
+    private void handleGroupTransferAdmin(String[] parts) throws IOException {
+        if (!requireConnected()) {
+            return;
+        }
+        long groupId = resolvePositiveId(parts, 1, "Group ID: ");
+        if (groupId < 0) {
+            return;
+        }
+        long targetUserId = resolvePositiveId(parts, 2, "Target Member User ID: ");
+        if (targetUserId < 0) {
+            return;
+        }
+        ObjectNode payload = JsonCodec.newObject();
+        payload.put("groupId", groupId);
+        payload.put("targetUserId", targetUserId);
+        Envelope resp = sendAndPrint("GROUP_TRANSFER_ADMIN", payload);
+        if (resp != null && resp.isOk()) {
+            clientState.invalidateGroupCache();
+        }
+    }
+
     private void handleUseGroup(String[] parts) throws IOException {
         if (!requireConnected()) {
             return;
@@ -683,7 +982,7 @@ public final class ClientTui {
         String targetPath = resolveClientPath(rawTarget.trim(), true);
         Envelope response = listDirectoryAndPrint(clientState.activeGroupId(), targetPath);
         if (response != null && response.isOk() && response.payload() != null) {
-            clientState.setCurrentDirPath(response.payload().path("dirPath").asText(targetPath));
+            clientState.setCurrentDirPath(response.payload().path("path").asText(targetPath));
         }
     }
 
@@ -691,28 +990,50 @@ public final class ClientTui {
         if (!requireActiveGroup()) {
             return;
         }
-        String dirName;
-        String parentPath = clientState.currentDirPath();
-        if (parts.length >= 2) {
-            dirName = parts[1];
-            if (parts.length >= 3) {
-                parentPath = resolveClientPath(parts[2], false);
+        boolean createParents = false;
+        List<String> positional = new ArrayList<>();
+        for (int i = 1; i < parts.length; i++) {
+            String tok = parts[i];
+            if ("--parents".equals(tok) || "-p".equals(tok)) {
+                createParents = true;
+            } else {
+                positional.add(tok);
             }
-        } else {
-            dirName = promptInput("New folder name: ");
-            if (dirName == null) {
+        }
+
+        final String resolvedPath;
+        if (positional.isEmpty()) {
+            String rawPath = promptInput("New folder path (relative or /absolute): ");
+            if (rawPath == null || rawPath.isBlank()) {
                 return;
             }
+            String parentsInput = promptInput("Create missing parents? [y/N]: ");
+            if (parentsInput == null) {
+                return;
+            }
+            createParents = isAffirmative(parentsInput);
+            resolvedPath = resolveClientPath(rawPath.trim(), false);
+        } else if (positional.size() >= 2
+                && ("true".equalsIgnoreCase(positional.get(1)) || "false".equalsIgnoreCase(positional.get(1)))) {
+            createParents = Boolean.parseBoolean(positional.get(1));
+            resolvedPath = resolveClientPath(positional.get(0), false);
+        } else if (positional.size() >= 2 && positional.get(1).startsWith("/")) {
+            String base = positional.get(1).endsWith("/") ? positional.get(1) : positional.get(1) + "/";
+            resolvedPath = resolveClientPath(base + positional.get(0), false);
+        } else {
+            resolvedPath = resolveClientPath(positional.get(0), false);
         }
 
         ObjectNode payload = JsonCodec.newObject();
         payload.put("groupId", clientState.activeGroupId());
-        payload.put("parentPath", parentPath);
-        payload.put("dirName", dirName.trim());
+        payload.put("path", resolvedPath);
+        if (createParents) {
+            payload.put("createParents", true);
+        }
         sendAndPrint("DIR_CREATE", payload);
     }
 
-    private void handleFileInfo(String[] parts) throws IOException {
+    private void handleEntryInfo(String[] parts) throws IOException {
         if (!requireActiveGroup()) {
             return;
         }
@@ -720,7 +1041,7 @@ public final class ClientTui {
         if (parts.length >= 2) {
             rawPath = parts[1];
         } else {
-            rawPath = promptInput("File path: ");
+            rawPath = promptInput("Entry path: ");
             if (rawPath == null) {
                 return;
             }
@@ -728,19 +1049,146 @@ public final class ClientTui {
         String resolvedPath = resolveClientPath(rawPath.trim(), false);
         ObjectNode payload = JsonCodec.newObject();
         payload.put("groupId", clientState.activeGroupId());
-        payload.put("filePath", resolvedPath);
+        payload.put("path", resolvedPath);
 
-        Envelope response = sendAndPrint("FILE_INFO", payload);
+        Envelope response = sendAndPrint("ENTRY_INFO", payload);
         if (response != null && response.isOk() && response.payload() != null) {
             JsonNode p = response.payload();
+            boolean isDir = p.path("isDir").asBoolean();
             synchronized (WireLogger.CONSOLE_LOCK) {
                 System.out.println("----------------------------------------------------------------------------");
-                System.out.println(" File Info: " + p.path("path").asText());
+                System.out.println(" Entry Info: " + p.path("path").asText());
+                System.out.println("   Type     : " + (isDir ? "DIR" : "FILE"));
                 System.out.println("   Size     : " + p.path("size").asLong() + " bytes");
-                System.out.println("   SHA-256  : " + p.path("sha256").asText());
+                System.out.println("   SHA-256  : " + p.path("sha256").asText(""));
                 System.out.println("   Author   : " + p.path("author").asText());
                 System.out.println("   Modified : "
-                        + TIME_FMT.format(Instant.ofEpochMilli(p.path("timestamp").asLong())));
+                        + TIME_FMT.format(Instant.ofEpochMilli(p.path("modifiedAt").asLong())));
+                System.out.println("----------------------------------------------------------------------------");
+                System.out.flush();
+            }
+        }
+    }
+
+    private void handleFileSearch(String[] parts) throws IOException {
+        if (!requireConnected()) {
+            return;
+        }
+        String query = null;
+        Long groupId = null;
+        String type = null;
+        String author = null;
+
+        if (parts.length == 1) {
+            String q = promptInput("Search query (Enter to omit): ");
+            if (q == null) {
+                return;
+            }
+            if (!q.isBlank()) {
+                query = q.trim();
+            }
+            String gidStr = promptInput("Group ID (Enter for all my groups): ");
+            if (gidStr == null) {
+                return;
+            }
+            if (!gidStr.isBlank()) {
+                try {
+                    groupId = Long.parseLong(gidStr.trim());
+                } catch (NumberFormatException e) {
+                    printLine("[CLIENT ERROR] Invalid groupId: " + gidStr);
+                    return;
+                }
+            }
+            String t = promptInput("Type [ALL|FILE|DIR, default ALL]: ");
+            if (t == null) {
+                return;
+            }
+            if (!t.isBlank()) {
+                type = t.trim().toUpperCase();
+            }
+            String a = promptInput("Author username (Enter to omit): ");
+            if (a == null) {
+                return;
+            }
+            if (!a.isBlank()) {
+                author = a.trim();
+            }
+        } else {
+            List<String> positional = new ArrayList<>();
+            for (int i = 1; i < parts.length; i++) {
+                String tok = parts[i];
+                if ("--group".equals(tok) && i + 1 < parts.length) {
+                    try {
+                        groupId = Long.parseLong(parts[++i]);
+                    } catch (NumberFormatException e) {
+                        printLine("[CLIENT ERROR] Invalid groupId: " + parts[i]);
+                        return;
+                    }
+                } else if ("--type".equals(tok) && i + 1 < parts.length) {
+                    type = parts[++i].toUpperCase();
+                } else if ("--author".equals(tok) && i + 1 < parts.length) {
+                    author = parts[++i];
+                } else {
+                    positional.add(tok);
+                }
+            }
+            if (!positional.isEmpty() && !"*".equals(positional.get(0)) && !"-".equals(positional.get(0))) {
+                query = positional.get(0);
+            }
+            if (positional.size() >= 2 && groupId == null) {
+                try {
+                    groupId = Long.parseLong(positional.get(1));
+                } catch (NumberFormatException e) {
+                    printLine("[CLIENT ERROR] Invalid groupId: " + positional.get(1));
+                    return;
+                }
+            }
+            if (positional.size() >= 3 && type == null) {
+                type = positional.get(2).toUpperCase();
+            }
+            if (positional.size() >= 4 && author == null) {
+                author = positional.get(3);
+            }
+        }
+
+        ObjectNode payload = JsonCodec.newObject();
+        if (groupId != null) {
+            payload.put("groupId", groupId);
+        }
+        if (query != null) {
+            payload.put("query", query);
+        }
+        if (type != null) {
+            payload.put("type", type);
+        }
+        if (author != null) {
+            payload.put("author", author);
+        }
+
+        Envelope response = sendAndPrint("FILE_SEARCH", payload);
+        if (response != null && response.isOk() && response.payload() != null) {
+            JsonNode matches = response.payload().path("matches");
+            synchronized (WireLogger.CONSOLE_LOCK) {
+                System.out.println("----------------------------------------------------------------------------");
+                System.out.println(" Search Matches (" + matches.size() + ")");
+                System.out.println("----------------------------------------------------------------------------");
+                if (matches.isEmpty()) {
+                    System.out.println(" (no matches)");
+                } else {
+                    System.out.printf(" %-5s %-16s %-6s %-10s %-12s %s%n",
+                            "GID", "GROUP", "TYPE", "SIZE", "AUTHOR", "PATH");
+                    for (JsonNode m : matches) {
+                        boolean isDir = m.path("isDir").asBoolean();
+                        System.out.printf(
+                                " %-5d %-16s %-6s %-10s %-12s %s%n",
+                                m.path("groupId").asLong(),
+                                m.path("groupName").asText(),
+                                isDir ? "[DIR]" : "[FILE]",
+                                isDir ? "-" : Long.toString(m.path("size").asLong()),
+                                m.path("author").asText(),
+                                m.path("path").asText());
+                    }
+                }
                 System.out.println("----------------------------------------------------------------------------");
                 System.out.flush();
             }
@@ -751,11 +1199,22 @@ public final class ClientTui {
         if (!requireActiveGroup()) {
             return;
         }
+        boolean overwrite = false;
+        List<String> positional = new ArrayList<>();
+        for (int i = 1; i < parts.length; i++) {
+            String tok = parts[i];
+            if ("--overwrite".equals(tok) || "-f".equals(tok)) {
+                overwrite = true;
+            } else {
+                positional.add(tok);
+            }
+        }
+
         String rawLocal;
         String rawRemote;
-        if (parts.length >= 2) {
-            rawLocal = parts[1];
-            rawRemote = parts.length >= 3 ? parts[2] : "";
+        if (!positional.isEmpty()) {
+            rawLocal = positional.get(0);
+            rawRemote = positional.size() >= 2 ? positional.get(1) : "";
         } else {
             rawLocal = promptInput("Local file path: ");
             if (rawLocal == null || rawLocal.isBlank()) {
@@ -765,6 +1224,11 @@ public final class ClientTui {
             if (rawRemote == null) {
                 return;
             }
+            String ovInput = promptInput("Overwrite existing file if Admin? [y/N]: ");
+            if (ovInput == null) {
+                return;
+            }
+            overwrite = isAffirmative(ovInput);
         }
 
         Path localPath = Path.of(rawLocal.trim()).toAbsolutePath().normalize();
@@ -779,6 +1243,7 @@ public final class ClientTui {
                     clientState.activeGroupId(),
                     localPath,
                     remotePath,
+                    overwrite,
                     (sent, total) -> {
                         int pct = total <= 0 ? 100 : (int) ((sent * 100L) / total);
                         int bucket = pct / 25;
@@ -791,8 +1256,13 @@ public final class ClientTui {
                     });
             if (res.ok()) {
                 printLine(String.format(
-                        "[CLIENT] UPLOAD OK (%.2f ms) path=%s size=%d chunks=%d sha256=%s",
-                        res.elapsedMs(), res.remotePath(), res.size(), res.chunksSent(), res.sha256()));
+                        "[CLIENT] UPLOAD OK (%.2f ms) path=%s size=%d chunks=%d overwritten=%s sha256=%s",
+                        res.elapsedMs(),
+                        res.remotePath(),
+                        res.size(),
+                        res.chunksSent(),
+                        res.overwritten(),
+                        res.sha256()));
             } else {
                 printLine(String.format(
                         "[CLIENT] UPLOAD ERROR (%.2f ms) code=%s message=%s",
@@ -807,11 +1277,22 @@ public final class ClientTui {
         if (!requireActiveGroup()) {
             return;
         }
+        boolean async = false;
+        List<String> positional = new ArrayList<>();
+        for (int i = 1; i < parts.length; i++) {
+            String tok = parts[i];
+            if ("--async".equals(tok)) {
+                async = true;
+            } else {
+                positional.add(tok);
+            }
+        }
+
         String rawRemote;
         String rawLocal;
-        if (parts.length >= 2) {
-            rawRemote = parts[1];
-            rawLocal = parts.length >= 3 ? parts[2] : "";
+        if (!positional.isEmpty()) {
+            rawRemote = positional.get(0);
+            rawLocal = positional.size() >= 2 ? positional.get(1) : "";
         } else {
             rawRemote = promptInput("Remote file path in group: ");
             if (rawRemote == null || rawRemote.isBlank()) {
@@ -838,11 +1319,80 @@ public final class ClientTui {
             printLine("[RESUME] Found partial file (" + Files.size(partPath) + " bytes), resuming download...");
         }
 
+        long groupId = clientState.activeGroupId();
+        if (!async) {
+            runBlockingDownload(groupId, remotePath, localDest);
+            return;
+        }
+
+        if (Files.exists(localDest)) {
+            printLine("[CLIENT ERROR] Download failed: Local destination file already exists: " + localDest);
+            return;
+        }
+        if (downloadExecutor.isShutdown()) {
+            printLine("[CLIENT ERROR] Download executor is shut down.");
+            return;
+        }
+
+        CompletableFuture<UUID> startedTransferId = new CompletableFuture<>();
+        Path finalDest = localDest;
+        downloadExecutor.execute(() -> {
+            final int[] lastMilestone = {-1};
+            try {
+                TransferManager.DownloadResult res = transferManager.downloadFile(
+                        connection,
+                        groupId,
+                        remotePath,
+                        finalDest,
+                        true,
+                        (received, total) -> {
+                            int pct = total <= 0 ? 100 : (int) ((received * 100L) / total);
+                            int bucket = pct / 25;
+                            if (bucket > lastMilestone[0]) {
+                                lastMilestone[0] = bucket;
+                                printAsyncLine(String.format(
+                                        "[DOWNLOAD] %s %d%% (%d/%d bytes)",
+                                        renderProgressBar(pct), pct, received, total));
+                            }
+                        },
+                        startedTransferId::complete);
+                if (!startedTransferId.isDone()) {
+                    startedTransferId.complete(null);
+                    printLine(formatDownloadResult(res));
+                } else {
+                    printAsyncLine(formatDownloadResult(res));
+                }
+            } catch (IOException e) {
+                if (!startedTransferId.isDone()) {
+                    startedTransferId.completeExceptionally(e);
+                } else {
+                    printAsyncLine("[CLIENT ERROR] Async download failed: " + e.getMessage());
+                }
+            }
+        });
+
+        try {
+            UUID tid = startedTransferId.get(10, TimeUnit.SECONDS);
+            if (tid != null) {
+                printLine("[CLIENT] Async download started transferId=" + tid
+                        + " path=" + remotePath + " dest=" + finalDest);
+            }
+        } catch (TimeoutException e) {
+            printLine("[CLIENT ERROR] Timed out waiting for FILE_DOWNLOAD_INIT.");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            printLine("[CLIENT ERROR] Interrupted waiting for FILE_DOWNLOAD_INIT.");
+        } catch (ExecutionException e) {
+            printLine("[CLIENT ERROR] Download failed: " + e.getCause().getMessage());
+        }
+    }
+
+    private void runBlockingDownload(long groupId, String remotePath, Path localDest) {
         final int[] lastMilestone = {-1};
         try {
             TransferManager.DownloadResult res = transferManager.downloadFile(
                     connection,
-                    clientState.activeGroupId(),
+                    groupId,
                     remotePath,
                     localDest,
                     true,
@@ -856,99 +1406,161 @@ public final class ClientTui {
                                     renderProgressBar(pct), pct, received, total));
                         }
                     });
-            if (res.ok()) {
-                printLine(String.format(
-                        "[CLIENT] DOWNLOAD VERIFIED OK (%.2f ms) saved=%s size=%d resumedFrom=%d chunks=%d sha256=%s",
-                        res.elapsedMs(),
-                        res.localFile(),
-                        res.size(),
-                        res.resumedFromOffset(),
-                        res.chunksReceived(),
-                        res.sha256()));
-            } else {
-                printLine(String.format(
-                        "[CLIENT] DOWNLOAD ERROR (%.2f ms) code=%s message=%s",
-                        res.elapsedMs(), res.errorCode(), res.errorMessage()));
-            }
+            printLine(formatDownloadResult(res));
         } catch (IOException e) {
             printLine("[CLIENT ERROR] Download failed: " + e.getMessage());
         }
     }
 
-    private void handleAdminRename(String[] parts, boolean isDir) throws IOException {
+    private static String formatDownloadResult(TransferManager.DownloadResult res) {
+        if (res.ok()) {
+            return String.format(
+                    "[CLIENT] DOWNLOAD VERIFIED OK (%.2f ms) saved=%s size=%d resumedFrom=%d chunks=%d sha256=%s",
+                    res.elapsedMs(),
+                    res.localFile(),
+                    res.size(),
+                    res.resumedFromOffset(),
+                    res.chunksReceived(),
+                    res.sha256());
+        }
+        return String.format(
+                "[CLIENT] DOWNLOAD ERROR (%.2f ms) code=%s message=%s",
+                res.elapsedMs(), res.errorCode(), res.errorMessage());
+    }
+
+    private void handleDownloadAbort(String[] parts) throws IOException {
+        if (!requireConnected()) {
+            return;
+        }
+        String rawId;
+        if (parts.length >= 2) {
+            rawId = parts[1];
+        } else {
+            rawId = promptInput("Transfer UUID to abort: ");
+            if (rawId == null || rawId.isBlank()) {
+                return;
+            }
+        }
+        final UUID transferId;
+        try {
+            transferId = UUID.fromString(rawId.trim());
+        } catch (IllegalArgumentException e) {
+            printLine("[CLIENT ERROR] Invalid transferId UUID: " + rawId);
+            return;
+        }
+        try {
+            long startNanos = System.nanoTime();
+            Envelope resp = transferManager.abortDownload(connection, transferId);
+            double rttMs = (System.nanoTime() - startNanos) / 1_000_000.0;
+            printResponseSummary("FILE_DOWNLOAD_ABORT", resp, rttMs);
+        } catch (IOException e) {
+            printLine("[CLIENT ERROR] FILE_DOWNLOAD_ABORT failed: " + e.getMessage());
+        }
+    }
+
+    private void handleEntryRename(String[] parts) throws IOException {
         if (!requireActiveGroup()) {
             return;
         }
-        String label = isDir ? "folder" : "file";
         String rawPath;
         String newName;
+        String expectedType = "ANY";
         if (parts.length >= 3) {
             rawPath = parts[1];
             newName = parts[2];
+            if (parts.length >= 4) {
+                expectedType = parts[3].trim().toUpperCase();
+            }
         } else {
-            rawPath = promptInput("Target " + label + " path: ");
+            rawPath = promptInput("Target entry path: ");
             if (rawPath == null || rawPath.isBlank()) {
                 return;
             }
-            newName = promptInput("New " + label + " name: ");
+            newName = promptInput("New entry name: ");
             if (newName == null || newName.isBlank()) {
                 return;
             }
         }
 
         String resolved = resolveClientPath(rawPath.trim(), false);
-        String cmd = isDir ? "DIR_RENAME" : "FILE_RENAME";
         ObjectNode payload = JsonCodec.newObject();
         payload.put("groupId", clientState.activeGroupId());
-        payload.put(isDir ? "path" : "filePath", resolved);
+        payload.put("path", resolved);
         payload.put("newName", newName.trim());
+        if (!"ANY".equals(expectedType)) {
+            payload.put("expectedType", expectedType);
+        }
 
-        Envelope resp = sendAndPrint(cmd, payload);
-        if (isDir && resp != null && resp.isOk() && resp.payload() != null) {
+        Envelope resp = sendAndPrint("ENTRY_RENAME", payload);
+        if (resp != null && resp.isOk() && resp.payload() != null) {
             String oldPath = resp.payload().path("oldPath").asText("");
             String updatedPath = resp.payload().path("newPath").asText("");
-            clientState.applyDirRename(clientState.activeGroupId(), oldPath, updatedPath);
-        } else if (resp != null && resp.isOk()) {
-            clientState.invalidateDirectoryCache(clientState.activeGroupId());
+            clientState.applyEntryMove(clientState.activeGroupId(), oldPath, updatedPath);
         }
     }
 
-    private void handleFileDelete(String[] parts) throws IOException {
+    private void handleEntryMove(String[] parts) throws IOException {
         if (!requireActiveGroup()) {
             return;
         }
         String rawPath;
-        if (parts.length >= 2) {
+        String rawDestPath;
+        if (parts.length >= 3) {
             rawPath = parts[1];
+            rawDestPath = parts[2];
         } else {
-            rawPath = promptInput("File path to delete: ");
+            rawPath = promptInput("Source entry path: ");
             if (rawPath == null || rawPath.isBlank()) {
                 return;
             }
+            rawDestPath = promptInput("Destination full path: ");
+            if (rawDestPath == null || rawDestPath.isBlank()) {
+                return;
+            }
         }
+
+        String resolvedSrc = resolveClientPath(rawPath.trim(), false);
+        String resolvedDest = resolveClientPath(rawDestPath.trim(), false);
         ObjectNode payload = JsonCodec.newObject();
         payload.put("groupId", clientState.activeGroupId());
-        payload.put("filePath", resolveClientPath(rawPath.trim(), false));
-        sendAndPrint("FILE_DELETE", payload);
+        payload.put("path", resolvedSrc);
+        payload.put("destPath", resolvedDest);
+
+        Envelope resp = sendAndPrint("ENTRY_MOVE", payload);
+        if (resp != null && resp.isOk() && resp.payload() != null) {
+            String oldPath = resp.payload().path("oldPath").asText(resolvedSrc);
+            String newPath = resp.payload().path("newPath").asText(resolvedDest);
+            clientState.applyEntryMove(clientState.activeGroupId(), oldPath, newPath);
+        }
     }
 
-    private void handleDirDelete(String[] parts) throws IOException {
+    private void handleEntryDelete(String[] parts) throws IOException {
         if (!requireActiveGroup()) {
             return;
         }
-        String rawPath;
         boolean recursive = false;
-        if (parts.length >= 2) {
-            rawPath = parts[1];
-            if (parts.length >= 3) {
-                recursive = Boolean.parseBoolean(parts[2]);
+        List<String> positional = new ArrayList<>();
+        for (int i = 1; i < parts.length; i++) {
+            String tok = parts[i];
+            if ("--recursive".equals(tok) || "-r".equals(tok)) {
+                recursive = true;
+            } else {
+                positional.add(tok);
+            }
+        }
+
+        String rawPath;
+        if (!positional.isEmpty()) {
+            rawPath = positional.get(0);
+            if (positional.size() >= 2) {
+                recursive = Boolean.parseBoolean(positional.get(1));
             }
         } else {
-            rawPath = promptInput("Folder path to delete: ");
+            rawPath = promptInput("Entry path to delete: ");
             if (rawPath == null || rawPath.isBlank()) {
                 return;
             }
-            String recInput = promptInput("Recursive delete? [true/false, default false]: ");
+            String recInput = promptInput("Recursive delete (for non-empty dirs)? [true/false, default false]: ");
             if (recInput == null) {
                 return;
             }
@@ -963,9 +1575,80 @@ public final class ClientTui {
         payload.put("path", resolved);
         payload.put("recursive", recursive);
 
-        Envelope resp = sendAndPrint("DIR_DELETE", payload);
+        Envelope resp = sendAndPrint("ENTRY_DELETE", payload);
         if (resp != null && resp.isOk()) {
-            clientState.applyDirDelete(clientState.activeGroupId(), resolved);
+            clientState.applyEntryDelete(clientState.activeGroupId(), resolved);
+        }
+    }
+
+    private void handleSync(String[] parts) {
+        if (!requireConnected()) {
+            return;
+        }
+        long afterEventId = clientState.lastEventId();
+        int limit = DEFAULT_SYNC_LIMIT;
+        if (parts.length >= 2) {
+            try {
+                afterEventId = Long.parseLong(parts[1]);
+                if (afterEventId < 0L) {
+                    printLine("[CLIENT ERROR] afterEventId must be >= 0.");
+                    return;
+                }
+            } catch (NumberFormatException e) {
+                printLine("[CLIENT ERROR] Invalid afterEventId: " + parts[1]);
+                return;
+            }
+        }
+        if (parts.length >= 3) {
+            limit = parsePositiveIntOrInvalid(parts[2], "limit", 500);
+            if (limit < 0) {
+                return;
+            }
+        }
+        syncEvents(afterEventId, limit, true);
+    }
+
+    private void syncEvents(long afterEventId, int limit, boolean printHeader) {
+        long cursor = afterEventId;
+        int totalApplied = 0;
+
+        while (true) {
+            ObjectNode payload = JsonCodec.newObject();
+            payload.put("afterEventId", cursor);
+            payload.put("limit", limit);
+
+            Envelope response = printHeader
+                    ? sendAndPrint("EVENT_SYNC", payload)
+                    : sendSilent("EVENT_SYNC", payload);
+            if (response == null || !response.isOk() || response.payload() == null) {
+                return;
+            }
+
+            JsonNode respPayload = response.payload();
+            JsonNode events = respPayload.path("events");
+            if (events.isArray()) {
+                for (JsonNode ev : events) {
+                    long evId = ev.path("eventId").asLong(0L);
+                    String evName = ev.path("event").asText("");
+                    JsonNode evPayload = ev.path("payload");
+                    processIncomingEvent(evId > 0L ? evId : null, evName, evPayload, true);
+                    totalApplied++;
+                }
+            }
+
+            long latestEventId = respPayload.path("latestEventId").asLong(cursor);
+            clientState.advanceSyncWatermark(latestEventId);
+
+            boolean hasMore = respPayload.path("hasMore").asBoolean(false);
+            if (!hasMore || latestEventId <= cursor) {
+                break;
+            }
+            cursor = latestEventId;
+        }
+
+        if (totalApplied > 0 || printHeader) {
+            printLine("[CLIENT] EVENT_SYNC complete (synced=" + totalApplied
+                    + ", lastEventId=" + clientState.lastEventId() + ")");
         }
     }
 
@@ -979,8 +1662,9 @@ public final class ClientTui {
 
         synchronized (WireLogger.CONSOLE_LOCK) {
             System.out.println("----------------------------------------------------------------------------");
-            System.out.println(" Recent Notifications (" + notes.size() + ") | Cached Groups="
-                    + groups.size()
+            System.out.println(" Recent Notifications (" + notes.size() + ") | lastEventId="
+                    + clientState.lastEventId()
+                    + " | Cached Groups=" + groups.size()
                     + (activeGid != null
                     ? " | Active Dir Cache (" + clientState.currentDirPath() + ")="
                     + (cachedDir == null ? "stale" : cachedDir.size() + " items")
@@ -1007,10 +1691,10 @@ public final class ClientTui {
         for (JsonNode g : groups) {
             list.add(new ClientState.CachedGroup(
                     g.path("groupId").asLong(),
-                    g.path("name").asText(),
+                    g.path("groupName").asText(),
                     g.path("description").asText(""),
                     g.path("role").asText(""),
-                    g.path("adminName").asText("")));
+                    g.path("adminUsername").asText("")));
         }
         clientState.updateCachedGroups(list);
     }
@@ -1025,7 +1709,7 @@ public final class ClientTui {
                     e.path("name").asText(),
                     e.path("isDir").asBoolean(),
                     e.path("size").asLong(),
-                    e.path("modified").asLong(),
+                    e.path("modifiedAt").asLong(),
                     e.path("author").asText("")));
         }
         clientState.updateCachedDirectory(groupId, dirPath, list);
@@ -1039,12 +1723,12 @@ public final class ClientTui {
     private Envelope listDirectoryAndPrint(long groupId, String dirPath) {
         ObjectNode payload = JsonCodec.newObject();
         payload.put("groupId", groupId);
-        payload.put("dirPath", dirPath);
+        payload.put("path", dirPath);
 
         Envelope response = sendAndPrint("DIR_LIST", payload);
         if (response != null && response.isOk() && response.payload() != null) {
             JsonNode entries = response.payload().path("entries");
-            String canonicalDir = response.payload().path("dirPath").asText(dirPath);
+            String canonicalDir = response.payload().path("path").asText(dirPath);
             cacheDirectoryFromPayload(groupId, canonicalDir, entries);
             synchronized (WireLogger.CONSOLE_LOCK) {
                 System.out.println("----------------------------------------------------------------------------");
@@ -1058,7 +1742,7 @@ public final class ClientTui {
                         boolean isDir = e.path("isDir").asBoolean();
                         String type = isDir ? "[DIR]" : "[FILE]";
                         String sizeStr = isDir ? "-" : Long.toString(e.path("size").asLong());
-                        String mod = TIME_FMT.format(Instant.ofEpochMilli(e.path("modified").asLong()));
+                        String mod = TIME_FMT.format(Instant.ofEpochMilli(e.path("modifiedAt").asLong()));
                         System.out.printf(
                                 " %-6s %-12s %-14s %-17s %s%n",
                                 type,
@@ -1080,7 +1764,7 @@ public final class ClientTui {
             return false;
         }
         if (clientState.activeGroupId() == null) {
-            printLine("[CLIENT] No active group selected. Run '15' or 'use <groupId>' first.");
+            printLine("[CLIENT] No active group selected. Run '21' or 'use <groupId>' first.");
             return false;
         }
         return true;
@@ -1121,8 +1805,17 @@ public final class ClientTui {
             long startNanos = System.nanoTime();
             Envelope response = connection.sendRequest(cmd, payload);
             double rttMs = (System.nanoTime() - startNanos) / 1_000_000.0;
-            printResponseSummary(response, rttMs);
+            printResponseSummary(cmd, response, rttMs);
             return response;
+        } catch (IOException e) {
+            printLine("[CLIENT ERROR] " + cmd + " failed: " + e.getMessage());
+            return null;
+        }
+    }
+
+    private Envelope sendSilent(String cmd, ObjectNode payload) {
+        try {
+            return connection.sendRequest(cmd, payload);
         } catch (IOException e) {
             printLine("[CLIENT ERROR] " + cmd + " failed: " + e.getMessage());
             return null;
@@ -1174,17 +1867,22 @@ public final class ClientTui {
         }
     }
 
-    private void printResponseSummary(Envelope response, double rttMs) {
+    private static boolean isAffirmative(String input) {
+        String s = input.trim().toLowerCase();
+        return "y".equals(s) || "yes".equals(s) || "true".equals(s);
+    }
+
+    private void printResponseSummary(String cmd, Envelope response, double rttMs) {
         if (response.isOk()) {
             printLine(String.format(
                     "[CLIENT] %s OK (%.2f ms) payload=%s",
-                    response.cmd(),
+                    cmd,
                     rttMs,
                     response.payload()));
         } else {
             printLine(String.format(
                     "[CLIENT] %s ERROR (%.2f ms) code=%s message=%s",
-                    response.cmd(),
+                    cmd,
                     rttMs,
                     response.error().code(),
                     response.error().message()));
@@ -1194,7 +1892,7 @@ public final class ClientTui {
     private void printBanner() {
         synchronized (WireLogger.CONSOLE_LOCK) {
             System.out.println("============================================================================");
-            System.out.println(" File Sharing Client (TUI) | Protocol: v1 LTV over pure TCP");
+            System.out.println(" File Sharing Client (TUI) | Protocol: v2 LTV over pure TCP");
             System.out.println("============================================================================");
             System.out.flush();
         }
@@ -1203,33 +1901,41 @@ public final class ClientTui {
     private void printMenu() {
         synchronized (WireLogger.CONSOLE_LOCK) {
             System.out.println("Menu:");
-            System.out.println("  1  | connect [host] [port]                - Connect (default "
+            System.out.println("  1  | connect [host] [port]                - Connect & HELLO v2 (default "
                     + defaultHost + ":" + defaultPort + ")");
             System.out.println("  2  | register [user] [pass] [fullName]    - Register a new account");
-            System.out.println("  3  | login [user] [pass]                  - Log in to account");
+            System.out.println("  3  | login [user] [pass]                  - Log in & sync missed events");
             System.out.println("  4  | logout                               - Log out of current session");
-            System.out.println("  5  | ping                                 - Send HEARTBEAT_PING");
-            System.out.println("  6  | unknown [cmd]                        - Test unsupported command error");
+            System.out.println("  5  | passwd [oldPass] [newPass]           - Change current user password");
+            System.out.println("  6  | ping                                 - Send HEARTBEAT_PING");
             System.out.println("  7  | disconnect                           - Close TCP connection");
             System.out.println("  8  | groups [ALL|MY_GROUPS]               - List sharing groups");
             System.out.println("  9  | gcreate [name] [description]         - Create a group (become Admin)");
-            System.out.println("  10 | gjoin [groupId] [message]            - Request to join a group");
-            System.out.println("  11 | gpending [groupId]                   - View pending requests (Admin)");
-            System.out.println("  12 | greview [reqId] [ACCEPT|REJECT]      - Review join request (Admin)");
-            System.out.println("  13 | gmembers [groupId]                   - List group members");
-            System.out.println("  14 | gleave [groupId]                     - Leave a group");
-            System.out.println("  15 | use <groupId>                        - Enter group workspace & list '/'");
-            System.out.println("  16 | ls [dirPath]                         - List directory entries");
-            System.out.println("  17 | cd <path|..|/>                       - Navigate directory");
-            System.out.println("  18 | mkdir <dirName> [parentPath]         - Create subfolder");
-            System.out.println("  19 | info <filePath>                      - Show file metadata & SHA-256");
-            System.out.println("  20 | upload <localPath> [remotePath]      - Upload file via Type 0x01 chunks");
-            System.out.println("  21 | download <remotePath> [localPath]    - Download & verify (auto-resumes .part)");
-            System.out.println("  22 | frename <filePath> <newName>       - Rename file (Admin only)");
-            System.out.println("  23 | drename <dirPath> <newName>        - Rename folder (Admin only)");
-            System.out.println("  24 | fdelete <filePath>                 - Delete file (Admin only)");
-            System.out.println("  25 | ddelete <dirPath> [true|false]     - Delete folder (Admin only)");
-            System.out.println("  26 | events                             - Show recent notifications & cache state");
+            System.out.println("  10 | gupdate <groupId> <name> [desc]      - Update group metadata (Admin)");
+            System.out.println("  11 | gdelete <groupId>                    - Delete group permanently (Admin)");
+            System.out.println("  12 | gjoin [groupId] [message]            - Request to join a group");
+            System.out.println("  13 | myrequests [status]                  - List my join requests");
+            System.out.println("  14 | jcancel <joinRequestId>              - Cancel my pending join request");
+            System.out.println("  15 | gpending [groupId] [status]          - View join requests (Admin)");
+            System.out.println("  16 | greview [reqId] [ACCEPT|REJECT]      - Review join request (Admin)");
+            System.out.println("  17 | gmembers [groupId]                   - List group members");
+            System.out.println("  18 | gleave [groupId]                     - Leave a group");
+            System.out.println("  19 | kick <groupId> <userId>              - Kick member from group (Admin)");
+            System.out.println("  20 | transferadmin <groupId> <userId>     - Transfer group Admin role");
+            System.out.println("  21 | use <groupId>                        - Enter group workspace & list '/'");
+            System.out.println("  22 | ls [path]                            - List directory entries");
+            System.out.println("  23 | cd <path|..|/>                       - Navigate directory");
+            System.out.println("  24 | mkdir <path> [--parents]             - Create directory");
+            System.out.println("  25 | info <path>                          - Show entry metadata & SHA-256");
+            System.out.println("  26 | search [query] [gid] [type] [author] - Search files/dirs across groups");
+            System.out.println("  27 | upload <local> [remote] [--overwrite]- Upload file via Type 0x01 chunks");
+            System.out.println("  28 | download <remote> [local] [--async]  - Download & verify (.part resume)");
+            System.out.println("  29 | dabort <transferId>                  - Abort active async download");
+            System.out.println("  30 | rename <path> <newName> [type]       - Rename file/folder (Admin only)");
+            System.out.println("  31 | mv <path> <destPath>                 - Move file/folder (Admin only)");
+            System.out.println("  32 | del <path> [true|false]              - Delete file/folder (Admin only)");
+            System.out.println("  33 | sync [afterEventId] [limit]          - Sync missed server events");
+            System.out.println("  34 | events                               - Show notifications & cache state");
             System.out.println("  help                                      - Show this menu");
             System.out.println("  0  | quit                                 - Exit client");
             System.out.flush();

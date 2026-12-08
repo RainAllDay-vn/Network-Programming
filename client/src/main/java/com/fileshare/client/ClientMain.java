@@ -43,8 +43,12 @@ public final class ClientMain {
                 Envelope response = connection.sendRequest("HEARTBEAT_PING", payload);
 
                 synchronized (WireLogger.CONSOLE_LOCK) {
-                    System.out.println("[CLIENT] HEARTBEAT_PING ok=" + response.isOk()
-                            + " payload=" + response.payload());
+                    if (response.isOk()) {
+                        System.out.println("[CLIENT] HEARTBEAT_PING ok=true payload=" + response.payload());
+                    } else {
+                        System.out.println("[CLIENT] HEARTBEAT_PING ok=false error="
+                                + response.error().code() + ": " + response.error().message());
+                    }
                     System.out.flush();
                 }
                 return;

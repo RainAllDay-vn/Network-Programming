@@ -2,32 +2,59 @@ package com.fileshare.client.tui;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
 /**
- * Local client-side session, notification history, and cached workspace state tracked for TUI display.
+ * Local client-side session, event watermark/deduplication, notification history,
+ * and cached workspace state tracked for TUI display.
  */
 public final class ClientState {
 
     private static final int MAX_NOTIFICATIONS = 50;
+    private static final int MAX_SEEN_EVENT_IDS = 2_048;
 
     private volatile Long userId;
     private volatile String username;
     private volatile String fullName;
     private volatile Long activeGroupId;
     private volatile String currentDirPath = "/";
+    private volatile long maxUploadBytes = -1L;
+
+    private Long lastAuthenticatedUserId;
+    private long lastEventId = 0L;
+    private long syncWatermark = 0L;
+    private final Map<Long, Long> lastEventIdByUser = new HashMap<>();
+    private final LinkedHashSet<Long> seenEventIds = new LinkedHashSet<>();
 
     private List<CachedGroup> cachedGroups = List.of();
     private final Map<Long, Map<String, List<CachedDirEntry>>> cachedDirectories = new HashMap<>();
     private final List<NotificationEntry> recentNotifications = new ArrayList<>();
 
     public synchronized void setUser(long userId, String username, String fullName) {
+        if (!Objects.equals(this.lastAuthenticatedUserId, userId)) {
+            if (this.lastAuthenticatedUserId != null) {
+                lastEventIdByUser.put(this.lastAuthenticatedUserId, this.lastEventId);
+            }
+            this.lastEventId = lastEventIdByUser.getOrDefault(userId, 0L);
+            this.syncWatermark = this.lastEventId;
+            this.seenEventIds.clear();
+            this.lastAuthenticatedUserId = userId;
+        }
         this.userId = userId;
         this.username = username;
         this.fullName = fullName;
         clearWorkspace();
+    }
+
+    public synchronized void setMaxUploadBytes(long maxUploadBytes) {
+        this.maxUploadBytes = maxUploadBytes;
+    }
+
+    public long maxUploadBytes() {
+        return maxUploadBytes;
     }
 
     public synchronized void setActiveGroup(long groupId) {
@@ -69,31 +96,95 @@ public final class ClientState {
         cachedDirectories.remove(groupId);
     }
 
-    public synchronized void applyDirRename(long groupId, String oldDirPath, String newDirPath) {
+    public synchronized void applyEntryMove(long groupId, String oldPath, String newPath) {
         cachedDirectories.remove(groupId);
         if (!Objects.equals(activeGroupId, groupId)
-                || oldDirPath == null || oldDirPath.isBlank()
-                || newDirPath == null || newDirPath.isBlank()) {
+                || oldPath == null || oldPath.isBlank()
+                || newPath == null || newPath.isBlank()) {
             return;
         }
         String cur = this.currentDirPath;
-        if (cur.equals(oldDirPath)) {
-            this.currentDirPath = newDirPath;
-        } else if (cur.startsWith(oldDirPath + "/")) {
-            this.currentDirPath = newDirPath + cur.substring(oldDirPath.length());
+        if (cur.equals(oldPath)) {
+            this.currentDirPath = newPath;
+        } else if (cur.startsWith(oldPath + "/")) {
+            this.currentDirPath = newPath + cur.substring(oldPath.length());
         }
     }
 
-    public synchronized void applyDirDelete(long groupId, String deletedDirPath) {
+    public synchronized void applyEntryDelete(long groupId, String deletedPath) {
         cachedDirectories.remove(groupId);
         if (!Objects.equals(activeGroupId, groupId)
-                || deletedDirPath == null || deletedDirPath.isBlank()) {
+                || deletedPath == null || deletedPath.isBlank()) {
             return;
         }
         String cur = this.currentDirPath;
-        if (cur.equals(deletedDirPath) || cur.startsWith(deletedDirPath + "/")) {
+        if (cur.equals(deletedPath) || cur.startsWith(deletedPath + "/")) {
             this.currentDirPath = "/";
         }
+    }
+
+    public synchronized void applyGroupDelete(long groupId) {
+        cachedDirectories.remove(groupId);
+        invalidateGroupCache();
+        if (Objects.equals(activeGroupId, groupId)) {
+            clearWorkspace();
+        }
+    }
+
+    /**
+     * Legacy helper delegating to {@link #applyEntryMove(long, String, String)}.
+     */
+    public synchronized void applyDirRename(long groupId, String oldDirPath, String newDirPath) {
+        applyEntryMove(groupId, oldDirPath, newDirPath);
+    }
+
+    /**
+     * Legacy helper delegating to {@link #applyEntryDelete(long, String)}.
+     */
+    public synchronized void applyDirDelete(long groupId, String deletedDirPath) {
+        applyEntryDelete(groupId, deletedDirPath);
+    }
+
+    /**
+     * Tracks persisted {@code eventId}s for deduplication across live push and {@code EVENT_SYNC}.
+     *
+     * @return {@code true} if the event should be processed; {@code false} if duplicate or invalid.
+     */
+    public synchronized boolean markEventSeen(Long eventId) {
+        if (eventId == null) {
+            return true;
+        }
+        if (eventId <= 0L) {
+            return false;
+        }
+        if (eventId <= syncWatermark || seenEventIds.contains(eventId)) {
+            return false;
+        }
+        seenEventIds.add(eventId);
+        while (seenEventIds.size() > MAX_SEEN_EVENT_IDS) {
+            Long eldest = seenEventIds.iterator().next();
+            seenEventIds.remove(eldest);
+            if (eldest > syncWatermark) {
+                syncWatermark = eldest;
+            }
+        }
+        if (eventId > lastEventId) {
+            lastEventId = eventId;
+        }
+        return true;
+    }
+
+    public synchronized void advanceSyncWatermark(long latestEventId) {
+        if (latestEventId > syncWatermark) {
+            syncWatermark = latestEventId;
+        }
+        if (latestEventId > lastEventId) {
+            lastEventId = latestEventId;
+        }
+    }
+
+    public synchronized long lastEventId() {
+        return lastEventId;
     }
 
     public synchronized void recordNotification(String eventName, String message) {
@@ -114,9 +205,13 @@ public final class ClientState {
     }
 
     public synchronized void clear() {
+        if (this.userId != null) {
+            lastEventIdByUser.put(this.userId, this.lastEventId);
+        }
         this.userId = null;
         this.username = null;
         this.fullName = null;
+        this.maxUploadBytes = -1L;
         this.cachedGroups = List.of();
         clearWorkspace();
     }
@@ -148,7 +243,7 @@ public final class ClientState {
     public record CachedGroup(long groupId, String name, String description, String role, String adminName) {
     }
 
-    public record CachedDirEntry(String name, boolean isDir, long size, long modified, String author) {
+    public record CachedDirEntry(String name, boolean isDir, long size, long modifiedAt, String author) {
     }
 
     public record NotificationEntry(long timestampMs, String eventName, String message) {

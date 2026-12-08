@@ -76,6 +76,18 @@ class ClientWireAndConnectionTest {
         }
     }
 
+    private static void respondHello(InputStream in, OutputStream out, long maxUploadBytes) throws IOException {
+        Envelope helloReq = JsonCodec.fromFrame(LtvCodec.readFrame(in));
+        assertEquals("HELLO", helloReq.cmd());
+        assertEquals(ServerConnection.PROTOCOL_VERSION, helloReq.payload().path("protocolVersion").asInt());
+        ObjectNode helloResp = JsonCodec.newObject()
+                .put("protocolVersion", ServerConnection.PROTOCOL_VERSION)
+                .put("maxFrameBytes", LtvFrame.MAX_FRAME_LENGTH)
+                .put("maxChunkBytes", LtvFrame.MAX_CHUNK_LEN)
+                .put("maxUploadBytes", maxUploadBytes);
+        LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(helloReq.reqId(), helloResp)));
+    }
+
     @Test
     void ltvFrameValidatesBoundsAndAccessors() throws ProtocolException {
         assertThrows(ProtocolException.class, () -> LtvFrame.validateFrameLength(-1));
@@ -120,7 +132,7 @@ class ClientWireAndConnectionTest {
         assertEquals("", chunk.chunkHeadHex(0));
 
         assertThrows(ProtocolException.class, () -> LtvFrame.fromWire((byte) 0x09, new byte[0]));
-        assertThrows(ProtocolException.class, () -> LtvFrame.fromWire(LtvFrame.TYPE_BINARY_CHUNK, new byte[28]));
+        assertThrows(ProtocolException.class, () -> LtvFrame.fromWire(LtvFrame.TYPE_BINARY_CHUNK, new byte[24]));
     }
 
     @Test
@@ -141,11 +153,11 @@ class ClientWireAndConnectionTest {
         byte[] tooLarge = ByteBuffer.allocate(5).putInt(LtvFrame.MAX_FRAME_LENGTH + 1).put(LtvFrame.TYPE_JSON).array();
         assertThrows(ProtocolException.class, () -> LtvCodec.readFrame(new ByteArrayInputStream(tooLarge)));
 
-        LtvFrame f1 = LtvFrame.json("{\"v\":1,\"kind\":\"EVENT\",\"event\":\"PING\"}");
+        LtvFrame f1 = LtvFrame.json("{\"kind\":\"EVENT\",\"event\":\"PING\"}");
         UUID id = UUID.fromString("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
         byte[] payload = "fragmented-chunk".getBytes(StandardCharsets.UTF_8);
         LtvFrame f2 = LtvFrame.binaryChunk(id, 64L, payload);
-        LtvFrame f3 = LtvFrame.json("{\"ok\":true}");
+        LtvFrame f3 = LtvFrame.json("{\"kind\":\"RESPONSE\",\"reqId\":\"r1\",\"payload\":{}}");
 
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         LtvCodec.writeFrame(out, f1);
@@ -191,27 +203,28 @@ class ClientWireAndConnectionTest {
         ObjectNode reqPayload = JsonCodec.newObject().put("username", "alice");
         Envelope req = Envelope.request("req-1", "AUTH_LOGIN", reqPayload);
         Envelope decReq = JsonCodec.fromFrame(JsonCodec.toFrame(req));
-        assertEquals(Envelope.PROTOCOL_VERSION, decReq.v());
         assertEquals(Envelope.KIND_REQUEST, decReq.kind());
         assertEquals("req-1", decReq.reqId());
         assertEquals("AUTH_LOGIN", decReq.cmd());
         assertEquals("alice", decReq.payload().get("username").asText());
 
-        Envelope okResp = Envelope.ok("req-1", "AUTH_LOGIN", JsonCodec.newObject().put("userId", 9));
+        Envelope okResp = Envelope.ok("req-1", JsonCodec.newObject().put("userId", 9));
         Envelope decOk = JsonCodec.decode(JsonCodec.encode(okResp));
         assertTrue(decOk.isOk());
+        assertNull(decOk.cmd());
         assertEquals(9, decOk.payload().get("userId").asInt());
 
-        Envelope errResp = Envelope.error("req-2", "AUTH_LOGIN", "INVALID_CREDENTIALS", "Bad password");
+        Envelope errResp = Envelope.error("req-2", "INVALID_CREDENTIALS", "Bad password");
         Envelope decErr = JsonCodec.decode(JsonCodec.encode(errResp));
         assertFalse(decErr.isOk());
         assertNotNull(decErr.error());
         assertEquals("INVALID_CREDENTIALS", decErr.error().code());
         assertEquals("Bad password", decErr.error().message());
 
-        Envelope ev = Envelope.event("JOIN_ACCEPTED", JsonCodec.newObject().put("groupId", 3));
+        Envelope ev = Envelope.event(15L, "JOIN_ACCEPTED", JsonCodec.newObject().put("groupId", 3));
         Envelope decEv = JsonCodec.decode(JsonCodec.encode(ev));
         assertEquals(Envelope.KIND_EVENT, decEv.kind());
+        assertEquals(15L, decEv.eventId());
         assertEquals("JOIN_ACCEPTED", decEv.event());
         assertEquals(3, decEv.payload().get("groupId").asInt());
 
@@ -221,20 +234,20 @@ class ClientWireAndConnectionTest {
         assertThrows(ProtocolException.class,
                 () -> JsonCodec.decode("{\"v\":2,\"kind\":\"REQUEST\",\"reqId\":\"r1\",\"cmd\":\"PING\"}"));
         assertThrows(ProtocolException.class,
-                () -> JsonCodec.decode("{\"v\":1,\"kind\":\"REQUEST\",\"reqId\":\"r1\",\"cmd\":\"PING\",\"extra\":1}"));
+                () -> JsonCodec.decode("{\"kind\":\"REQUEST\",\"reqId\":\"r1\",\"cmd\":\"PING\",\"extra\":1}"));
         assertThrows(ProtocolException.class,
-                () -> JsonCodec.decode("{\"v\":1,\"kind\":\"REQUEST\",\"reqId\":\"r1\",\"cmd\":\"PING\",\"ok\":true}"));
+                () -> JsonCodec.decode("{\"kind\":\"REQUEST\",\"reqId\":\"r1\",\"cmd\":\"PING\",\"ok\":true}"));
         assertThrows(ProtocolException.class,
-                () -> JsonCodec.decode("{\"v\":1,\"kind\":\"RESPONSE\",\"reqId\":\"r1\",\"cmd\":\"PING\",\"ok\":false}"));
+                () -> JsonCodec.decode("{\"kind\":\"RESPONSE\",\"reqId\":\"r1\",\"cmd\":\"PING\",\"payload\":{}}"));
         assertThrows(ProtocolException.class,
-                () -> JsonCodec.decode("{\"v\":1,\"kind\":\"EVENT\",\"event\":\"E\",\"reqId\":\"r1\"}"));
+                () -> JsonCodec.decode("{\"kind\":\"EVENT\",\"event\":\"E\",\"reqId\":\"r1\"}"));
 
         LtvFrame binaryFrame = LtvFrame.binaryChunk(UUID.randomUUID(), 0L, new byte[]{1, 2, 3});
         assertThrows(ProtocolException.class, () -> JsonCodec.fromFrame(binaryFrame));
 
         assertThrows(IllegalArgumentException.class, () -> Envelope.request(" ", "CMD", null));
-        assertThrows(IllegalArgumentException.class, () -> Envelope.error("r1", "CMD", " ", "msg"));
-        assertThrows(NullPointerException.class, () -> Envelope.error("r1", "CMD", "CODE", null));
+        assertThrows(IllegalArgumentException.class, () -> Envelope.error("r1", " ", "msg"));
+        assertThrows(NullPointerException.class, () -> Envelope.error("r1", "CODE", null));
         assertThrows(IllegalArgumentException.class, () -> Envelope.event(" ", null));
     }
 
@@ -252,12 +265,38 @@ class ClientWireAndConnectionTest {
     }
 
     @Test
-    void serverConnectionCorrelatesResponsesAcrossUnsolicitedEventsRoutesBinaryAndHandlesEof()
+    void serverConnectionAutoHandshakesAndFailsWhenHelloRejected() throws Exception {
+        serverSocket = new ServerSocket(0);
+        int port = serverSocket.getLocalPort();
+
+        CompletableFuture<Void> serverDone = new CompletableFuture<>();
+        stubExecutor.execute(() -> {
+            try (Socket clientSock = serverSocket.accept()) {
+                Envelope helloReq = JsonCodec.fromFrame(LtvCodec.readFrame(clientSock.getInputStream()));
+                LtvCodec.writeFrame(clientSock.getOutputStream(), JsonCodec.toFrame(
+                        Envelope.error(helloReq.reqId(), "UNSUPPORTED_VERSION", "Only v2 supported")));
+                serverDone.complete(null);
+            } catch (Throwable t) {
+                serverDone.completeExceptionally(t);
+            }
+        });
+
+        connection = new ServerConnection();
+        IOException ex = assertThrows(IOException.class, () -> connection.connect("127.0.0.1", port));
+        assertTrue(ex.getMessage().contains("UNSUPPORTED_VERSION"));
+        assertEquals(ConnectionState.DISCONNECTED, connection.state());
+        assertFalse(connection.isConnected());
+        serverDone.get(5, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void serverConnectionCorrelatesResponsesAcrossEventsRoutesBinaryAndTransferFailed()
             throws Exception {
         serverSocket = new ServerSocket(0);
         int port = serverSocket.getLocalPort();
 
         CountDownLatch sendBinaryTrigger = new CountDownLatch(1);
+        CountDownLatch sendTransferFailedTrigger = new CountDownLatch(1);
         CountDownLatch closeServerTrigger = new CountDownLatch(1);
         UUID transferId = UUID.fromString("22222222-3333-4444-5555-666666666666");
         byte[] expectedChunk = "hello-binary-chunk".getBytes(StandardCharsets.UTF_8);
@@ -268,20 +307,29 @@ class ClientWireAndConnectionTest {
                 InputStream in = clientSock.getInputStream();
                 OutputStream out = clientSock.getOutputStream();
 
+                respondHello(in, out, 104_857_600L);
+
                 LtvFrame reqFrame = LtvCodec.readFrame(in);
                 Envelope req = JsonCodec.fromFrame(reqFrame);
 
-                // Push unsolicited EVENT before sending the correlated RESPONSE.
-                Envelope event = Envelope.event("GROUP_FILE_ADDED",
+                // Push unsolicited persisted EVENT before sending the correlated RESPONSE.
+                Envelope event = Envelope.event(101L, "GROUP_FILE_ADDED",
                         JsonCodec.newObject().put("groupId", 10L).put("path", "/a.txt"));
                 LtvCodec.writeFrame(out, JsonCodec.toFrame(event));
 
-                Envelope resp = Envelope.ok(req.reqId(), req.cmd(),
-                        JsonCodec.newObject().put("echo", "pong"));
+                Envelope resp = Envelope.ok(req.reqId(), JsonCodec.newObject().put("echo", "pong"));
                 LtvCodec.writeFrame(out, JsonCodec.toFrame(resp));
 
                 assertTrue(sendBinaryTrigger.await(5, TimeUnit.SECONDS));
                 LtvCodec.writeFrame(out, LtvFrame.binaryChunk(transferId, 128L, expectedChunk));
+
+                assertTrue(sendTransferFailedTrigger.await(5, TimeUnit.SECONDS));
+                Envelope failedEv = Envelope.event("TRANSFER_FAILED", JsonCodec.newObject()
+                        .put("transferId", transferId.toString())
+                        .put("direction", "DOWNLOAD")
+                        .put("code", "INTERNAL_ERROR")
+                        .put("message", "Disk read error"));
+                LtvCodec.writeFrame(out, JsonCodec.toFrame(failedEv));
 
                 assertTrue(closeServerTrigger.await(5, TimeUnit.SECONDS));
                 serverDone.complete(null);
@@ -292,11 +340,16 @@ class ClientWireAndConnectionTest {
 
         connection = new ServerConnection();
         CompletableFuture<Envelope> receivedEvent = new CompletableFuture<>();
+        CompletableFuture<Envelope> transferFailureConsumed = new CompletableFuture<>();
         List<LtvFrame> listenerChunks = new ArrayList<>();
         CompletableFuture<LtvFrame> listenerChunkFuture = new CompletableFuture<>();
         CompletableFuture<String> disconnectReason = new CompletableFuture<>();
 
-        connection.setEventListener(receivedEvent::complete);
+        connection.setEventListener(ev -> {
+            if ("GROUP_FILE_ADDED".equals(ev.event())) {
+                receivedEvent.complete(ev);
+            }
+        });
         connection.setBinaryChunkListener(frame -> {
             listenerChunks.add(frame);
             listenerChunkFuture.complete(frame);
@@ -305,24 +358,30 @@ class ClientWireAndConnectionTest {
 
         connection.connect("127.0.0.1", port);
         assertTrue(connection.isConnected());
-        assertEquals(ConnectionState.CONNECTED, connection.state());
+        assertEquals(ConnectionState.NEGOTIATED, connection.state());
+        assertEquals(104_857_600L, connection.maxUploadBytes());
         assertEquals("127.0.0.1", connection.host());
         assertEquals(port, connection.port());
         assertThrows(IllegalStateException.class, () -> connection.connect("127.0.0.1", port));
 
         connection.setAuthenticated(true);
         assertEquals(ConnectionState.AUTHENTICATED, connection.state());
+        connection.setAuthenticated(false);
+        assertEquals(ConnectionState.NEGOTIATED, connection.state());
+        connection.setAuthenticated(true);
 
         Envelope response = connection.sendRequest("HEARTBEAT_PING", JsonCodec.newObject(), Duration.ofSeconds(5));
         assertTrue(response.isOk());
-        assertEquals("HEARTBEAT_PING", response.cmd());
+        assertNull(response.cmd());
         assertEquals("pong", response.payload().path("echo").asText());
 
         Envelope event = receivedEvent.get(5, TimeUnit.SECONDS);
         assertEquals("GROUP_FILE_ADDED", event.event());
+        assertEquals(101L, event.eventId());
         assertEquals(10L, event.payload().path("groupId").asLong());
 
-        try (ServerConnection.BinaryChunkInbox inbox = connection.openBinaryInbox()) {
+        try (ServerConnection.BinaryChunkInbox inbox = connection.openBinaryInbox();
+             AutoCloseable ignored = connection.registerTransferFailureConsumer(transferFailureConsumed::complete)) {
             sendBinaryTrigger.countDown();
             LtvFrame inboxFrame = inbox.pollChunk(Duration.ofSeconds(5));
             assertEquals(transferId, inboxFrame.transferId());
@@ -334,7 +393,17 @@ class ClientWireAndConnectionTest {
             assertEquals(transferId, callbackFrame.transferId());
             assertArrayEquals(expectedChunk, callbackFrame.chunkBytesCopy());
 
-            assertThrows(IOException.class, () -> inbox.pollChunk(Duration.ofMillis(50)));
+            sendTransferFailedTrigger.countDown();
+            ServerConnection.TransferFailedException tfe = assertThrows(
+                    ServerConnection.TransferFailedException.class,
+                    () -> inbox.pollChunk(Duration.ofSeconds(5)));
+            assertEquals("INTERNAL_ERROR", tfe.code());
+            assertEquals("Disk read error", tfe.message());
+            assertEquals(transferId, tfe.transferId());
+
+            Envelope consumed = transferFailureConsumed.get(5, TimeUnit.SECONDS);
+            assertEquals("TRANSFER_FAILED", consumed.event());
+            assertEquals("INTERNAL_ERROR", consumed.payload().path("code").asText());
         }
 
         closeServerTrigger.countDown();
@@ -344,7 +413,7 @@ class ClientWireAndConnectionTest {
         assertEquals("server EOF", reason);
         assertFalse(connection.isConnected());
         assertEquals(ConnectionState.DISCONNECTED, connection.state());
-        assertThrows(IOException.class, () -> connection.sendFrame(LtvFrame.json("{\"v\":1}")));
+        assertThrows(IOException.class, () -> connection.sendFrame(LtvFrame.json("{\"kind\":\"EVENT\",\"event\":\"X\"}")));
     }
 
     @Test
@@ -354,6 +423,7 @@ class ClientWireAndConnectionTest {
         CompletableFuture<Void> serverClosed = new CompletableFuture<>();
         stubExecutor.execute(() -> {
             try (Socket sock = serverSocket.accept()) {
+                respondHello(sock.getInputStream(), sock.getOutputStream(), 1024L);
                 serverClosed.complete(null);
             } catch (Throwable t) {
                 serverClosed.completeExceptionally(t);
@@ -367,6 +437,28 @@ class ClientWireAndConnectionTest {
 
         serverClosed.get(5, TimeUnit.SECONDS);
         assertTrue(disconnected.await(5, TimeUnit.SECONDS));
-        assertThrows(IOException.class, () -> connection.sendFrame(LtvFrame.json("{\"v\":1}")));
+        assertThrows(IOException.class, () -> connection.sendFrame(LtvFrame.json("{\"kind\":\"EVENT\",\"event\":\"X\"}")));
+    }
+
+    @Test
+    void connectRawLeavesConnectionInConnectedStateBeforeHello() throws Exception {
+        serverSocket = new ServerSocket(0);
+        int port = serverSocket.getLocalPort();
+        CompletableFuture<Void> serverDone = new CompletableFuture<>();
+        CountDownLatch hold = new CountDownLatch(1);
+        stubExecutor.execute(() -> {
+            try (Socket sock = serverSocket.accept()) {
+                hold.await(5, TimeUnit.SECONDS);
+                serverDone.complete(null);
+            } catch (Throwable t) {
+                serverDone.completeExceptionally(t);
+            }
+        });
+
+        connection = new ServerConnection();
+        connection.connectRaw("127.0.0.1", port);
+        assertEquals(ConnectionState.CONNECTED, connection.state());
+        hold.countDown();
+        serverDone.get(5, TimeUnit.SECONDS);
     }
 }

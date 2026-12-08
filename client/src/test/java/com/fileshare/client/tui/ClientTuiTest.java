@@ -1,25 +1,47 @@
 package com.fileshare.client.tui;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fileshare.client.net.Envelope;
+import com.fileshare.client.net.JsonCodec;
+import com.fileshare.client.net.LtvCodec;
+import com.fileshare.client.net.LtvFrame;
 import com.fileshare.client.net.ServerConnection;
 import com.fileshare.client.net.WireLogger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.PrintStream;
 import java.io.StringReader;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ClientTuiTest {
+
+    @TempDir
+    Path tempDir;
 
     @BeforeEach
     void setUp() {
@@ -41,6 +63,7 @@ class ClientTuiTest {
                 "connect 127.0.0.1 70000",
                 "register alice secret Alice",
                 "cd /docs",
+                "unknown",
                 "boguscmd",
                 "quit") + "\n";
 
@@ -63,14 +86,27 @@ class ClientTuiTest {
         }
 
         String out = captured.toString(StandardCharsets.UTF_8);
-        assertTrue(out.contains("File Sharing Client (TUI) | Protocol: v1 LTV over pure TCP"));
+        assertTrue(out.contains("File Sharing Client (TUI) | Protocol: v2 LTV over pure TCP"));
         assertTrue(out.contains("Menu:"));
-        assertTrue(out.contains("26 | events"));
-        assertTrue(out.contains("Recent Notifications (1) | Cached Groups=0"));
+        assertFalse(out.contains("6  | unknown"));
+        assertTrue(out.contains("events"));
+        assertTrue(out.contains("search"));
+        assertTrue(out.contains("myrequests"));
+        assertTrue(out.contains("jcancel"));
+        assertTrue(out.contains("kick"));
+        assertTrue(out.contains("transferadmin"));
+        assertTrue(out.contains("gupdate"));
+        assertTrue(out.contains("gdelete"));
+        assertTrue(out.contains("mv"));
+        assertTrue(out.contains("passwd"));
+        assertTrue(out.contains("sync"));
+        assertTrue(out.contains("dabort"));
+        assertTrue(out.contains("Recent Notifications (1) | lastEventId=0 | Cached Groups=0"));
         assertTrue(out.contains("[NOTIFICATION] Joined #1"));
         assertTrue(out.contains("[CLIENT ERROR] Invalid port: notaport"));
         assertTrue(out.contains("[CLIENT ERROR] port must be between 1 and 65535."));
         assertTrue(out.contains("[CLIENT] Not connected. Run '1' or 'connect' first."));
+        assertTrue(out.contains("[CLIENT] Unknown option 'unknown'. Type 'help' for menu."));
         assertTrue(out.contains("[CLIENT] Unknown option 'boguscmd'. Type 'help' for menu."));
         assertTrue(out.contains("[CLIENT] Bye."));
         assertFalse(conn.isConnected());
@@ -83,9 +119,17 @@ class ClientTuiTest {
         CompletableFuture<Void> acceptedAndClosed = new CompletableFuture<>();
         Thread acceptThread = new Thread(() -> {
             try (Socket sock = ss.accept()) {
-                // Keep socket open until client sends EOF via quit -> disconnect.
-                while (sock.getInputStream().read() != -1) {
-                    // discard
+                InputStream in = sock.getInputStream();
+                OutputStream out = sock.getOutputStream();
+                Envelope helloReq = JsonCodec.fromFrame(LtvCodec.readFrame(in));
+                ObjectNode helloOk = JsonCodec.newObject()
+                        .put("protocolVersion", 2)
+                        .put("maxFrameBytes", LtvFrame.MAX_FRAME_LENGTH)
+                        .put("maxChunkBytes", LtvFrame.MAX_CHUNK_LEN)
+                        .put("maxUploadBytes", 104_857_600L);
+                LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(helloReq.reqId(), helloOk)));
+                while (in.read() != -1) {
+                    // discard until EOF
                 }
                 acceptedAndClosed.complete(null);
             } catch (Throwable t) {
@@ -125,9 +169,305 @@ class ClientTuiTest {
         acceptedAndClosed.get(5, TimeUnit.SECONDS);
         String out = captured.toString(StandardCharsets.UTF_8);
         assertTrue(out.contains("[CLIENT] Connected to 127.0.0.1:" + port));
-        assertTrue(out.contains("[CLIENT] No active group selected. Run '15' or 'use <groupId>' first."));
+        assertTrue(out.contains("use <groupId>"));
         assertTrue(out.contains("(no notifications received yet)"));
         assertTrue(out.contains("[CLIENT] Bye."));
         assertFalse(conn.isConnected());
+    }
+
+    @Test
+    void executesV2CommandsAutoEventSyncOnLoginAndAsyncDownloadWithAbort() throws Exception {
+        Path uploadFile = tempDir.resolve("note.txt");
+        byte[] uploadBytes = "hello-v2-client".getBytes(StandardCharsets.UTF_8);
+        Files.write(uploadFile, uploadBytes);
+        String uploadSha = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(uploadBytes));
+        Path downloadDest = tempDir.resolve("dl.bin");
+
+        UUID uploadTid = UUID.fromString("11111111-1111-1111-1111-111111111111");
+        UUID downloadTid = UUID.fromString("22222222-2222-2222-2222-222222222222");
+
+        List<String> receivedCmds = new ArrayList<>();
+        ServerSocket ss = new ServerSocket(0);
+        int port = ss.getLocalPort();
+        CompletableFuture<Void> serverDone = new CompletableFuture<>();
+
+        Thread serverThread = new Thread(() -> {
+            try (Socket sock = ss.accept()) {
+                InputStream in = sock.getInputStream();
+                OutputStream out = sock.getOutputStream();
+
+                LtvFrame frame;
+                while ((frame = LtvCodec.readFrame(in)) != null) {
+                    if (frame.isBinaryChunk()) {
+                        continue;
+                    }
+                    Envelope req = JsonCodec.fromFrame(frame);
+                    receivedCmds.add(req.cmd());
+                    JsonNode p = req.payload();
+
+                    switch (req.cmd()) {
+                        case "HELLO" -> {
+                            ObjectNode resp = JsonCodec.newObject()
+                                    .put("protocolVersion", 2)
+                                    .put("maxFrameBytes", LtvFrame.MAX_FRAME_LENGTH)
+                                    .put("maxChunkBytes", LtvFrame.MAX_CHUNK_LEN)
+                                    .put("maxUploadBytes", 104_857_600L);
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), resp)));
+                        }
+                        case "AUTH_LOGIN" -> {
+                            ObjectNode resp = JsonCodec.newObject()
+                                    .put("userId", 10L)
+                                    .put("username", "alice")
+                                    .put("fullName", "Alice Example");
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), resp)));
+                        }
+                        case "EVENT_SYNC" -> {
+                            ObjectNode resp = JsonCodec.newObject();
+                            ArrayNode arr = resp.putArray("events");
+                            if (p.path("afterEventId").asLong() == 0L) {
+                                ObjectNode ev = arr.addObject();
+                                ev.put("eventId", 5L);
+                                ev.put("event", "GROUP_FILE_ADDED");
+                                ev.set("payload", JsonCodec.newObject()
+                                        .put("groupId", 1L)
+                                        .put("path", "/missed.txt")
+                                        .put("byUser", "bob")
+                                        .put("size", 42L)
+                                        .put("sha256", "abc")
+                                        .put("overwritten", false));
+                                ev.put("createdAt", 1000L);
+                                resp.put("latestEventId", 5L);
+                            } else {
+                                resp.put("latestEventId", p.path("afterEventId").asLong());
+                            }
+                            resp.put("hasMore", false);
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), resp)));
+                        }
+                        case "AUTH_CHANGE_PASSWORD" -> {
+                            assertEquals("oldp", p.path("oldPassword").asText());
+                            assertEquals("newp", p.path("newPassword").asText());
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(
+                                    Envelope.ok(req.reqId(), JsonCodec.newObject().put("changed", true))));
+                        }
+                        case "GROUP_UPDATE" -> {
+                            assertEquals(1L, p.path("groupId").asLong());
+                            assertEquals("RenamedGroup", p.path("groupName").asText());
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), JsonCodec.newObject()
+                                    .put("groupId", 1L)
+                                    .put("groupName", "RenamedGroup")
+                                    .put("description", "Updated"))));
+                        }
+                        case "GROUP_JOIN_MINE" -> {
+                            ObjectNode resp = JsonCodec.newObject();
+                            ArrayNode reqs = resp.putArray("requests");
+                            reqs.addObject()
+                                    .put("joinRequestId", 77L)
+                                    .put("groupId", 2L)
+                                    .put("groupName", "Beta")
+                                    .put("message", "hi")
+                                    .put("status", "PENDING")
+                                    .put("createdAt", 1000L);
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), resp)));
+                        }
+                        case "GROUP_JOIN_CANCEL" -> {
+                            assertEquals(77L, p.path("joinRequestId").asLong());
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), JsonCodec.newObject()
+                                    .put("joinRequestId", 77L)
+                                    .put("groupId", 2L)
+                                    .put("status", "CANCELLED"))));
+                        }
+                        case "GROUP_KICK" -> {
+                            assertEquals(1L, p.path("groupId").asLong());
+                            assertEquals(20L, p.path("targetUserId").asLong());
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), JsonCodec.newObject()
+                                    .put("groupId", 1L).put("userId", 20L).put("removed", true))));
+                        }
+                        case "GROUP_TRANSFER_ADMIN" -> {
+                            assertEquals(1L, p.path("groupId").asLong());
+                            assertEquals(21L, p.path("targetUserId").asLong());
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), JsonCodec.newObject()
+                                    .put("groupId", 1L).put("previousAdminUserId", 10L).put("newAdminUserId", 21L))));
+                        }
+                        case "DIR_LIST" -> {
+                            ObjectNode resp = JsonCodec.newObject();
+                            resp.put("groupId", p.path("groupId").asLong());
+                            resp.put("path", p.path("path").asText("/"));
+                            resp.putArray("entries");
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), resp)));
+                        }
+                        case "FILE_SEARCH" -> {
+                            assertEquals("report", p.path("query").asText());
+                            ObjectNode resp = JsonCodec.newObject();
+                            ArrayNode matches = resp.putArray("matches");
+                            matches.addObject()
+                                    .put("groupId", 1L)
+                                    .put("groupName", "RenamedGroup")
+                                    .put("path", "/report.pdf")
+                                    .put("isDir", false)
+                                    .put("size", 512L)
+                                    .put("sha256", "deadbeef")
+                                    .put("author", "alice")
+                                    .put("modifiedAt", 2000L);
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), resp)));
+                        }
+                        case "ENTRY_INFO" -> {
+                            assertEquals("/report.pdf", p.path("path").asText());
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), JsonCodec.newObject()
+                                    .put("groupId", 1L)
+                                    .put("path", "/report.pdf")
+                                    .put("isDir", false)
+                                    .put("size", 512L)
+                                    .put("sha256", "deadbeef")
+                                    .put("author", "alice")
+                                    .put("modifiedAt", 2000L))));
+                        }
+                        case "ENTRY_RENAME" -> {
+                            assertEquals("/report.pdf", p.path("path").asText());
+                            assertEquals("summary.pdf", p.path("newName").asText());
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), JsonCodec.newObject()
+                                    .put("groupId", 1L)
+                                    .put("oldPath", "/report.pdf")
+                                    .put("newPath", "/summary.pdf")
+                                    .put("isDir", false)
+                                    .put("modifiedAt", 2100L))));
+                        }
+                        case "ENTRY_MOVE" -> {
+                            assertEquals("/summary.pdf", p.path("path").asText());
+                            assertEquals("/archive/summary.pdf", p.path("destPath").asText());
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), JsonCodec.newObject()
+                                    .put("groupId", 1L)
+                                    .put("oldPath", "/summary.pdf")
+                                    .put("newPath", "/archive/summary.pdf")
+                                    .put("isDir", false)
+                                    .put("modifiedAt", 2200L))));
+                        }
+                        case "ENTRY_DELETE" -> {
+                            assertEquals("/archive/summary.pdf", p.path("path").asText());
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), JsonCodec.newObject()
+                                    .put("groupId", 1L)
+                                    .put("path", "/archive/summary.pdf")
+                                    .put("isDir", false)
+                                    .put("deleted", true)
+                                    .put("removedEntries", 1))));
+                        }
+                        case "FILE_UPLOAD_INIT" -> {
+                            assertTrue(p.path("overwrite").asBoolean());
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), JsonCodec.newObject()
+                                    .put("transferId", uploadTid.toString())
+                                    .put("chunkSize", 32768))));
+                        }
+                        case "FILE_UPLOAD_FINISH" -> {
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), JsonCodec.newObject()
+                                    .put("groupId", 1L)
+                                    .put("path", "/note.txt")
+                                    .put("size", uploadBytes.length)
+                                    .put("sha256", uploadSha)
+                                    .put("author", "alice")
+                                    .put("modifiedAt", 2300L)
+                                    .put("overwritten", true))));
+                        }
+                        case "FILE_DOWNLOAD_INIT" -> {
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), JsonCodec.newObject()
+                                    .put("transferId", downloadTid.toString())
+                                    .put("fileSize", 10_000L)
+                                    .put("sha256", "0000")
+                                    .put("offset", 0L))));
+                            // Send one chunk, then wait for FILE_DOWNLOAD_ABORT instead of completing.
+                            LtvCodec.writeFrame(out, LtvFrame.binaryChunk(downloadTid, 0L, new byte[256]));
+                        }
+                        case "FILE_DOWNLOAD_ABORT" -> {
+                            assertEquals(downloadTid.toString(), p.path("transferId").asText());
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), JsonCodec.newObject()
+                                    .put("transferId", downloadTid.toString())
+                                    .put("aborted", true))));
+                        }
+                        case "GROUP_DELETE" -> {
+                            assertEquals(1L, p.path("groupId").asLong());
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), JsonCodec.newObject()
+                                    .put("groupId", 1L).put("deleted", true))));
+                        }
+                        default -> LtvCodec.writeFrame(out, JsonCodec.toFrame(
+                                Envelope.error(req.reqId(), "UNKNOWN_COMMAND", "Unexpected: " + req.cmd())));
+                    }
+                }
+                serverDone.complete(null);
+            } catch (Throwable t) {
+                serverDone.completeExceptionally(t);
+            }
+        }, "client-tui-v2-stub");
+        serverThread.setDaemon(true);
+        serverThread.start();
+
+        String commands = String.join("\n",
+                "connect 127.0.0.1 " + port,
+                "login alice secret",
+                "passwd oldp newp",
+                "gupdate 1 RenamedGroup Updated",
+                "myrequests",
+                "jcancel 77",
+                "kick 1 20",
+                "transferadmin 1 21",
+                "use 1",
+                "search report",
+                "info /report.pdf",
+                "rename /report.pdf summary.pdf",
+                "mv /summary.pdf /archive/summary.pdf",
+                "del /archive/summary.pdf false",
+                "upload " + uploadFile + " /note.txt --overwrite",
+                "download /big.bin " + downloadDest + " --async",
+                "dabort " + downloadTid,
+                "sync",
+                "gdelete 1",
+                "quit") + "\n";
+
+        BufferedReader reader = new BufferedReader(new StringReader(commands));
+        ServerConnection conn = new ServerConnection();
+        ClientTui tui = new ClientTui(conn, "127.0.0.1", 0, reader);
+
+        PrintStream origOut = System.out;
+        ByteArrayOutputStream captured = new ByteArrayOutputStream();
+        try {
+            System.setOut(new PrintStream(captured, true, StandardCharsets.UTF_8));
+            tui.run();
+        } finally {
+            try {
+                conn.close();
+            } finally {
+                try {
+                    ss.close();
+                } finally {
+                    System.setOut(origOut);
+                }
+            }
+        }
+
+        serverDone.get(5, TimeUnit.SECONDS);
+        String out = captured.toString(StandardCharsets.UTF_8);
+
+        assertTrue(receivedCmds.contains("HELLO"));
+        assertTrue(receivedCmds.contains("AUTH_LOGIN"));
+        assertTrue(receivedCmds.contains("EVENT_SYNC"));
+        assertTrue(receivedCmds.contains("AUTH_CHANGE_PASSWORD"));
+        assertTrue(receivedCmds.contains("GROUP_UPDATE"));
+        assertTrue(receivedCmds.contains("GROUP_JOIN_MINE"));
+        assertTrue(receivedCmds.contains("GROUP_JOIN_CANCEL"));
+        assertTrue(receivedCmds.contains("GROUP_KICK"));
+        assertTrue(receivedCmds.contains("GROUP_TRANSFER_ADMIN"));
+        assertTrue(receivedCmds.contains("FILE_SEARCH"));
+        assertTrue(receivedCmds.contains("ENTRY_INFO"));
+        assertTrue(receivedCmds.contains("ENTRY_RENAME"));
+        assertTrue(receivedCmds.contains("ENTRY_MOVE"));
+        assertTrue(receivedCmds.contains("ENTRY_DELETE"));
+        assertTrue(receivedCmds.contains("FILE_UPLOAD_INIT"));
+        assertTrue(receivedCmds.contains("FILE_UPLOAD_FINISH"));
+        assertTrue(receivedCmds.contains("FILE_DOWNLOAD_INIT"));
+        assertTrue(receivedCmds.contains("FILE_DOWNLOAD_ABORT"));
+        assertTrue(receivedCmds.contains("GROUP_DELETE"));
+
+        assertTrue(out.contains("/missed.txt"));
+        assertTrue(out.contains("overwritten=true"));
+        assertTrue(out.contains(downloadTid.toString()));
+        assertTrue(out.contains("TRANSFER_ABORTED"));
+        assertEquals(5L, tui.clientState().lastEventId());
     }
 }

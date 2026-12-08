@@ -202,5 +202,9 @@ class ClientCodecTest {
 
         assertThrows(IllegalArgumentException.class, () -> Envelope.event(0L, "EV", null));
         assertThrows(IllegalArgumentException.class, () -> Envelope.event(-3L, "EV", null));
+        assertThrows(IllegalArgumentException.class, () -> Envelope.request(" ", "CMD", null));
+        assertThrows(IllegalArgumentException.class, () -> Envelope.error("r1", " ", "msg"));
+        assertThrows(NullPointerException.class, () -> Envelope.error("r1", "CODE", null));
+        assertThrows(IllegalArgumentException.class, () -> Envelope.event(" ", null));
     }
 }

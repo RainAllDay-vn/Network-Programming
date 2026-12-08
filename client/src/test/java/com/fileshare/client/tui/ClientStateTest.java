@@ -22,6 +22,7 @@ class ClientStateTest {
         assertNull(state.fullName());
         assertNull(state.activeGroupId());
         assertEquals("/", state.currentDirPath());
+        assertEquals(0L, state.lastEventId());
         assertTrue(state.cachedGroups().isEmpty());
 
         state.setUser(42L, "alice", "Alice Example");
@@ -35,13 +36,20 @@ class ClientStateTest {
         state.updateCachedGroups(List.of(new ClientState.CachedGroup(7L, "Team", "Desc", "ADMIN", "alice")));
         state.updateCachedDirectory(7L, "/docs",
                 List.of(new ClientState.CachedDirEntry("reports", true, 0L, 100L, "alice")));
+        assertTrue(state.markEventSeen(12L));
+        assertEquals(12L, state.lastEventId());
 
-        // Switching user clears active workspace and cached directories.
+        // Switching user clears active workspace, cached directories, and isolates lastEventId.
         state.setUser(99L, "bob", "Bob Example");
         assertTrue(state.isAuthenticated());
         assertNull(state.activeGroupId());
         assertEquals("/", state.currentDirPath());
+        assertEquals(0L, state.lastEventId());
         assertNull(state.cachedDirectory(7L, "/docs"));
+
+        // Re-logging in as alice restores alice's lastEventId.
+        state.setUser(42L, "alice", "Alice Example");
+        assertEquals(12L, state.lastEventId());
 
         state.setActiveGroup(8L);
         state.setCurrentDirPath("/notes");
@@ -53,6 +61,8 @@ class ClientStateTest {
         assertNull(state.activeGroupId());
         assertEquals("/", state.currentDirPath());
         assertTrue(state.cachedGroups().isEmpty());
+        // lastEventId preserved for reconnect as same user.
+        assertEquals(12L, state.lastEventId());
     }
 
     @Test
@@ -97,7 +107,7 @@ class ClientStateTest {
     }
 
     @Test
-    void applyDirRenameUpdatesExactAndDescendantPathsAndInvalidatesGroupCache() {
+    void applyEntryMoveUpdatesExactAndDescendantPathsAndInvalidatesGroupCache() {
         ClientState state = new ClientState();
         state.setActiveGroup(5L);
         state.updateCachedDirectory(5L, "/docs", List.of());
@@ -105,54 +115,93 @@ class ClientStateTest {
 
         // Exact match updates currentDirPath and clears group 5 cache.
         state.setCurrentDirPath("/docs");
-        state.applyDirRename(5L, "/docs", "/archive");
+        state.applyEntryMove(5L, "/docs", "/archive");
         assertEquals("/archive", state.currentDirPath());
         assertNull(state.cachedDirectory(5L, "/docs"));
         assertNotNull(state.cachedDirectory(6L, "/docs"));
 
         // Descendant path preserves relative suffix.
         state.setCurrentDirPath("/archive/q1/raw");
-        state.applyDirRename(5L, "/archive", "/vault");
+        state.applyEntryMove(5L, "/archive", "/vault");
         assertEquals("/vault/q1/raw", state.currentDirPath());
 
         // Sibling prefix collision (/vault2 vs /vault) is not altered.
         state.setCurrentDirPath("/vault2/sub");
-        state.applyDirRename(5L, "/vault", "/moved");
+        state.applyEntryMove(5L, "/vault", "/moved");
         assertEquals("/vault2/sub", state.currentDirPath());
 
-        // Rename in another group leaves currentDirPath untouched.
+        // Move in another group leaves currentDirPath untouched.
         state.setCurrentDirPath("/vault2/sub");
-        state.applyDirRename(6L, "/vault2", "/other");
+        state.applyEntryMove(6L, "/vault2", "/other");
         assertEquals("/vault2/sub", state.currentDirPath());
         assertNull(state.cachedDirectory(6L, "/docs"));
     }
 
     @Test
-    void applyDirDeleteResetsCurrentAndDescendantPathsToRootAndEvictsGroupCache() {
+    void applyEntryDeleteAndGroupDeleteResetPathsAndEvictCaches() {
         ClientState state = new ClientState();
         state.setActiveGroup(5L);
         state.updateCachedDirectory(5L, "/tmp", List.of());
         state.updateCachedDirectory(6L, "/tmp", List.of());
 
         state.setCurrentDirPath("/tmp");
-        state.applyDirDelete(5L, "/tmp");
+        state.applyEntryDelete(5L, "/tmp");
         assertEquals("/", state.currentDirPath());
         assertNull(state.cachedDirectory(5L, "/tmp"));
         assertNotNull(state.cachedDirectory(6L, "/tmp"));
 
         state.setCurrentDirPath("/tmp/nested/deep");
-        state.applyDirDelete(5L, "/tmp");
+        state.applyEntryDelete(5L, "/tmp");
         assertEquals("/", state.currentDirPath());
 
         // Sibling prefix collision is not reset.
         state.setCurrentDirPath("/tmp2");
-        state.applyDirDelete(5L, "/tmp");
+        state.applyEntryDelete(5L, "/tmp");
         assertEquals("/tmp2", state.currentDirPath());
 
         // Delete in inactive group clears only that group's cache.
-        state.applyDirDelete(6L, "/tmp2");
+        state.applyEntryDelete(6L, "/tmp2");
         assertEquals("/tmp2", state.currentDirPath());
         assertNull(state.cachedDirectory(6L, "/tmp"));
+
+        state.updateCachedGroups(List.of(new ClientState.CachedGroup(5L, "G5", "", "ADMIN", "alice")));
+        state.setCurrentDirPath("/sub");
+        state.applyGroupDelete(5L);
+        assertNull(state.activeGroupId());
+        assertEquals("/", state.currentDirPath());
+        assertTrue(state.cachedGroups().isEmpty());
+    }
+
+    @Test
+    void markEventSeenDeduplicatesPersistedEventsAndAllowsEphemeralEvents() {
+        ClientState state = new ClientState();
+        assertEquals(0L, state.lastEventId());
+
+        // Ephemeral events (null eventId) are never deduplicated.
+        assertTrue(state.markEventSeen(null));
+        assertTrue(state.markEventSeen(null));
+        assertEquals(0L, state.lastEventId());
+
+        // Invalid <= 0 eventIds are rejected.
+        assertFalse(state.markEventSeen(0L));
+        assertFalse(state.markEventSeen(-5L));
+
+        assertTrue(state.markEventSeen(10L));
+        assertEquals(10L, state.lastEventId());
+        assertFalse(state.markEventSeen(10L));
+
+        // Out-of-order earlier event (e.g. from EVENT_SYNC while live event 10 arrived) is accepted once.
+        assertTrue(state.markEventSeen(8L));
+        assertFalse(state.markEventSeen(8L));
+        assertEquals(10L, state.lastEventId());
+
+        // Advancing sync watermark prevents replay of <= watermark.
+        state.advanceSyncWatermark(15L);
+        assertEquals(15L, state.lastEventId());
+        assertFalse(state.markEventSeen(14L));
+        assertFalse(state.markEventSeen(15L));
+        assertTrue(state.markEventSeen(16L));
+        assertEquals(16L, state.lastEventId());
     }
 
     @Test

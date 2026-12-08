@@ -27,6 +27,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -79,11 +80,27 @@ class TransferManagerTest {
 
     private ServerConnection connectToStub(SocketHandler handler, CompletableFuture<Void> serverDone)
             throws IOException {
+        return connectToStub(104_857_600L, handler, serverDone);
+    }
+
+    private ServerConnection connectToStub(
+            long maxUploadBytes, SocketHandler handler, CompletableFuture<Void> serverDone)
+            throws IOException {
         ServerSocket ss = new ServerSocket(0);
         closeables.add(ss);
         stubExecutor.execute(() -> {
             try (Socket sock = ss.accept()) {
-                handler.handle(sock.getInputStream(), sock.getOutputStream());
+                InputStream in = sock.getInputStream();
+                OutputStream out = sock.getOutputStream();
+                Envelope helloReq = JsonCodec.fromFrame(LtvCodec.readFrame(in));
+                assertEquals("HELLO", helloReq.cmd());
+                ObjectNode helloOk = JsonCodec.newObject()
+                        .put("protocolVersion", ServerConnection.PROTOCOL_VERSION)
+                        .put("maxFrameBytes", LtvFrame.MAX_FRAME_LENGTH)
+                        .put("maxChunkBytes", LtvFrame.MAX_CHUNK_LEN)
+                        .put("maxUploadBytes", maxUploadBytes);
+                LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(helloReq.reqId(), helloOk)));
+                handler.handle(in, out);
                 serverDone.complete(null);
             } catch (Throwable t) {
                 serverDone.completeExceptionally(t);
@@ -118,7 +135,7 @@ class TransferManagerTest {
     }
 
     @Test
-    void uploadFileMultiChunkVerifiesSha256AtFinish() throws Exception {
+    void uploadFileMultiChunkWithOverwriteVerifiesSha256AtFinish() throws Exception {
         byte[] content = deterministicBytes(2500);
         String expectedSha = sha256Hex(content);
         Path localFile = tempDir.resolve("upload.bin");
@@ -134,11 +151,12 @@ class TransferManagerTest {
             assertEquals(7L, initReq.payload().path("groupId").asLong());
             assertEquals("/docs/upload.bin", initReq.payload().path("path").asText());
             assertEquals(2500L, initReq.payload().path("fileSize").asLong());
+            assertTrue(initReq.payload().path("overwrite").asBoolean());
 
             ObjectNode initOk = JsonCodec.newObject()
                     .put("transferId", transferId.toString())
                     .put("chunkSize", 1024);
-            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(initReq.reqId(), initReq.cmd(), initOk)));
+            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(initReq.reqId(), initOk)));
 
             long expectedOff = 0L;
             Envelope finishReq;
@@ -161,19 +179,25 @@ class TransferManagerTest {
             assertEquals(expectedSha, finishReq.payload().path("sha256").asText());
 
             ObjectNode finishOk = JsonCodec.newObject()
+                    .put("groupId", 7L)
                     .put("path", "/docs/upload.bin")
                     .put("size", 2500L)
-                    .put("sha256", expectedSha);
-            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(finishReq.reqId(), finishReq.cmd(), finishOk)));
+                    .put("sha256", expectedSha)
+                    .put("author", "alice")
+                    .put("modifiedAt", 123456L)
+                    .put("overwritten", true);
+            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(finishReq.reqId(), finishOk)));
         }, serverDone);
 
         List<long[]> progress = new ArrayList<>();
         TransferManager tm = new TransferManager();
         TransferManager.UploadResult res = tm.uploadFile(
-                conn, 7L, localFile, "/docs/upload.bin", (sent, total) -> progress.add(new long[]{sent, total}));
+                conn, 7L, localFile, "/docs/upload.bin", true,
+                (sent, total) -> progress.add(new long[]{sent, total}));
 
         serverDone.get(5, TimeUnit.SECONDS);
         assertTrue(res.ok());
+        assertTrue(res.overwritten());
         assertEquals("/docs/upload.bin", res.remotePath());
         assertEquals(2500L, res.size());
         assertEquals(expectedSha, res.sha256());
@@ -184,13 +208,33 @@ class TransferManagerTest {
     }
 
     @Test
+    void uploadFileEnforcesClientMaxUploadBytesFromHello() throws Exception {
+        Path localFile = tempDir.resolve("too-big.bin");
+        Files.write(localFile, deterministicBytes(2048));
+
+        CompletableFuture<Void> serverDone = new CompletableFuture<>();
+        ServerConnection conn = connectToStub(1024L, (in, out) -> {
+            // Client must reject locally before sending FILE_UPLOAD_INIT.
+            assertEquals(-1, in.read());
+        }, serverDone);
+
+        TransferManager.UploadResult res = new TransferManager().uploadFile(
+                conn, 1L, localFile, "/too-big.bin", false, null);
+        assertFalse(res.ok());
+        assertEquals("FILE_TOO_LARGE", res.errorCode());
+        assertEquals(0, res.chunksSent());
+        conn.close();
+        serverDone.get(5, TimeUnit.SECONDS);
+    }
+
+    @Test
     void uploadFileThrowsOnMissingOrNonRegularLocalFile() {
         TransferManager tm = new TransferManager();
         ServerConnection conn = new ServerConnection();
         assertThrows(IOException.class,
-                () -> tm.uploadFile(conn, 1L, tempDir.resolve("missing.bin"), "/missing.bin", null));
+                () -> tm.uploadFile(conn, 1L, tempDir.resolve("missing.bin"), "/missing.bin", false, null));
         assertThrows(IOException.class,
-                () -> tm.uploadFile(conn, 1L, tempDir, "/dir", null));
+                () -> tm.uploadFile(conn, 1L, tempDir, "/dir", false, null));
     }
 
     @Test
@@ -202,17 +246,51 @@ class TransferManagerTest {
         ServerConnection conn = connectToStub((in, out) -> {
             Envelope initReq = JsonCodec.fromFrame(LtvCodec.readFrame(in));
             LtvCodec.writeFrame(out, JsonCodec.toFrame(
-                    Envelope.error(initReq.reqId(), initReq.cmd(), "PERMISSION_DENIED", "Read-only")));
+                    Envelope.error(initReq.reqId(), "FORBIDDEN_NOT_ADMIN", "Overwrite requires admin")));
         }, serverDone);
 
         TransferManager.UploadResult res = new TransferManager().uploadFile(
-                conn, 3L, localFile, "/denied.bin", null);
+                conn, 3L, localFile, "/denied.bin", true, null);
 
         serverDone.get(5, TimeUnit.SECONDS);
         assertFalse(res.ok());
-        assertEquals("PERMISSION_DENIED", res.errorCode());
-        assertEquals("Read-only", res.errorMessage());
+        assertEquals("FORBIDDEN_NOT_ADMIN", res.errorCode());
+        assertEquals("Overwrite requires admin", res.errorMessage());
         assertEquals(0, res.chunksSent());
+    }
+
+    @Test
+    void uploadFileAbortsImmediatelyOnTransferFailedEvent() throws Exception {
+        Path localFile = tempDir.resolve("fail-mid.bin");
+        Files.write(localFile, deterministicBytes(1024));
+        UUID transferId = UUID.fromString("77777777-7777-7777-7777-777777777777");
+
+        CompletableFuture<Void> serverDone = new CompletableFuture<>();
+        ServerConnection conn = connectToStub((in, out) -> {
+            Envelope initReq = JsonCodec.fromFrame(LtvCodec.readFrame(in));
+            ObjectNode initOk = JsonCodec.newObject()
+                    .put("transferId", transferId.toString())
+                    .put("chunkSize", 512);
+            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(initReq.reqId(), initOk)));
+
+            // Read first chunk, then push TRANSFER_FAILED without waiting for/replying to FINISH.
+            LtvFrame firstChunk = LtvCodec.readFrame(in);
+            assertTrue(firstChunk.isBinaryChunk());
+            ObjectNode failPayload = JsonCodec.newObject()
+                    .put("transferId", transferId.toString())
+                    .put("direction", "UPLOAD")
+                    .put("code", "TRANSFER_TIMEOUT")
+                    .put("message", "Upload watchdog expired");
+            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.event("TRANSFER_FAILED", failPayload)));
+        }, serverDone);
+
+        TransferManager.UploadResult res = new TransferManager().uploadFile(
+                conn, 1L, localFile, "/fail-mid.bin", false, null);
+
+        serverDone.get(5, TimeUnit.SECONDS);
+        assertFalse(res.ok());
+        assertEquals("TRANSFER_TIMEOUT", res.errorCode());
+        assertEquals("Upload watchdog expired", res.errorMessage());
     }
 
     @Test
@@ -227,7 +305,7 @@ class TransferManagerTest {
             ObjectNode initOk = JsonCodec.newObject()
                     .put("transferId", transferId.toString())
                     .put("chunkSize", 512);
-            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(initReq.reqId(), initReq.cmd(), initOk)));
+            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(initReq.reqId(), initOk)));
 
             Envelope finishReq;
             while (true) {
@@ -238,11 +316,11 @@ class TransferManagerTest {
                 }
             }
             LtvCodec.writeFrame(out, JsonCodec.toFrame(
-                    Envelope.error(finishReq.reqId(), finishReq.cmd(), "HASH_MISMATCH", "Corrupt staging")));
+                    Envelope.error(finishReq.reqId(), "HASH_MISMATCH", "Corrupt staging")));
         }, serverDone1);
 
         TransferManager.UploadResult finishErr = new TransferManager().uploadFile(
-                conn1, 1L, localFile, "/mid.bin", null);
+                conn1, 1L, localFile, "/mid.bin", false, null);
         serverDone1.get(5, TimeUnit.SECONDS);
         assertFalse(finishErr.ok());
         assertEquals("HASH_MISMATCH", finishErr.errorCode());
@@ -254,13 +332,13 @@ class TransferManagerTest {
             ObjectNode initOk = JsonCodec.newObject()
                     .put("transferId", UUID.randomUUID().toString())
                     .put("chunkSize", 512);
-            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(initReq.reqId(), initReq.cmd(), initOk)));
+            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(initReq.reqId(), initOk)));
             // Read first chunk, then drop connection abruptly before finish.
             LtvCodec.readFrame(in);
         }, serverDone2);
 
         assertThrows(IOException.class,
-                () -> new TransferManager().uploadFile(conn2, 1L, localFile, "/drop.bin", null));
+                () -> new TransferManager().uploadFile(conn2, 1L, localFile, "/drop.bin", false, null));
         serverDone2.get(5, TimeUnit.SECONDS);
     }
 
@@ -275,6 +353,8 @@ class TransferManagerTest {
         ServerConnection conn = connectToStub((in, out) -> {
             Envelope initReq = JsonCodec.fromFrame(LtvCodec.readFrame(in));
             assertEquals("FILE_DOWNLOAD_INIT", initReq.cmd());
+            assertEquals("/fresh.bin", initReq.payload().path("path").asText());
+            assertTrue(initReq.payload().path("filePath").isMissingNode());
             assertEquals(0L, initReq.payload().path("offset").asLong());
 
             ObjectNode initOk = JsonCodec.newObject()
@@ -282,7 +362,7 @@ class TransferManagerTest {
                     .put("fileSize", content.length)
                     .put("sha256", expectedSha)
                     .put("offset", 0L);
-            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(initReq.reqId(), initReq.cmd(), initOk)));
+            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(initReq.reqId(), initOk)));
             sendChunks(out, transferId, content, 0, 1000);
         }, serverDone);
 
@@ -314,6 +394,7 @@ class TransferManagerTest {
         ServerConnection conn = connectToStub((in, out) -> {
             Envelope initReq = JsonCodec.fromFrame(LtvCodec.readFrame(in));
             assertEquals("FILE_DOWNLOAD_INIT", initReq.cmd());
+            assertEquals("/resume.bin", initReq.payload().path("path").asText());
             assertEquals(1000L, initReq.payload().path("offset").asLong());
 
             ObjectNode initOk = JsonCodec.newObject()
@@ -321,7 +402,7 @@ class TransferManagerTest {
                     .put("fileSize", content.length)
                     .put("sha256", expectedSha)
                     .put("offset", 1000L);
-            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(initReq.reqId(), initReq.cmd(), initOk)));
+            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(initReq.reqId(), initOk)));
             sendChunks(out, transferId, content, 1000, 1000);
         }, serverDone);
 
@@ -350,7 +431,7 @@ class TransferManagerTest {
             Envelope firstReq = JsonCodec.fromFrame(LtvCodec.readFrame(in));
             assertEquals(4000L, firstReq.payload().path("offset").asLong());
             LtvCodec.writeFrame(out, JsonCodec.toFrame(
-                    Envelope.error(firstReq.reqId(), firstReq.cmd(), "INVALID_OFFSET", "Offset exceeds file size")));
+                    Envelope.error(firstReq.reqId(), "INVALID_OFFSET", "Offset exceeds file size")));
 
             Envelope retryReq = JsonCodec.fromFrame(LtvCodec.readFrame(in));
             assertEquals(0L, retryReq.payload().path("offset").asLong());
@@ -359,7 +440,7 @@ class TransferManagerTest {
                     .put("fileSize", content.length)
                     .put("sha256", expectedSha)
                     .put("offset", 0L);
-            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(retryReq.reqId(), retryReq.cmd(), initOk)));
+            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(retryReq.reqId(), initOk)));
             sendChunks(out, transferId, content, 0, 1024);
         }, serverDone);
 
@@ -395,10 +476,9 @@ class TransferManagerTest {
                     .put("fileSize", content.length)
                     .put("sha256", expectedSha)
                     .put("offset", 1000L);
-            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(firstReq.reqId(), firstReq.cmd(), initOk1)));
+            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(firstReq.reqId(), initOk1)));
             sendChunks(out, transferId1, content, 1000, 1000);
 
-            // Client detects SHA-256 mismatch, deletes .part, and restarts from offset 0.
             Envelope retryReq = JsonCodec.fromFrame(LtvCodec.readFrame(in));
             assertEquals(0L, retryReq.payload().path("offset").asLong());
             ObjectNode initOk2 = JsonCodec.newObject()
@@ -406,7 +486,7 @@ class TransferManagerTest {
                     .put("fileSize", content.length)
                     .put("sha256", expectedSha)
                     .put("offset", 0L);
-            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(retryReq.reqId(), retryReq.cmd(), initOk2)));
+            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(retryReq.reqId(), initOk2)));
             sendChunks(out, transferId2, content, 0, 1000);
         }, serverDone);
 
@@ -419,7 +499,6 @@ class TransferManagerTest {
         assertArrayEquals(content, Files.readAllBytes(destFile));
         assertFalse(Files.exists(partFile));
 
-        // Fresh download (offset=0) receiving corrupted server bytes returns HASH_MISMATCH with no target file.
         Path freshFailDest = tempDir.resolve("fresh-corrupt.bin");
         CompletableFuture<Void> serverDone2 = new CompletableFuture<>();
         ServerConnection conn2 = connectToStub((in, out) -> {
@@ -430,7 +509,7 @@ class TransferManagerTest {
                     .put("fileSize", 100L)
                     .put("sha256", expectedSha)
                     .put("offset", 0L);
-            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), req.cmd(), initOk)));
+            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), initOk)));
             sendChunks(out, tid, new byte[100], 0, 100);
         }, serverDone2);
 
@@ -450,7 +529,7 @@ class TransferManagerTest {
         ServerConnection conn = connectToStub((in, out) -> {
             Envelope req = JsonCodec.fromFrame(LtvCodec.readFrame(in));
             LtvCodec.writeFrame(out, JsonCodec.toFrame(
-                    Envelope.error(req.reqId(), req.cmd(), "LOCK_CONFLICT", "File is locked by upload")));
+                    Envelope.error(req.reqId(), "LOCK_CONFLICT", "File is locked by upload")));
         }, serverDone);
 
         TransferManager.DownloadResult res = new TransferManager().downloadFile(
@@ -460,6 +539,96 @@ class TransferManagerTest {
         assertFalse(res.ok());
         assertEquals("LOCK_CONFLICT", res.errorCode());
         assertEquals("File is locked by upload", res.errorMessage());
+        assertFalse(Files.exists(destFile));
+    }
+
+    @Test
+    void downloadFileFailsFastOnTransferFailedEvent() throws Exception {
+        byte[] content = deterministicBytes(3000);
+        String expectedSha = sha256Hex(content);
+        UUID transferId = UUID.fromString("88888888-8888-8888-8888-888888888888");
+        Path destFile = tempDir.resolve("mid-fail.bin");
+
+        CompletableFuture<Void> serverDone = new CompletableFuture<>();
+        ServerConnection conn = connectToStub((in, out) -> {
+            Envelope req = JsonCodec.fromFrame(LtvCodec.readFrame(in));
+            ObjectNode initOk = JsonCodec.newObject()
+                    .put("transferId", transferId.toString())
+                    .put("fileSize", content.length)
+                    .put("sha256", expectedSha)
+                    .put("offset", 0L);
+            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), initOk)));
+            // Send first 1000 bytes, then push TRANSFER_FAILED.
+            LtvCodec.writeFrame(out, LtvFrame.binaryChunk(transferId, 0L, content, 0, 1000));
+            ObjectNode failPayload = JsonCodec.newObject()
+                    .put("transferId", transferId.toString())
+                    .put("direction", "DOWNLOAD")
+                    .put("code", "INTERNAL_ERROR")
+                    .put("message", "Storage I/O failure");
+            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.event("TRANSFER_FAILED", failPayload)));
+        }, serverDone);
+
+        TransferManager.DownloadResult res = new TransferManager().downloadFile(
+                conn, 5L, "/mid-fail.bin", destFile, true, null);
+
+        serverDone.get(5, TimeUnit.SECONDS);
+        assertFalse(res.ok());
+        assertEquals("INTERNAL_ERROR", res.errorCode());
+        assertEquals("Storage I/O failure", res.errorMessage());
+        assertFalse(Files.exists(destFile));
+    }
+
+    @Test
+    void abortDownloadSendsFileDownloadAbortAndUnblocksActiveDownload() throws Exception {
+        byte[] content = deterministicBytes(4096);
+        String expectedSha = sha256Hex(content);
+        UUID transferId = UUID.fromString("99999999-9999-9999-9999-999999999999");
+        Path destFile = tempDir.resolve("aborted.bin");
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch allowClose = new CountDownLatch(1);
+
+        CompletableFuture<Void> serverDone = new CompletableFuture<>();
+        ServerConnection conn = connectToStub((in, out) -> {
+            Envelope initReq = JsonCodec.fromFrame(LtvCodec.readFrame(in));
+            assertEquals("FILE_DOWNLOAD_INIT", initReq.cmd());
+            ObjectNode initOk = JsonCodec.newObject()
+                    .put("transferId", transferId.toString())
+                    .put("fileSize", content.length)
+                    .put("sha256", expectedSha)
+                    .put("offset", 0L);
+            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(initReq.reqId(), initOk)));
+            LtvCodec.writeFrame(out, LtvFrame.binaryChunk(transferId, 0L, content, 0, 1024));
+
+            Envelope abortReq = JsonCodec.fromFrame(LtvCodec.readFrame(in));
+            assertEquals("FILE_DOWNLOAD_ABORT", abortReq.cmd());
+            assertEquals(transferId.toString(), abortReq.payload().path("transferId").asText());
+            ObjectNode abortOk = JsonCodec.newObject()
+                    .put("transferId", transferId.toString())
+                    .put("aborted", true);
+            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(abortReq.reqId(), abortOk)));
+            assertTrue(allowClose.await(5, TimeUnit.SECONDS));
+        }, serverDone);
+
+        TransferManager tm = new TransferManager();
+        CompletableFuture<TransferManager.DownloadResult> dlFuture = CompletableFuture.supplyAsync(() -> {
+            try {
+                return tm.downloadFile(conn, 5L, "/aborted.bin", destFile, true, null,
+                        tid -> started.countDown());
+            } catch (IOException e) {
+                throw new RuntimeException(e);
+            }
+        });
+
+        assertTrue(started.await(5, TimeUnit.SECONDS));
+        Envelope abortResp = tm.abortDownload(conn, transferId);
+        assertTrue(abortResp.isOk());
+        assertTrue(abortResp.payload().path("aborted").asBoolean());
+
+        TransferManager.DownloadResult dlRes = dlFuture.get(5, TimeUnit.SECONDS);
+        allowClose.countDown();
+        serverDone.get(5, TimeUnit.SECONDS);
+        assertFalse(dlRes.ok());
+        assertEquals("TRANSFER_ABORTED", dlRes.errorCode());
         assertFalse(Files.exists(destFile));
     }
 }

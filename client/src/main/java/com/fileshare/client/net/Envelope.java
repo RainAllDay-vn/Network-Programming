@@ -25,12 +25,6 @@ import java.util.Objects;
 @JsonPropertyOrder({"kind", "reqId", "cmd", "event", "eventId", "payload", "error"})
 public final class Envelope {
 
-    /**
-     * Temporary compile bridge for legacy v1 tests until Task 7 updates them.
-     */
-    @Deprecated
-    public static final int PROTOCOL_VERSION = 2;
-
     public static final String KIND_REQUEST = "REQUEST";
     public static final String KIND_RESPONSE = "RESPONSE";
     public static final String KIND_EVENT = "EVENT";
@@ -101,14 +95,6 @@ public final class Envelope {
                 null);
     }
 
-    /**
-     * Temporary v1 compile bridge; delegates to {@link #ok(String, JsonNode)}.
-     */
-    @Deprecated
-    public static Envelope ok(String reqId, String cmd, JsonNode payload) {
-        return ok(reqId, payload);
-    }
-
     public static Envelope error(String reqId, String code, String message) {
         return new Envelope(
                 KIND_RESPONSE,
@@ -118,14 +104,6 @@ public final class Envelope {
                 null,
                 null,
                 new ErrorInfo(requireNonBlank(code, "code"), Objects.requireNonNull(message, "message")));
-    }
-
-    /**
-     * Temporary v1 compile bridge; delegates to {@link #error(String, String, String)}.
-     */
-    @Deprecated
-    public static Envelope error(String reqId, String cmd, String code, String message) {
-        return error(reqId, code, message);
     }
 
     /**
@@ -196,22 +174,6 @@ public final class Envelope {
 
     public boolean isOk() {
         return KIND_RESPONSE.equals(kind) && error == null;
-    }
-
-    /**
-     * Temporary compile bridge for legacy v1 tests until updated.
-     */
-    @Deprecated
-    public int v() {
-        return PROTOCOL_VERSION;
-    }
-
-    /**
-     * Temporary compile bridge for legacy v1 tests until updated.
-     */
-    @Deprecated
-    public Boolean ok() {
-        return KIND_RESPONSE.equals(kind) ? (error == null) : null;
     }
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
