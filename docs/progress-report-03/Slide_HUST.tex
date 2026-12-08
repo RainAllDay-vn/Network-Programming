@@ -298,6 +298,25 @@ The server checks transfer ownership and the next byte offset. Accepted chunks h
 }
 \end{frame}
 
+\begin{frame}{The server stages an upload and publishes it in one step}
+\small
+\begingroup\footnotesize\renewcommand{\arraystretch}{1.38}%
+\begin{tabularx}{\linewidth}{@{}p{3.15cm}Y@{}}
+\toprule
+\textbf{Phase} & \textbf{What the server does} \\
+\midrule
+\texttt{FILE\_UPLOAD\_INIT} & Checks the path, its parent folder, that the target is free, and one upload per connection. Opens \texttt{.tmp/.upload\_<transferId>.tmp}, outside every group folder. \\
+Type \texttt{0x01} chunks & Each offset must equal the bytes received so far, within \texttt{fileSize}. Appends the bytes and updates a running SHA-256. \\
+\texttt{FILE\_UPLOAD\_FINISH} & Checks the byte count, then compares its own digest with the client's. \\
+Commit & Under the group's exclusive lock, checks membership and the target again, moves the file into the group with one atomic rename, and records it in \texttt{entries.csv}. If recording fails, it deletes the moved file. \\
+\bottomrule
+\end{tabularx}\endgroup
+\medskip
+\begin{block}{Why stage first}
+Members never see a partial or unverified file. The exclusive lock covers only the commit, not the transfer. Any failure just deletes one staging file.
+\end{block}
+\end{frame}
+
 \begin{frame}{Download reply and resume schema}
 \small
 \contract{
@@ -322,16 +341,69 @@ An offset outside the file range returns \texttt{INVALID\_OFFSET}. If the group 
 }
 \end{frame}
 
-\begin{frame}{How the server handles busy groups and interrupted transfers}
+\begin{frame}{The client verifies a download before giving it its final name}
 \small
-\begin{block}{Concurrent access}
-Downloads hold a shared lock for their group. A rename, delete, or upload commit needs an exclusive lock for that same group. If the lock is busy, the server replies with \texttt{LOCK\_CONFLICT}.
+\begin{enumerate}
+  \setlength{\itemsep}{0.14cm}
+  \item \textbf{Ready before asking.} The client opens a chunk queue before it sends \texttt{FILE\_DOWNLOAD\_INIT}, because chunks follow the reply immediately.
+  \item \textbf{One stream, in order.} It skips chunks with another UUID, rejects an offset other than the bytes already written, and stops after 15\,s without a chunk.
+  \item \textbf{Hash while writing.} Bytes go to \texttt{<name>.part} and into a running SHA-256. On resume, it hashes the existing \texttt{.part} first, so the digest covers the whole file.
+  \item \textbf{Save only when proven.} If the size and digest match the INIT reply, it renames \texttt{.part} to the final name in one atomic move.
+\end{enumerate}
+\begin{block}{Recovery from a stale \texttt{.part}}
+If the server answers \texttt{INVALID\_OFFSET}, or a resumed file fails the digest check, the client deletes the \texttt{.part} and downloads once more from offset 0.
 \end{block}
-\begin{block}{Interrupted upload}
-The server discards the staged file on disconnect or timeout. Failed size and digest checks also prevent publication. The client can start a fresh upload.
+\end{frame}
+
+\begin{frame}[fragile]{The group read lock keeps a file stable while it streams}
+\small
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.44\textwidth}
+\footnotesize
+\begin{block}{One read-write lock per group}
+\textbf{Shared:} \texttt{DIR\_LIST}, \texttt{FILE\_INFO}, and each download, from INIT until its last chunk is sent.\\[0.12cm]
+\textbf{Exclusive:} folder create, rename, delete, and upload commit.\\[0.12cm]
+\textbf{None:} upload INIT and chunks.
 \end{block}
-\begin{block}{Interrupted download}
-The client can request a new stream starting at the size of its local \texttt{.part} file. It verifies the full file before saving it under the final name.
+\begin{block}{No waiting}
+\texttt{tryLock} either succeeds or returns \texttt{LOCK\_CONFLICT} at once, so no request waits and no deadlock can form. The lock is released after the stream, even if the socket fails.
+\end{block}
+\end{column}
+\begin{column}{0.53\textwidth}
+\footnotesize
+\begin{block}{Bob downloads 100\,KB while Alice deletes it}
+\scriptsize
+\begin{verbatim}
+52.619 TX bob    0x01 offset=0     chunkLen=32768
+52.620 TX alice  r30 FILE_DELETE ok=false
+                 code=LOCK_CONFLICT
+52.925 TX bob    0x01 offset=32768 chunkLen=32768
+53.229 TX bob    0x01 offset=65536 chunkLen=32768
+53.533 TX bob    0x01 offset=98304 chunkLen=1696
+53.539 TX alice  r31 FILE_DELETE ok=true
+\end{verbatim}
+\end{block}
+\scriptsize Server TX lines, shortened, from a local run on \texttt{dev} with \texttt{-{}-download-chunk-delay-ms 300}. Other members can download the same file in parallel.
+\end{column}
+\end{columns}
+\end{frame}
+
+\begin{frame}{What happens when a transfer stops halfway}
+\small
+\begingroup\footnotesize\renewcommand{\arraystretch}{1.2}%
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{2.9cm}YY@{}}
+\toprule
+\textbf{Interruption} & \textbf{Upload} & \textbf{Download} \\
+\midrule
+Client disconnects & Closing the session deletes the staging file. Uploads do not resume; the client uploads again. & Sending fails, streaming stops, and the read lock is released. The client keeps its \texttt{.part}. \\
+Client stops sending & A watchdog removes uploads idle for 30\,s. A later FINISH gets \texttt{INVALID\_TRANSFER}. & The client gives up after 15\,s without a chunk and can resume later. \\
+Wrong size or digest & FINISH fails. Nothing is published. & The client reports the mismatch. No final file appears. \\
+Server stops & On restart the server empties \texttt{.tmp/} and reconciles \texttt{entries.csv} with the group folders. & The client resumes from its \texttt{.part} once the server is back. \\
+\bottomrule
+\end{tabularx}\endgroup
+\medskip
+\begin{block}{Invariant}
+Group files, and downloads without \texttt{.part}, are always complete and verified.
 \end{block}
 \end{frame}
 
