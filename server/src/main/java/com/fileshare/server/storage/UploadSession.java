@@ -32,6 +32,7 @@ public final class UploadSession {
     private long nextOffset;
     private boolean closed;
     private boolean committed;
+    private boolean aborted;
     private String finalizedSha256;
     private volatile long lastActivityMillis;
 
@@ -120,6 +121,15 @@ public final class UploadSession {
         this.committed = true;
     }
 
+    synchronized boolean isAborted() {
+        return aborted;
+    }
+
+    synchronized void markAborted() {
+        this.aborted = true;
+        this.closed = true;
+    }
+
     void touchActivity() {
         this.lastActivityMillis = System.currentTimeMillis();
     }
@@ -164,6 +174,9 @@ public final class UploadSession {
     }
 
     synchronized void abortAndDelete() {
+        if (!committed) {
+            aborted = true;
+        }
         closed = true;
         if (stagingOut != null) {
             try {

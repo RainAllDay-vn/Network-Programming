@@ -26,6 +26,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -338,6 +339,57 @@ class UploadAndDownloadUnitTest {
         assertEquals("UPLOAD", ev.event().payload().get("direction").asText());
         assertEquals("TRANSFER_ABORTED", ev.event().payload().get("code").asText());
         assertEquals("Kicked from group", ev.event().payload().get("message").asText());
+    }
+
+    @Test
+    void abortGroupUserUploadsDoesNotAbortCommittedSessionAndPreventsLateFinishCommit() throws Exception {
+        byte[] payload = "race-guard-payload".getBytes(StandardCharsets.UTF_8);
+        String expectedSha = sha256Hex(payload);
+        List<RecordedEvent> events = new CopyOnWriteArrayList<>();
+        uploadStagingManager.setSessionEventEmitter((connId, env) -> events.add(new RecordedEvent(connId, env)));
+
+        // Case 1: Session commits while abortGroupUserUploads waits on session monitor
+        UploadSession committingSession = uploadStagingManager.initUpload(
+                "conn-commit-race", alice.userId(), alice.username(), group.groupId(), "/committed-race.txt", payload.length, false);
+        uploadStagingManager.ingestChunk("conn-commit-race", committingSession.transferId(), 0L, payload);
+
+        CountDownLatch monitorEntered = new CountDownLatch(1);
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<Integer> abortFuture;
+            synchronized (committingSession) {
+                abortFuture = executor.submit(() -> uploadStagingManager.abortGroupUserUploads(
+                        group.groupId(), alice.userId(), "TRANSFER_ABORTED", "Kicked during commit"));
+                monitorEntered.countDown();
+                Thread.sleep(40L);
+                committingSession.markCommitted();
+            }
+            assertEquals(0, abortFuture.get(2, TimeUnit.SECONDS));
+            assertTrue(events.isEmpty());
+            assertTrue(uploadStagingManager.hasActiveUpload("conn-commit-race"));
+        } finally {
+            executor.shutdownNow();
+        }
+        uploadStagingManager.abortConnectionTransfers("conn-commit-race");
+        assertTrue(events.isEmpty());
+
+        // Case 2: Aborted session cannot subsequently be committed by finishUpload
+        UploadSession abortedSession = uploadStagingManager.initUpload(
+                "conn-abort-before-finish", alice.userId(), alice.username(), group.groupId(), "/aborted-late.txt", payload.length, false);
+        uploadStagingManager.ingestChunk("conn-abort-before-finish", abortedSession.transferId(), 0L, payload);
+
+        int aborted = uploadStagingManager.abortGroupUserUploads(
+                group.groupId(), alice.userId(), "TRANSFER_ABORTED", "Kicked before finish");
+        assertEquals(1, aborted);
+        assertEquals(1, events.size());
+
+        FileMetadataStore.FileStoreException lateFinish = assertThrows(
+                FileMetadataStore.FileStoreException.class,
+                () -> uploadStagingManager.finishUpload(
+                        "conn-abort-before-finish", abortedSession.transferId(), expectedSha));
+        assertEquals("INVALID_TRANSFER", lateFinish.errorCode());
+        assertTrue(Files.notExists(abortedSession.destDiskPath()));
+        assertTrue(Files.notExists(abortedSession.stagingPath()));
     }
 
     @Test

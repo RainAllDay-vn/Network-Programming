@@ -250,8 +250,12 @@ public final class UploadStagingManager implements AutoCloseable {
         for (UploadSession session : activeByConnId.values()) {
             boolean removed = false;
             synchronized (session) {
-                if (!session.isCommitted() && now - session.lastActivityMillis() >= idleTimeoutMs) {
-                    removed = activeByConnId.remove(session.connId(), session);
+                if (!session.isCommitted()
+                        && !session.isAborted()
+                        && now - session.lastActivityMillis() >= idleTimeoutMs
+                        && activeByConnId.remove(session.connId(), session)) {
+                    session.markAborted();
+                    removed = true;
                 }
             }
             if (removed) {
@@ -332,7 +336,16 @@ public final class UploadStagingManager implements AutoCloseable {
         int aborted = 0;
         for (UploadSession session : activeByConnId.values()) {
             if (session.groupId() == groupId && session.userId() == userId) {
-                if (activeByConnId.remove(session.connId(), session)) {
+                boolean removed = false;
+                synchronized (session) {
+                    if (!session.isCommitted()
+                            && !session.isAborted()
+                            && activeByConnId.remove(session.connId(), session)) {
+                        session.markAborted();
+                        removed = true;
+                    }
+                }
+                if (removed) {
                     if (reasonCode != null && !reasonCode.isBlank()) {
                         emitTransferFailed(session.connId(), session.transferId(), reasonCode, message);
                     }
@@ -468,7 +481,7 @@ public final class UploadStagingManager implements AutoCloseable {
 
         UploadSession session = requireOwnedTransfer(connId, transferId);
         synchronized (session) {
-            if (session.isCommitted() || activeByConnId.get(connId) != session) {
+            if (session.isCommitted() || session.isAborted() || activeByConnId.get(connId) != session) {
                 throw new FileMetadataStore.FileStoreException(
                         "INVALID_TRANSFER",
                         "No active upload transfer found for transferId=" + transferId);
@@ -576,17 +589,31 @@ public final class UploadStagingManager implements AutoCloseable {
 
     public void abortUpload(String connId, UUID transferId) throws FileMetadataStore.FileStoreException {
         UploadSession session = requireOwnedTransfer(connId, transferId);
-        activeByConnId.remove(connId, session);
-        session.abortAndDelete();
+        synchronized (session) {
+            if (session.isCommitted() || session.isAborted() || activeByConnId.get(connId) != session) {
+                throw new FileMetadataStore.FileStoreException(
+                        "INVALID_TRANSFER",
+                        "No active upload transfer found for transferId=" + transferId);
+            }
+            activeByConnId.remove(connId, session);
+            session.abortAndDelete();
+        }
     }
 
     public void abortConnectionTransfers(String connId) {
         if (connId == null) {
             return;
         }
-        UploadSession session = activeByConnId.remove(connId);
-        if (session != null) {
-            session.abortAndDelete();
+        UploadSession session = activeByConnId.get(connId);
+        if (session == null) {
+            return;
+        }
+        synchronized (session) {
+            if (!session.isCommitted()
+                    && !session.isAborted()
+                    && activeByConnId.remove(connId, session)) {
+                session.abortAndDelete();
+            }
         }
     }
 
