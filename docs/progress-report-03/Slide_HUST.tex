@@ -224,8 +224,7 @@ The decoder rejects the length and the server closes the affected connection bef
 
 \section{Accounts and group workspace}
 
-\begin{frame}{How the server routes, guards, and stores requests}
-\vspace{-0.15cm}
+\begin{frame}[c]{How the server routes requests}
 \begin{center}
 \begin{tikzpicture}[
   gate/.style={rectangle,rounded corners=3pt,draw=hustprimary,thick,fill=secbg,text width=2.95cm,minimum height=1.75cm,align=center,font=\scriptsize,inner sep=4pt},
@@ -236,8 +235,8 @@ The decoder rejects the length and the server closes the affected connection bef
 ]
 \node[gate] (g1) {\textbf{1. Dispatch}\\[2pt]\texttt{RequestRouter}\\\texttt{.route()}\\[3pt]{\tiny Valid \texttt{REQUEST} \&\\known \texttt{cmd}}};
 \node[gate,right=0.45cm of g1] (g2) {\textbf{2. Session}\\[2pt]\texttt{RbacGuard}\\\texttt{.authorize()}\\[3pt]{\tiny \texttt{CONNECTED} vs.\\bound \texttt{AUTHENTICATED}}};
-\node[gate,right=0.45cm of g2] (g3) {\textbf{3. Group Role}\\[2pt]\texttt{RbacGuard} /\\\texttt{GroupStore}\\[3pt]{\tiny Member vs. Admin\\for target \texttt{groupId}}};
-\node[pass,right=0.45cm of g3] (g4) {\textbf{4. Lock \& Store}\\[2pt]\texttt{GroupLockManager}\\\texttt{resolveSafePath()}\\[3pt]{\tiny \texttt{User/Group/File}\\CSV + disk $\rightarrow$ reply}};
+\node[gate,right=0.45cm of g2] (g3) {\textbf{3. Group Role}\\[2pt]\texttt{RbacGuard} \\[3pt]{\tiny Member vs. Admin\\for target \texttt{groupId}}};
+\node[pass,right=0.45cm of g3] (g4) {\textbf{4. Execution}\\[5pt]{\tiny \texttt{User/Group/File}\\CSV + disk $\rightarrow$ reply}};
 
 \draw[arr] (g1) -- (g2);
 \draw[arr] (g2) -- (g3);
@@ -253,16 +252,17 @@ The decoder rejects the length and the server closes the affected connection bef
 \draw[failarr] (g3) -- (f3);
 \draw[-{Stealth[length=4pt]},thick,draw=secpass] (g4) -- (f4);
 \end{tikzpicture}
-\end{center}
-\vspace{0.05cm}
+
+\vspace{0.35cm}
 \footnotesize
 \begin{tikzpicture}
-\node[rounded corners=3pt,draw=hustprimary!50,fill=secneutralbg,text width=14.4cm,inner sep=5pt] {%
-  \textbf{\color{hustprimary}Key ownership:} \texttt{RbacGuard} guards workspace/transfer handlers; \texttt{GroupStore} enforces group-management roles; \texttt{FileMetadataStore} resolves safe paths. \textbf{Who decides whether Bob may delete?} \texttt{RbacGuard.requireGroupAdmin()} inside \texttt{handleFileDelete()}—before any write lock or disk change.};
+\node[rounded corners=3pt,draw=hustprimary!50,fill=secneutralbg,text width=13.92cm,inner sep=5pt] {%
+  \textbf{\color{hustprimary}Key ownership:} First, we check what the Client want to do? Then we check who they are and what are their role? After all check passes, we excute the Client command.};
 \end{tikzpicture}
+\end{center}
 \end{frame}
 
-\begin{frame}{Session lifecycle: registration, login, and logout}
+\begin{frame}{Session lifecycle}
 \vspace{-0.1cm}
 \begin{columns}[T,onlytextwidth]
   \begin{column}{0.38\textwidth}
@@ -295,14 +295,22 @@ The decoder rejects the length and the server closes the affected connection bef
       \bottomrule
     \end{tabularx}
     \par\medskip
-    \begin{block}{Validation in \texttt{UserStore} (\texttt{users.csv}) \& \texttt{RbacGuard}}
+    \begin{block}{Validation in \texttt{UserStore} (\texttt{users.csv})}
     \footnotesize
-    Username: 3--32 chars (\texttt{[a-zA-Z0-9\_.-]}); password: $\geq 4$ chars; full name: 1--100 chars.
+    Username: 3--32 chars (\texttt{[a-zA-Z0-9\_.-]}); \\
+    password: $\geq 4$ chars; \\
+    full name: 1--100 chars.
     \par\smallskip
     Errors: \errcode{USERNAME\_TAKEN} \;\errcode{INVALID\_CREDENTIALS} \;\errcode{ALREADY\_AUTHENTICATED}
     \end{block}
   \end{column}
 \end{columns}
+\end{frame}
+
+\begin{frame}[c]{Session evidence: login and logout over one TCP connection}
+\small Client connects to \texttt{127.0.0.1:9090}, logs in as \texttt{long1}, and logs out while keeping the socket open.
+\terminalshot{login-logout.png}{4.70cm}
+\footnotesize State moves \texttt{DISCONNECTED} $\rightarrow$ \texttt{CONNECTED} (\texttt{guest}) $\rightarrow$ \texttt{AUTHENTICATED} (\texttt{user=long1, id=2}) after \texttt{AUTH\_LOGIN} (\texttt{r1}), then back to \texttt{CONNECTED} (\texttt{guest}) after \texttt{AUTH\_LOGOUT} (\texttt{r2}).
 \end{frame}
 
 \begin{frame}{Group creation, discovery, and membership queries}
@@ -324,6 +332,12 @@ The decoder rejects the length and the server closes the affected connection bef
 }
 \par\vspace{0.06cm}
 \scriptsize\texttt{GroupStore} (\texttt{groups.csv}, \texttt{memberships.csv}): \texttt{groupId} $>0$; \texttt{groupName} is 3--64 chars; unjoined groups return \texttt{role: "NONE"}.
+\end{frame}
+
+\begin{frame}[c]{Group creation, listing, and incoming join notification}
+\small \texttt{long1} creates \texttt{New group} (\texttt{r4}), lists groups (\texttt{r5}), and receives \texttt{long2}'s join event.
+\terminalshot{group-admin-new-group.png}{4.85cm}
+\footnotesize \texttt{GROUP\_CREATE} assigns \texttt{role="ADMIN"} (\texttt{groupId=1}); \texttt{long2}'s request triggers \texttt{EVENT: JOIN\_REQUESTED}.
 \end{frame}
 
 \begin{frame}{Join approval sequence and real-time event fan-out}
@@ -389,13 +403,19 @@ The decoder rejects the length and the server closes the affected connection bef
 \scriptsize Persisted in \texttt{GroupStore} (\texttt{join\_requests.csv}). \texttt{joinRequestId} $>0$; \texttt{GROUP\_JOIN\_LIST} requires group admin role.
 \end{frame}
 
-\begin{frame}{One join approval produces two different outputs}
-\small Alice runs \texttt{gcreate ProtocolDemo}. Bob runs \texttt{gjoin <groupId>}. After receiving \texttt{JOIN\_REQUESTED}, Alice runs \texttt{greview <requestId> ACCEPT}.
-\demowalkthrough{04-membership.png}{Review response and acceptance event}{%
-  \texttt{RequestRouter.handleGroupJoinReview()} checks Alice's admin role, updates \texttt{GroupStore}, and sends her reply plus an \texttt{OutboundEvent} via \texttt{SessionRegistry}.
-}{%
-  Alice receives a \texttt{RESPONSE} with her \texttt{reqId} (\texttt{r6}). Bob receives a separate \texttt{JOIN\_ACCEPTED} event with \texttt{joinRequestId=1} and can now select the group.
-}
+\begin{frame}[c]{Admin review: listing pending requests and approving}
+\small \texttt{long1} inspects pending requests for group \texttt{\#1} (\texttt{r7}) and accepts request \texttt{\#1} (\texttt{r8}).
+\terminalshot{group-admin-review-accept.png}{4.85cm}
+\footnotesize \texttt{GROUP\_JOIN\_LIST} lists \texttt{long2}'s \texttt{PENDING} request; \texttt{GROUP\_JOIN\_REVIEW} commits \texttt{status="ACCEPTED"}.
+\end{frame}
+
+\begin{frame}[c]{Applicant view: join request and acceptance notification}
+\small Top: \texttt{long2} sends \texttt{GROUP\_JOIN\_REQ} (\texttt{r3}). Bottom: acceptance and \texttt{GROUP\_LIST} (\texttt{r4}).
+\par\smallskip{\centering
+  \includegraphics[width=0.84\linewidth]{screenshots/group-member-join request.png}\par\vspace{0.12cm}
+  \includegraphics[width=0.84\linewidth]{screenshots/group-member-accept-notification.png}\par
+}\smallskip
+\footnotesize \texttt{GROUP\_JOIN\_REQ} returns \texttt{PENDING}; after approval, \texttt{long2} receives \texttt{ACCEPTED} and \texttt{role="MEMBER"}.
 \end{frame}
 
 \begin{frame}{Group workspace storage and member operations}
@@ -417,6 +437,32 @@ The decoder rejects the length and the server closes the affected connection bef
 }
 \par\vspace{0.06cm}
 \scriptsize\rolebadge{MEMBER / ADMIN}{hustprimary}\; Both members and admins may invoke all three commands; non-members receive \errcode{FORBIDDEN\_NOT\_MEMBER}.
+\end{frame}
+
+\begin{frame}[c]{Workspace evidence: member operations and live notification}
+\begin{columns}[c,onlytextwidth]
+  \begin{column}{0.43\textwidth}
+    \centering
+    \includegraphics[width=\linewidth,height=5.45cm,keepaspectratio]{screenshots/workspace-navigation.png}
+  \end{column}
+  \begin{column}{0.54\textwidth}
+    \footnotesize
+    \begin{block}{Member commands (\texttt{long2} in group \texttt{\#1})}
+      \begin{itemize}
+        \item \texttt{mkdir code} (\texttt{r8} \texttt{DIR\_CREATE}): creates \texttt{/code}.
+        \item \texttt{ls} (\texttt{r9} \texttt{DIR\_LIST}): lists \texttt{code}, \texttt{docs}, and \texttt{demo.txt}.
+        \item \texttt{info demo.txt} (\texttt{r10} \texttt{FILE\_INFO}): returns size (\texttt{37\,B}), SHA-256, and author \texttt{long1}.
+      \end{itemize}
+    \end{block}
+    \medskip
+    \begin{block}{Live event on \texttt{long1}}
+      \centering
+      \includegraphics[width=\linewidth]{screenshots/new-folder-notification.png}
+      \par\vspace{0.06cm}\raggedright\scriptsize
+      \texttt{EVENT: GROUP\_DIR\_CREATED} pushes \texttt{/code} (\texttt{byUser="long2"}) immediately.
+    \end{block}
+  \end{column}
+\end{columns}
 \end{frame}
 
 \begin{frame}{Admin rename, delete, and guard ordering}
@@ -448,13 +494,10 @@ The decoder rejects the length and the server closes the affected connection bef
 \scriptsize Keys: file ops use \texttt{filePath}; dir ops use \texttt{path}. See \textit{Section 3} (locks) and \textit{Appendix} (events).
 \end{frame}
 
-\begin{frame}{A rejected delete fails before locking or disk changes}
-\small Bob runs \texttt{fdelete /demo.txt}, then \texttt{ls}. The admin check runs before any write lock or filesystem mutation.
-\demowalkthrough{05-permission.png}{Rejected delete and unchanged directory listing}{%
-  \texttt{RequestRouter.handleFileDelete()} calls \texttt{RbacGuard.requireGroupAdmin()} first—returning \texttt{FORBIDDEN\_NOT\_ADMIN} without locking or touching disk.
-}{%
-  Bob's \texttt{r9} \texttt{FILE\_DELETE} receives \texttt{FORBIDDEN\_NOT\_ADMIN}. The follow-up \texttt{ls} (\texttt{DIR\_LIST}) still lists \texttt{demo.txt} (\texttt{14} bytes).
-}
+\begin{frame}[c]{A rejected delete fails before locking or disk changes}
+\small \texttt{long2} selects group \texttt{\#1} (\texttt{use 1}) and attempts \texttt{fdelete demo.txt}.
+\terminalshot{forbid-delete.png}{4.85cm}
+\footnotesize \texttt{r3} (\texttt{DIR\_LIST}) lists \texttt{demo.txt} (\texttt{37\,B}); \texttt{r4} (\texttt{FILE\_DELETE}) returns \texttt{FORBIDDEN\_NOT\_ADMIN}.
 \end{frame}
 
 \section{File transfer and lifecycle}
