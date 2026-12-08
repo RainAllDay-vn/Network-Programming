@@ -19,8 +19,8 @@ from protocol.wire import (
 
 pytestmark = pytest.mark.protocol
 
-_EXPECTED_OK_KEYS = {"v", "kind", "reqId", "cmd", "ok", "payload"}
-_EXPECTED_ERR_KEYS = {"v", "kind", "reqId", "cmd", "ok", "error"}
+_EXPECTED_OK_KEYS = {"kind", "reqId", "payload"}
+_EXPECTED_ERR_KEYS = {"kind", "reqId", "error"}
 
 
 def _wait_until(
@@ -41,28 +41,28 @@ def _wait_until(
         time.sleep(min(interval, remaining))
 
 
-def _assert_ok(env: dict, cmd: str, req_id: str | None = None) -> dict:
+def _assert_ok(env: dict, req_id: str | None = None) -> dict:
     assert set(env.keys()) == _EXPECTED_OK_KEYS
+    assert "v" not in env
+    assert "cmd" not in env
+    assert "ok" not in env
     assert "error" not in env
     assert "event" not in env
-    assert env["v"] == 1
     assert env["kind"] == "RESPONSE"
-    assert env["cmd"] == cmd
-    assert env["ok"] is True
     if req_id is not None:
         assert env["reqId"] == req_id
     assert isinstance(env["payload"], dict)
     return env["payload"]
 
 
-def _assert_err(env: dict, cmd: str, code: str, req_id: str | None = None) -> dict:
+def _assert_err(env: dict, code: str, req_id: str | None = None) -> dict:
     assert set(env.keys()) == _EXPECTED_ERR_KEYS
+    assert "v" not in env
+    assert "cmd" not in env
+    assert "ok" not in env
     assert "payload" not in env
     assert "event" not in env
-    assert env["v"] == 1
     assert env["kind"] == "RESPONSE"
-    assert env["cmd"] == cmd
-    assert env["ok"] is False
     if req_id is not None:
         assert env["reqId"] == req_id
     assert env["error"]["code"] == code
@@ -71,16 +71,28 @@ def _assert_err(env: dict, cmd: str, code: str, req_id: str | None = None) -> di
     return env["error"]
 
 
-def _recv_event(client: RawWireClient, expected_event: str, timeout: float = 3.0) -> dict:
+def _recv_event(
+    client: RawWireClient,
+    expected_event: str,
+    timeout: float = 3.0,
+    *,
+    expect_event_id: bool = True,
+) -> dict:
     frame = client.recv_raw_frame(timeout=timeout)
     assert frame.frame_type == TYPE_JSON
     env = json.loads(frame.raw_payload.decode("utf-8"))
-    assert env["v"] == 1
     assert env["kind"] == "EVENT"
     assert env["event"] == expected_event
+    assert "v" not in env
     assert "reqId" not in env
     assert "cmd" not in env
     assert "ok" not in env
+    assert "error" not in env
+    if expect_event_id:
+        assert isinstance(env.get("eventId"), int)
+        assert env["eventId"] >= 1
+    else:
+        assert "eventId" not in env
     assert isinstance(env["payload"], dict)
     return env["payload"]
 
@@ -91,6 +103,7 @@ def _register_and_login(
     password: str = "pass1234",
     full_name: str | None = None,
 ) -> dict:
+    _assert_ok(client.hello(req_id=f"hello-{username}"), f"hello-{username}")
     display_name = full_name or username.capitalize()
     _assert_ok(
         client.request(
@@ -98,7 +111,6 @@ def _register_and_login(
             {"username": username, "password": password, "fullName": display_name},
             req_id=f"reg-{username}",
         ),
-        "AUTH_REGISTER",
         f"reg-{username}",
     )
     return _assert_ok(
@@ -107,7 +119,6 @@ def _register_and_login(
             {"username": username, "password": password},
             req_id=f"login-{username}",
         ),
-        "AUTH_LOGIN",
         f"login-{username}",
     )
 
@@ -119,13 +130,12 @@ def _create_group_and_admit(
 ) -> int:
     group = _assert_ok(
         admin.request("GROUP_CREATE", {"groupName": group_name, "description": f"{group_name} desc"}),
-        "GROUP_CREATE",
     )
     gid = group["groupId"]
+    admitted: list[RawWireClient] = []
     for member in members or []:
         join_resp = _assert_ok(
             member.request("GROUP_JOIN_REQ", {"groupId": gid, "message": "join"}),
-            "GROUP_JOIN_REQ",
         )
         _recv_event(admin, "JOIN_REQUESTED")
         _assert_ok(
@@ -133,9 +143,12 @@ def _create_group_and_admit(
                 "GROUP_JOIN_REVIEW",
                 {"joinRequestId": join_resp["joinRequestId"], "decision": "ACCEPT"},
             ),
-            "GROUP_JOIN_REVIEW",
         )
         _recv_event(member, "JOIN_ACCEPTED")
+        _recv_event(admin, "GROUP_MEMBER_JOINED")
+        for existing in admitted:
+            _recv_event(existing, "GROUP_MEMBER_JOINED")
+        admitted.append(member)
     return gid
 
 
@@ -151,7 +164,6 @@ def _upload_raw(
             "FILE_UPLOAD_INIT",
             {"groupId": group_id, "path": path, "fileSize": len(data)},
         ),
-        "FILE_UPLOAD_INIT",
     )
     transfer_id = uuid.UUID(init_resp["transferId"])
 
@@ -167,7 +179,6 @@ def _upload_raw(
             "FILE_UPLOAD_FINISH",
             {"transferId": str(transfer_id), "sha256": sha256_hex},
         ),
-        "FILE_UPLOAD_FINISH",
     )
     return transfer_id, finish_resp
 
@@ -213,7 +224,6 @@ def test_mid_upload_abrupt_socket_close_removes_staging_and_ghost_files(server_f
                 {"groupId": gid, "path": "/abrupt_partial.bin", "fileSize": 65_536},
                 req_id="abrupt-init",
             ),
-            "FILE_UPLOAD_INIT",
             "abrupt-init",
         )
         transfer_id = uuid.UUID(init_resp["transferId"])
@@ -225,7 +235,6 @@ def test_mid_upload_abrupt_socket_close_removes_staging_and_ghost_files(server_f
         # Barrier guarantees the server ingested the 0x01 chunk before the abrupt close.
         pong_pre = _assert_ok(
             uploader.request("HEARTBEAT_PING", {"timestamp": 1}, req_id="abrupt-barrier"),
-            "HEARTBEAT_PING",
             "abrupt-barrier",
         )
         assert pong_pre["pong"] is True
@@ -244,32 +253,29 @@ def test_mid_upload_abrupt_socket_close_removes_staging_and_ghost_files(server_f
         # Ensure no ghost file was committed and no GROUP_FILE_ADDED event was broadcast.
         pong = _assert_ok(
             observer.request("HEARTBEAT_PING", {"timestamp": 42}, req_id="ping-after-close"),
-            "HEARTBEAT_PING",
             "ping-after-close",
         )
         assert pong["pong"] is True
 
         listing = _assert_ok(
-            observer.request("DIR_LIST", {"groupId": gid, "dirPath": "/"}, req_id="list-after-close"),
-            "DIR_LIST",
+            observer.request("DIR_LIST", {"groupId": gid, "path": "/"}, req_id="list-after-close"),
             "list-after-close",
         )
         assert listing["entries"] == []
 
         _assert_err(
             observer.request(
-                "FILE_INFO",
-                {"groupId": gid, "filePath": "/abrupt_partial.bin"},
+                "ENTRY_INFO",
+                {"groupId": gid, "path": "/abrupt_partial.bin"},
                 req_id="info-after-close",
             ),
-            "FILE_INFO",
             "NOT_FOUND",
             "info-after-close",
         )
         assert not (server.storage_dir / "groups" / str(gid) / "abrupt_partial.bin").exists()
 
 
-def test_fast_watchdog_reaps_stalled_upload_and_rejects_finish(server_factory) -> None:
+def test_fast_watchdog_reaps_stalled_upload_and_emits_transfer_failed(server_factory) -> None:
     server = server_factory(idle_timeout_ms=200, watchdog_interval_ms=50)
     tmp_dir = server.storage_dir / ".tmp"
 
@@ -287,7 +293,6 @@ def test_fast_watchdog_reaps_stalled_upload_and_rejects_finish(server_factory) -
                 {"groupId": gid, "path": "/stalled.bin", "fileSize": declared_size},
                 req_id="wd-init",
             ),
-            "FILE_UPLOAD_INIT",
             "wd-init",
         )
         transfer_id = uuid.UUID(init_resp["transferId"])
@@ -298,12 +303,17 @@ def test_fast_watchdog_reaps_stalled_upload_and_rejects_finish(server_factory) -
         # Barrier ensures the server read and staged the partial 0x01 chunk before going idle.
         pong_pre = _assert_ok(
             client.request("HEARTBEAT_PING", {"timestamp": 1}, req_id="wd-barrier"),
-            "HEARTBEAT_PING",
             "wd-barrier",
         )
         assert pong_pre["pong"] is True
 
-        # Watchdog (200ms idle timeout, 50ms interval) should reap the stalled transfer well under 2s.
+        # Watchdog (200ms idle timeout, 50ms interval) emits EVENT: TRANSFER_FAILED(TRANSFER_TIMEOUT) and reaps .tmp.
+        tf_evt = _recv_event(client, "TRANSFER_FAILED", timeout=2.0, expect_event_id=False)
+        assert tf_evt["transferId"] == str(transfer_id)
+        assert tf_evt["direction"] == "UPLOAD"
+        assert tf_evt["code"] == "TRANSFER_TIMEOUT"
+        assert isinstance(tf_evt["message"], str) and tf_evt["message"]
+
         _wait_until(
             lambda: not staging_path.exists() and list(tmp_dir.iterdir()) == [],
             timeout=2.0,
@@ -315,12 +325,11 @@ def test_fast_watchdog_reaps_stalled_upload_and_rejects_finish(server_factory) -
             {"transferId": str(transfer_id), "sha256": full_sha},
             req_id="wd-finish",
         )
-        _assert_err(finish_resp, "FILE_UPLOAD_FINISH", "INVALID_TRANSFER", "wd-finish")
+        _assert_err(finish_resp, "INVALID_TRANSFER", "wd-finish")
 
         assert list(tmp_dir.iterdir()) == []
         listing = _assert_ok(
-            client.request("DIR_LIST", {"groupId": gid, "dirPath": "/"}, req_id="wd-list"),
-            "DIR_LIST",
+            client.request("DIR_LIST", {"groupId": gid, "path": "/"}, req_id="wd-list"),
             "wd-list",
         )
         assert listing["entries"] == []
@@ -346,10 +355,9 @@ def test_restart_persistence_and_startup_reconciliation(server_factory, tmp_path
         _assert_ok(
             alice.request(
                 "DIR_CREATE",
-                {"groupId": gid, "parentPath": "/", "dirName": "reports"},
+                {"groupId": gid, "path": "/reports"},
                 req_id="s1-mkdir",
             ),
-            "DIR_CREATE",
             "s1-mkdir",
         )
         _recv_event(bob, "GROUP_DIR_CREATED")
@@ -380,18 +388,20 @@ def test_restart_persistence_and_startup_reconciliation(server_factory, tmp_path
     assert not orphan_db_tmp.exists()
     assert [p for p in (storage_dir / "db").iterdir() if p.name.endswith(".tmp")] == []
 
-    # Verify accounts, group membership, directory tree, metadata, and SHA-256 download survive restart.
+    # Verify accounts, group membership, persisted events, directory tree, metadata, and SHA-256 download survive restart.
     with (
         RawWireClient(s2.host, s2.port).connect() as alice2,
         RawWireClient(s2.host, s2.port).connect() as bob2,
     ):
+        _assert_ok(alice2.hello(req_id="s2-hello-alice"), "s2-hello-alice")
+        _assert_ok(bob2.hello(req_id="s2-hello-bob"), "s2-hello-bob")
+
         alice_login = _assert_ok(
             alice2.request(
                 "AUTH_LOGIN",
                 {"username": "alice", "password": "alice-secret"},
                 req_id="s2-login-alice",
             ),
-            "AUTH_LOGIN",
             "s2-login-alice",
         )
         bob_login = _assert_ok(
@@ -400,42 +410,41 @@ def test_restart_persistence_and_startup_reconciliation(server_factory, tmp_path
                 {"username": "bob", "password": "bob-secret"},
                 req_id="s2-login-bob",
             ),
-            "AUTH_LOGIN",
             "s2-login-bob",
         )
         assert alice_login == alice_info
         assert bob_login == bob_info
 
+        # Persisted events in EventStore survive restart.
+        bob_sync = _assert_ok(bob2.request("EVENT_SYNC", {"afterEventId": 0}, req_id="s2-bob-sync"), "s2-bob-sync")
+        assert [e["event"] for e in bob_sync["events"]] == ["JOIN_ACCEPTED", "GROUP_DIR_CREATED"]
+
         alice_groups = _assert_ok(
             alice2.request("GROUP_LIST", {"filter": "MY_GROUPS"}, req_id="s2-alice-groups"),
-            "GROUP_LIST",
             "s2-alice-groups",
         )
         assert len(alice_groups["groups"]) == 1
         assert alice_groups["groups"][0]["groupId"] == gid
-        assert alice_groups["groups"][0]["name"] == "durable-group"
+        assert alice_groups["groups"][0]["groupName"] == "durable-group"
         assert alice_groups["groups"][0]["role"] == "ADMIN"
 
         bob_groups = _assert_ok(
             bob2.request("GROUP_LIST", {"filter": "MY_GROUPS"}, req_id="s2-bob-groups"),
-            "GROUP_LIST",
             "s2-bob-groups",
         )
         assert len(bob_groups["groups"]) == 1
         assert bob_groups["groups"][0]["groupId"] == gid
-        assert bob_groups["groups"][0]["name"] == "durable-group"
+        assert bob_groups["groups"][0]["groupName"] == "durable-group"
         assert bob_groups["groups"][0]["role"] == "MEMBER"
 
         root_list = _assert_ok(
-            alice2.request("DIR_LIST", {"groupId": gid, "dirPath": "/"}, req_id="s2-root-list"),
-            "DIR_LIST",
+            alice2.request("DIR_LIST", {"groupId": gid, "path": "/"}, req_id="s2-root-list"),
             "s2-root-list",
         )
         assert [(e["name"], e["isDir"]) for e in root_list["entries"]] == [("reports", True)]
 
         reports_list = _assert_ok(
-            bob2.request("DIR_LIST", {"groupId": gid, "dirPath": "/reports"}, req_id="s2-reports-list"),
-            "DIR_LIST",
+            bob2.request("DIR_LIST", {"groupId": gid, "path": "/reports"}, req_id="s2-reports-list"),
             "s2-reports-list",
         )
         assert len(reports_list["entries"]) == 1
@@ -447,11 +456,10 @@ def test_restart_persistence_and_startup_reconciliation(server_factory, tmp_path
 
         file_info = _assert_ok(
             alice2.request(
-                "FILE_INFO",
-                {"groupId": gid, "filePath": "/reports/quarter1.bin"},
+                "ENTRY_INFO",
+                {"groupId": gid, "path": "/reports/quarter1.bin"},
                 req_id="s2-file-info",
             ),
-            "FILE_INFO",
             "s2-file-info",
         )
         assert file_info["size"] == len(payload)
@@ -461,10 +469,9 @@ def test_restart_persistence_and_startup_reconciliation(server_factory, tmp_path
         dl_init = _assert_ok(
             alice2.request(
                 "FILE_DOWNLOAD_INIT",
-                {"groupId": gid, "filePath": "/reports/quarter1.bin", "offset": 0},
+                {"groupId": gid, "path": "/reports/quarter1.bin", "offset": 0},
                 req_id="s2-dl-init",
             ),
-            "FILE_DOWNLOAD_INIT",
             "s2-dl-init",
         )
         assert dl_init["fileSize"] == len(payload)

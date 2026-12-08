@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import socket
 import struct
 import uuid
@@ -8,6 +9,9 @@ from typing import Callable
 import pytest
 
 from protocol.wire import (
+    MIN_BINARY_FRAME_LENGTH,
+    TYPE_BINARY_CHUNK,
+    TYPE_JSON,
     RawWireClient,
     pack_binary_chunk,
     pack_frame,
@@ -16,12 +20,34 @@ from protocol.wire import (
 
 pytestmark = pytest.mark.protocol
 
+_EXPECTED_OK_KEYS = {"kind", "reqId", "payload"}
+_EXPECTED_ERR_KEYS = {"kind", "reqId", "error"}
+
+
+def _assert_ok(env: dict, req_id: str | None = None) -> dict:
+    assert set(env.keys()) == _EXPECTED_OK_KEYS
+    assert env["kind"] == "RESPONSE"
+    if req_id is not None:
+        assert env["reqId"] == req_id
+    assert isinstance(env["payload"], dict)
+    return env["payload"]
+
+
+def _assert_err(env: dict, code: str, req_id: str | None = None) -> dict:
+    assert set(env.keys()) == _EXPECTED_ERR_KEYS
+    assert env["kind"] == "RESPONSE"
+    if req_id is not None:
+        assert env["reqId"] == req_id
+    assert env["error"]["code"] == code
+    assert isinstance(env["error"]["message"], str)
+    assert env["error"]["message"]
+    return env["error"]
+
 
 def test_heartbeat_ping_raw_wire_bytes(server_factory) -> None:
     server = server_factory()
     with RawWireClient(server.host, server.port).connect() as client:
         req = {
-            "v": 1,
             "kind": "REQUEST",
             "reqId": "hb-raw-1",
             "cmd": "HEARTBEAT_PING",
@@ -34,18 +60,14 @@ def test_heartbeat_ping_raw_wire_bytes(server_factory) -> None:
         assert prefix_len == frame.declared_length
         assert frame.declared_length == 1 + len(frame.raw_payload)
         assert len(frame.raw_bytes) == 4 + frame.declared_length
-        assert frame.raw_bytes[4] == 0x00
-        assert frame.frame_type == 0x00
+        assert frame.raw_bytes[4] == TYPE_JSON
+        assert frame.frame_type == TYPE_JSON
 
         env = client.parse_json_envelope(frame)
-        assert env["v"] == 1
-        assert env["kind"] == "RESPONSE"
-        assert env["reqId"] == "hb-raw-1"
-        assert env["cmd"] == "HEARTBEAT_PING"
-        assert env["ok"] is True
-        assert env["payload"]["pong"] is True
-        assert env["payload"]["timestamp"] == 1700000000123
-        assert isinstance(env["payload"]["serverTime"], int)
+        payload = _assert_ok(env, "hb-raw-1")
+        assert payload["pong"] is True
+        assert payload["timestamp"] == 1700000000123
+        assert isinstance(payload["serverTime"], int)
 
 
 def test_one_byte_fragmentation(server_factory) -> None:
@@ -53,7 +75,6 @@ def test_one_byte_fragmentation(server_factory) -> None:
     with RawWireClient(server.host, server.port).connect() as client:
         wire_bytes = pack_json_frame(
             {
-                "v": 1,
                 "kind": "REQUEST",
                 "reqId": "frag-1",
                 "cmd": "HEARTBEAT_PING",
@@ -64,12 +85,9 @@ def test_one_byte_fragmentation(server_factory) -> None:
         frame = client.recv_raw_frame()
         env = client.parse_json_envelope(frame)
 
-        assert env["v"] == 1
-        assert env["kind"] == "RESPONSE"
-        assert env["reqId"] == "frag-1"
-        assert env["ok"] is True
-        assert env["payload"]["pong"] is True
-        assert env["payload"]["timestamp"] == 42
+        payload = _assert_ok(env, "frag-1")
+        assert payload["pong"] is True
+        assert payload["timestamp"] == 42
 
 
 def test_concatenated_frames_in_single_send(server_factory) -> None:
@@ -78,7 +96,6 @@ def test_concatenated_frames_in_single_send(server_factory) -> None:
         frames = [
             pack_json_frame(
                 {
-                    "v": 1,
                     "kind": "REQUEST",
                     "reqId": f"concat-{idx}",
                     "cmd": "HEARTBEAT_PING",
@@ -91,18 +108,15 @@ def test_concatenated_frames_in_single_send(server_factory) -> None:
 
         for idx in (1, 2, 3):
             env = client.parse_json_envelope(client.recv_raw_frame())
-            assert env["kind"] == "RESPONSE"
-            assert env["reqId"] == f"concat-{idx}"
-            assert env["cmd"] == "HEARTBEAT_PING"
-            assert env["ok"] is True
-            assert env["payload"]["pong"] is True
-            assert env["payload"]["timestamp"] == idx
+            payload = _assert_ok(env, f"concat-{idx}")
+            assert payload["pong"] is True
+            assert payload["timestamp"] == idx
 
 
 _MALFORMED_OUTER_AND_ENVELOPE_CASES: list[tuple[str, Callable[[RawWireClient], None]]] = [
-    ("length_zero", lambda c: c.send_raw(pack_frame(0x00, b"", length_override=0))),
-    ("length_over_max", lambda c: c.send_raw(pack_frame(0x00, b"{}", length_override=1_048_577))),
-    ("length_0xffffffff", lambda c: c.send_raw(pack_frame(0x00, b"{}", length_override=0xFFFFFFFF))),
+    ("length_zero", lambda c: c.send_raw(pack_frame(TYPE_JSON, b"", length_override=0))),
+    ("length_over_max", lambda c: c.send_raw(pack_frame(TYPE_JSON, b"{}", length_override=1_048_577))),
+    ("length_0xffffffff", lambda c: c.send_raw(pack_frame(TYPE_JSON, b"{}", length_override=0xFFFFFFFF))),
     ("unknown_type_0x02", lambda c: c.send_raw(pack_frame(0x02, b"{}"))),
     ("unknown_type_0x7f", lambda c: c.send_raw(pack_frame(0x7F, b"{}"))),
     (
@@ -112,7 +126,7 @@ _MALFORMED_OUTER_AND_ENVELOPE_CASES: list[tuple[str, Callable[[RawWireClient], N
     (
         "truncated_payload_shut_wr",
         lambda c: (
-            c.send_raw(pack_frame(0x00, b"abc", length_override=20)),
+            c.send_raw(pack_frame(TYPE_JSON, b"abc", length_override=20)),
             c.sock.shutdown(socket.SHUT_WR),
         ),
     ),
@@ -123,7 +137,6 @@ _MALFORMED_OUTER_AND_ENVELOPE_CASES: list[tuple[str, Callable[[RawWireClient], N
         lambda c: c.send_raw(
             pack_json_frame(
                 {
-                    "v": 1,
                     "kind": "REQUEST",
                     "reqId": "r1",
                     "cmd": "HEARTBEAT_PING",
@@ -133,7 +146,20 @@ _MALFORMED_OUTER_AND_ENVELOPE_CASES: list[tuple[str, Callable[[RawWireClient], N
         ),
     ),
     (
-        "unsupported_version_2",
+        "legacy_v1_field_in_request",
+        lambda c: c.send_raw(
+            pack_json_frame(
+                {
+                    "v": 1,
+                    "kind": "REQUEST",
+                    "reqId": "r1",
+                    "cmd": "HEARTBEAT_PING",
+                }
+            )
+        ),
+    ),
+    (
+        "legacy_v2_field_in_request",
         lambda c: c.send_raw(
             pack_json_frame(
                 {
@@ -146,15 +172,77 @@ _MALFORMED_OUTER_AND_ENVELOPE_CASES: list[tuple[str, Callable[[RawWireClient], N
         ),
     ),
     (
+        "legacy_ok_field_in_request",
+        lambda c: c.send_raw(
+            pack_json_frame(
+                {
+                    "kind": "REQUEST",
+                    "reqId": "r1",
+                    "cmd": "HEARTBEAT_PING",
+                    "ok": True,
+                }
+            )
+        ),
+    ),
+    (
         "client_sent_response_kind",
         lambda c: c.send_raw(
             pack_json_frame(
                 {
-                    "v": 1,
+                    "kind": "RESPONSE",
+                    "reqId": "r1",
+                    "payload": {"pong": True},
+                }
+            )
+        ),
+    ),
+    (
+        "client_sent_response_with_cmd",
+        lambda c: c.send_raw(
+            pack_json_frame(
+                {
                     "kind": "RESPONSE",
                     "reqId": "r1",
                     "cmd": "HEARTBEAT_PING",
+                    "payload": {"pong": True},
+                }
+            )
+        ),
+    ),
+    (
+        "client_sent_response_with_ok",
+        lambda c: c.send_raw(
+            pack_json_frame(
+                {
+                    "kind": "RESPONSE",
+                    "reqId": "r1",
                     "ok": True,
+                    "payload": {"pong": True},
+                }
+            )
+        ),
+    ),
+    (
+        "client_sent_response_with_v",
+        lambda c: c.send_raw(
+            pack_json_frame(
+                {
+                    "v": 2,
+                    "kind": "RESPONSE",
+                    "reqId": "r1",
+                    "payload": {"pong": True},
+                }
+            )
+        ),
+    ),
+    (
+        "client_sent_event_kind",
+        lambda c: c.send_raw(
+            pack_json_frame(
+                {
+                    "kind": "EVENT",
+                    "event": "GROUP_DELETED",
+                    "payload": {},
                 }
             )
         ),
@@ -174,58 +262,76 @@ def test_malformed_frame_or_envelope_disconnects_and_preserves_healthy_socket(
 ) -> None:
     server = server_factory()
     with RawWireClient(server.host, server.port).connect() as healthy:
-        pre = healthy.request("HEARTBEAT_PING", {"timestamp": 1}, req_id="healthy-pre")
-        assert pre["ok"] is True
+        pre = _assert_ok(healthy.request("HEARTBEAT_PING", {"timestamp": 1}, req_id="healthy-pre"), "healthy-pre")
+        assert pre["pong"] is True
 
         with RawWireClient(server.host, server.port).connect() as bad:
             sender(bad)
             bad.expect_eof(timeout=2.0)
 
-        post = healthy.request("HEARTBEAT_PING", {"timestamp": 2}, req_id=f"healthy-post-{case_name}")
-        assert post["ok"] is True
-        assert post["payload"]["pong"] is True
+        post = _assert_ok(
+            healthy.request("HEARTBEAT_PING", {"timestamp": 2}, req_id=f"healthy-post-{case_name}"),
+            f"healthy-post-{case_name}",
+        )
+        assert post["pong"] is True
 
 
-def test_unknown_command_returns_error_and_keeps_socket_open(server_factory) -> None:
+@pytest.mark.parametrize(
+    "unknown_cmd",
+    [
+        "NOOP_TEST",
+        "FILE_INFO",
+        "FILE_RENAME",
+        "DIR_RENAME",
+        "FILE_DELETE",
+        "DIR_DELETE",
+    ],
+)
+def test_unknown_or_removed_v1_command_returns_error_and_keeps_socket_open(
+    server_factory,
+    unknown_cmd: str,
+) -> None:
     server = server_factory()
     with RawWireClient(server.host, server.port).connect() as client:
-        resp = client.request("NOOP_TEST", payload={}, req_id="unk-1")
-        assert resp["v"] == 1
-        assert resp["kind"] == "RESPONSE"
-        assert resp["reqId"] == "unk-1"
-        assert resp["cmd"] == "NOOP_TEST"
-        assert resp["ok"] is False
-        assert resp["error"]["code"] == "UNKNOWN_COMMAND"
+        _assert_ok(client.hello(req_id="unk-hello"), "unk-hello")
+        resp = client.request(unknown_cmd, payload={}, req_id=f"unk-{unknown_cmd}")
+        _assert_err(resp, "UNKNOWN_COMMAND", f"unk-{unknown_cmd}")
 
-        hb = client.request("HEARTBEAT_PING", req_id="after-unk")
-        assert hb["ok"] is True
-        assert hb["payload"]["pong"] is True
+        hb = _assert_ok(client.request("HEARTBEAT_PING", req_id=f"after-{unknown_cmd}"), f"after-{unknown_cmd}")
+        assert hb["pong"] is True
 
 
-def test_unexpected_binary_chunk_while_unauthenticated_returns_bad_request(server_factory) -> None:
+def test_unexpected_binary_chunk_while_unauthenticated_emits_transfer_failed_event(server_factory) -> None:
     server = server_factory()
     with RawWireClient(server.host, server.port).connect() as client:
-        client.send_raw(pack_binary_chunk(uuid.uuid4(), 0, b"abcd"))
-        resp = client.parse_json_envelope(client.recv_raw_frame())
+        tid = uuid.uuid4()
+        client.send_raw(pack_binary_chunk(tid, 0, b"abcd"))
+        frame = client.recv_raw_frame()
+        assert frame.frame_type == TYPE_JSON
+        evt = json.loads(frame.raw_payload.decode("utf-8"))
 
-        assert resp["v"] == 1
-        assert resp["kind"] == "RESPONSE"
-        assert resp["reqId"] == "n/a"
-        assert resp["cmd"] == "BINARY_CHUNK"
-        assert resp["ok"] is False
-        assert resp["error"]["code"] == "BAD_REQUEST"
+        assert set(evt.keys()) == {"kind", "event", "payload"}
+        assert evt["kind"] == "EVENT"
+        assert evt["event"] == "TRANSFER_FAILED"
+        assert "eventId" not in evt
+        assert "reqId" not in evt
+        assert "cmd" not in evt
+        assert "ok" not in evt
+        assert "v" not in evt
+        assert evt["payload"]["transferId"] == str(tid)
+        assert evt["payload"]["direction"] == "UPLOAD"
+        assert evt["payload"]["code"] == "UNAUTHENTICATED"
+        assert isinstance(evt["payload"]["message"], str) and evt["payload"]["message"]
 
-        hb = client.request("HEARTBEAT_PING", req_id="after-bin-unauth")
-        assert hb["ok"] is True
-        assert hb["payload"]["pong"] is True
+        hb = _assert_ok(client.request("HEARTBEAT_PING", req_id="after-bin-unauth"), "after-bin-unauth")
+        assert hb["pong"] is True
 
 
 _MALFORMED_BINARY_CASES: list[tuple[str, bytes]] = [
-    ("payload_under_29b_empty_data", pack_binary_chunk(uuid.uuid4(), 0, b"")),
-    ("payload_under_29b_short_subheader", pack_frame(0x01, b"\x00" * 10)),
-    ("chunk_len_zero", pack_binary_chunk(uuid.uuid4(), 0, b"abcd", chunk_len_override=0)),
+    ("payload_25b_empty_data", pack_binary_chunk(uuid.uuid4(), 0, b"")),
+    ("frame_25b_exact_boundary", pack_frame(TYPE_BINARY_CHUNK, b"\x00" * (MIN_BINARY_FRAME_LENGTH - 2))),
+    ("payload_under_25b_short_subheader", pack_frame(TYPE_BINARY_CHUNK, b"\x00" * 10)),
     ("chunk_len_over_32768", pack_binary_chunk(uuid.uuid4(), 0, b"x" * 32_769)),
-    ("chunk_len_mismatch", pack_binary_chunk(uuid.uuid4(), 0, b"abcd", chunk_len_override=10)),
     ("negative_offset", pack_binary_chunk(uuid.uuid4(), -1, b"abcd")),
 ]
 
@@ -242,12 +348,14 @@ def test_malformed_binary_chunk_layout_disconnects(
 ) -> None:
     server = server_factory()
     with RawWireClient(server.host, server.port).connect() as healthy:
-        assert healthy.request("HEARTBEAT_PING", req_id="bin-healthy-pre")["ok"] is True
+        assert _assert_ok(healthy.request("HEARTBEAT_PING", req_id="bin-healthy-pre"), "bin-healthy-pre")["pong"] is True
 
         with RawWireClient(server.host, server.port).connect() as bad:
             bad.send_raw(wire_bytes)
             bad.expect_eof(timeout=2.0)
 
-        post = healthy.request("HEARTBEAT_PING", req_id=f"bin-healthy-post-{case_name}")
-        assert post["ok"] is True
-        assert post["payload"]["pong"] is True
+        post = _assert_ok(
+            healthy.request("HEARTBEAT_PING", req_id=f"bin-healthy-post-{case_name}"),
+            f"bin-healthy-post-{case_name}",
+        )
+        assert post["pong"] is True

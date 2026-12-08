@@ -9,11 +9,13 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Sequence
 
+PROTOCOL_VERSION = 2
 TYPE_JSON = 0x00
 TYPE_BINARY_CHUNK = 0x01
 MAX_FRAME_LENGTH = 1_048_576
 MAX_CHUNK_LEN = 32_768
-BINARY_SUBHEADER_BYTES = 28
+BINARY_SUBHEADER_BYTES = 24
+MIN_BINARY_FRAME_LENGTH = 1 + BINARY_SUBHEADER_BYTES + 1  # 26
 
 
 @dataclass(frozen=True)
@@ -32,8 +34,11 @@ class BinaryChunk:
 
     transfer_id: uuid.UUID
     offset: int
-    chunk_len: int
     data: bytes
+
+    @property
+    def chunk_len(self) -> int:
+        return len(self.data)
 
 
 def pack_frame(
@@ -66,18 +71,16 @@ def pack_binary_chunk(
     transfer_id: uuid.UUID,
     offset: int,
     data: bytes,
-    chunk_len_override: int | None = None,
     length_override: int | None = None,
 ) -> bytes:
-    """Pack a Type 0x01 binary chunk frame: 16B UUID + 8B BE signed offset + 4B BE chunkLen + data."""
-    chunk_len = len(data) if chunk_len_override is None else chunk_len_override
-    subheader = transfer_id.bytes + struct.pack(">qI", offset, chunk_len & 0xFFFFFFFF)
+    """Pack a Type 0x01 binary chunk frame: 16B UUID + 8B BE signed offset + data."""
+    subheader = transfer_id.bytes + struct.pack(">q", offset)
     payload = subheader + data
     return pack_frame(TYPE_BINARY_CHUNK, payload, length_override=length_override)
 
 
 class RawWireClient:
-    """Pure-stdlib black-box TCP wire driver for the LTV v1 protocol."""
+    """Pure-stdlib black-box TCP wire driver for the LTV v2 protocol."""
 
     def __init__(
         self,
@@ -212,12 +215,11 @@ class RawWireClient:
         if len(payload) < BINARY_SUBHEADER_BYTES + 1:
             raise ValueError(f"Type 0x01 payload too short: {len(payload)} bytes")
         transfer_id = uuid.UUID(bytes=payload[:16])
-        offset, chunk_len = struct.unpack(">qI", payload[16:28])
-        data = payload[28:]
+        (offset,) = struct.unpack(">q", payload[16:BINARY_SUBHEADER_BYTES])
+        data = payload[BINARY_SUBHEADER_BYTES:]
         return BinaryChunk(
             transfer_id=transfer_id,
             offset=offset,
-            chunk_len=chunk_len,
             data=data,
         )
 
@@ -230,7 +232,6 @@ class RawWireClient:
     ) -> dict[str, Any]:
         rid = req_id if req_id is not None else f"req-{uuid.uuid4().hex[:12]}"
         envelope: dict[str, Any] = {
-            "v": 1,
             "kind": "REQUEST",
             "reqId": rid,
             "cmd": cmd,
@@ -240,6 +241,20 @@ class RawWireClient:
         self.send_raw(pack_json_frame(envelope))
         frame = self.recv_raw_frame(timeout=timeout)
         return self.parse_json_envelope(frame)
+
+    def hello(
+        self,
+        protocol_version: int = PROTOCOL_VERSION,
+        req_id: str | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Send a HELLO negotiation request and return the parsed RESPONSE envelope."""
+        return self.request(
+            "HELLO",
+            {"protocolVersion": protocol_version},
+            req_id=req_id,
+            timeout=timeout,
+        )
 
     def expect_eof(self, timeout: float = 2.0) -> None:
         """Assert that the peer closes or resets the connection without sending further frames."""
