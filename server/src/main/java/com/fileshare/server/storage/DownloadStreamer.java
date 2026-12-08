@@ -1,6 +1,5 @@
 package com.fileshare.server.storage;
 
-import com.fileshare.server.concurrency.GroupLockManager;
 import com.fileshare.server.concurrency.PathLockManager;
 import com.fileshare.server.net.ClientSession;
 import com.fileshare.server.net.LtvFrame;
@@ -45,30 +44,6 @@ public final class DownloadStreamer {
         this.lockManager = Objects.requireNonNull(lockManager, "lockManager");
         this.uploadStagingManager = Objects.requireNonNull(uploadStagingManager, "uploadStagingManager");
         this.perChunkDelayMs = Math.max(0L, perChunkDelayMs);
-    }
-
-    /**
-     * Temporary compile bridge for pre-Task-6 callers still passing {@link GroupLockManager}.
-     */
-    @Deprecated
-    public DownloadStreamer(
-            FileMetadataStore fileMetadataStore,
-            GroupLockManager lockManager,
-            UploadStagingManager uploadStagingManager) {
-        this(fileMetadataStore, lockManager, uploadStagingManager, 0L);
-    }
-
-    /**
-     * Temporary compile bridge for pre-Task-6 callers still passing {@link GroupLockManager}.
-     */
-    @Deprecated
-    public DownloadStreamer(
-            FileMetadataStore fileMetadataStore,
-            GroupLockManager lockManager,
-            UploadStagingManager uploadStagingManager,
-            long perChunkDelayMs) {
-        this(fileMetadataStore, new PathLockManager(), uploadStagingManager, perChunkDelayMs);
-        Objects.requireNonNull(lockManager, "lockManager");
     }
 
     public PreparedDownload prepareDownload(
@@ -129,14 +104,6 @@ public final class DownloadStreamer {
             }
             throw new FileMetadataStore.FileStoreException("INTERNAL_ERROR", t.getMessage());
         }
-    }
-
-    /**
-     * Temporary compile bridge for pre-Task-6 callers invoking the 2-arg overload.
-     */
-    @Deprecated
-    public void streamChunks(PreparedDownload prep, ClientSession session) throws IOException {
-        streamChunks(prep, session, new AtomicBoolean(false));
     }
 
     public void streamChunks(PreparedDownload prep, ClientSession session, AtomicBoolean abortedFlag)

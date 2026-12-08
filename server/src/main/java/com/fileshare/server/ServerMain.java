@@ -1,10 +1,11 @@
 package com.fileshare.server;
 
-import com.fileshare.server.concurrency.GroupLockManager;
+import com.fileshare.server.concurrency.PathLockManager;
 import com.fileshare.server.net.SessionRegistry;
 import com.fileshare.server.net.TcpServer;
 import com.fileshare.server.pipeline.RequestRouter;
 import com.fileshare.server.storage.DownloadStreamer;
+import com.fileshare.server.storage.EventStore;
 import com.fileshare.server.storage.FileMetadataStore;
 import com.fileshare.server.storage.GroupStore;
 import com.fileshare.server.storage.UploadStagingManager;
@@ -33,18 +34,30 @@ public final class ServerMain {
         long downloadChunkDelayMs = parseDownloadChunkDelayMs(args);
         long uploadIdleTimeoutMs = parseUploadIdleTimeoutMs(args);
         long uploadWatchdogIntervalMs = parseUploadWatchdogIntervalMs(args);
+        long maxUploadBytes = parseMaxUploadBytes(args);
 
         UserStore userStore = new UserStore(storageRoot);
         GroupStore groupStore = new GroupStore(storageRoot, userStore);
         FileMetadataStore fileMetadataStore = new FileMetadataStore(storageRoot, groupStore);
-        GroupLockManager lockManager = new GroupLockManager();
+        EventStore eventStore = new EventStore(storageRoot);
+        PathLockManager lockManager = new PathLockManager();
+        SessionRegistry registry = new SessionRegistry();
         UploadStagingManager uploadStagingManager = new UploadStagingManager(
                 storageRoot,
                 groupStore,
                 fileMetadataStore,
                 lockManager,
+                maxUploadBytes,
                 uploadIdleTimeoutMs,
                 uploadWatchdogIntervalMs);
+        uploadStagingManager.setSessionEventEmitter((connId, event) ->
+                registry.findByConnId(connId).ifPresent(session -> {
+                    try {
+                        session.sendEnvelope(event);
+                    } catch (IOException ignored) {
+                    }
+                }));
+
         FileMetadataStore.ReconciliationReport report = fileMetadataStore.lastReconciliationReport();
         if (report.hasChanges() || uploadStagingManager.purgedStartupTempCount() > 0) {
             System.out.printf(
@@ -56,9 +69,15 @@ public final class ServerMain {
         }
         DownloadStreamer downloadStreamer = new DownloadStreamer(
                 fileMetadataStore, lockManager, uploadStagingManager, downloadChunkDelayMs);
-        SessionRegistry registry = new SessionRegistry();
         RequestRouter router = new RequestRouter(
-                userStore, groupStore, fileMetadataStore, lockManager, uploadStagingManager, downloadStreamer);
+                userStore,
+                groupStore,
+                fileMetadataStore,
+                lockManager,
+                uploadStagingManager,
+                downloadStreamer,
+                eventStore,
+                registry);
         TcpServer server = new TcpServer(port, registry, router);
         server.start();
 

@@ -1,6 +1,6 @@
 package com.fileshare.server.storage;
 
-import com.fileshare.server.concurrency.GroupLockManager;
+import com.fileshare.server.concurrency.PathLockManager;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -139,9 +139,11 @@ class StoresAndReconciliationTest {
             assertEquals("INVALID_PATH", ex.errorCode(), "Expected INVALID_PATH for " + badPath);
         }
 
-        FileMetadataStore.CreateDirResult reports = fileStore.createDirectory(gid, "/", "reports", "alice");
+        FileMetadataStore.CreateDirResult reports =
+                fileStore.createDirectory(gid, "/reports", false, "alice").get(0);
         assertEquals("/reports", reports.relativePath());
-        FileMetadataStore.CreateDirResult q1 = fileStore.createDirectory(gid, "/reports", "q1", "alice");
+        FileMetadataStore.CreateDirResult q1 =
+                fileStore.createDirectory(gid, "/reports/q1", false, "alice").get(0);
         assertEquals("/reports/q1", q1.relativePath());
 
         Path q1File = groups.groupDirectory(gid).resolve("reports").resolve("q1").resolve("summary.txt");
@@ -155,7 +157,7 @@ class StoresAndReconciliationTest {
         assertEquals("/archive", renamed.newPath());
         assertTrue(Files.exists(groups.groupDirectory(gid).resolve("archive").resolve("q1").resolve("summary.txt")));
 
-        FileEntryRecord movedFileInfo = fileStore.getFileInfo(gid, "/archive/q1/summary.txt");
+        FileEntryRecord movedFileInfo = fileStore.getEntryInfo(gid, "/archive/q1/summary.txt");
         assertEquals(sha, movedFileInfo.sha256());
         assertEquals("alice", movedFileInfo.author());
 
@@ -188,13 +190,13 @@ class StoresAndReconciliationTest {
         assertFalse(Files.exists(staleDbTmp));
 
         try (UploadStagingManager staging = new UploadStagingManager(
-                tempDir, groups, rebooted, new GroupLockManager(), 0L, 0L)) {
+                tempDir, groups, rebooted, new PathLockManager(), UploadStagingManager.DEFAULT_MAX_UPLOAD_BYTES, 0L, 0L)) {
             assertEquals(1, staging.purgedStartupTempCount());
             assertFalse(Files.exists(staleUploadTmp));
         }
 
-        assertThrows(FileMetadataStore.FileStoreException.class, () -> rebooted.getFileInfo(gid, "/ghost.txt"));
-        FileEntryRecord recoveredMeta = rebooted.getFileInfo(gid, "/recovered.bin");
+        assertThrows(FileMetadataStore.FileStoreException.class, () -> rebooted.getEntryInfo(gid, "/ghost.txt"));
+        FileEntryRecord recoveredMeta = rebooted.getEntryInfo(gid, "/recovered.bin");
         assertEquals("recovered", recoveredMeta.author());
         assertEquals(recoveredBytes.length, recoveredMeta.size());
         assertEquals(FileMetadataStore.computeSha256Hex(untrackedDiskFile), recoveredMeta.sha256());

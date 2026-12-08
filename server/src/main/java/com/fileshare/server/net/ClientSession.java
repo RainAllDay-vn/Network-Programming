@@ -1,5 +1,6 @@
 package com.fileshare.server.net;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fileshare.server.pipeline.RequestRouter;
 
 import java.io.BufferedInputStream;
@@ -13,11 +14,22 @@ import java.net.Socket;
 import java.net.SocketException;
 import java.time.Instant;
 import java.util.Objects;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Per-connection server worker that reads LTV frames sequentially and serializes outbound writes.
+ * Per-connection server worker that reads LTV frames sequentially, serializes outbound writes,
+ * and manages connection FSM and async download execution.
  */
 public final class ClientSession implements Runnable, AutoCloseable {
+
+    private static final long ABORT_WAIT_MS = 1_000L;
 
     private final String connId;
     private final Socket socket;
@@ -25,7 +37,10 @@ public final class ClientSession implements Runnable, AutoCloseable {
     private final Instant connectedAt;
     private final SessionRegistry registry;
     private final RequestRouter router;
+    private final ExecutorService downloadExecutor;
+    private final boolean ownsDownloadExecutor;
     private final Object sendLock = new Object();
+    private final Object downloadLock = new Object();
 
     private volatile ConnectionState state = ConnectionState.CONNECTED;
     private volatile Long userId;
@@ -33,12 +48,23 @@ public final class ClientSession implements Runnable, AutoCloseable {
     private volatile String fullName;
     private volatile boolean closed = false;
     private volatile OutputStream out;
+    private volatile ActiveDownload activeDownload;
+    private DownloadHandle activeDownloadHandle;
 
     public ClientSession(
             String connId,
             Socket socket,
             SessionRegistry registry,
             RequestRouter router) {
+        this(connId, socket, registry, router, null);
+    }
+
+    public ClientSession(
+            String connId,
+            Socket socket,
+            SessionRegistry registry,
+            RequestRouter router,
+            ExecutorService downloadExecutor) {
         this.connId = Objects.requireNonNull(connId, "connId");
         this.socket = Objects.requireNonNull(socket, "socket");
         this.remoteAddress = socket.getRemoteSocketAddress() != null
@@ -47,6 +73,17 @@ public final class ClientSession implements Runnable, AutoCloseable {
         this.connectedAt = Instant.now();
         this.registry = Objects.requireNonNull(registry, "registry");
         this.router = Objects.requireNonNull(router, "router");
+        if (downloadExecutor != null) {
+            this.downloadExecutor = downloadExecutor;
+            this.ownsDownloadExecutor = false;
+        } else {
+            this.downloadExecutor = Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "session-dl-" + connId);
+                t.setDaemon(true);
+                return t;
+            });
+            this.ownsDownloadExecutor = true;
+        }
     }
 
     public String connId() {
@@ -77,8 +114,18 @@ public final class ClientSession implements Runnable, AutoCloseable {
         return fullName;
     }
 
+    public boolean isClosed() {
+        return closed;
+    }
+
     public boolean isAuthenticated() {
         return state == ConnectionState.AUTHENTICATED && userId != null;
+    }
+
+    public synchronized void markNegotiated() {
+        if (!closed && state == ConnectionState.CONNECTED) {
+            this.state = ConnectionState.NEGOTIATED;
+        }
     }
 
     public synchronized void bindUser(long userId, String username, String fullName) {
@@ -96,7 +143,139 @@ public final class ClientSession implements Runnable, AutoCloseable {
         this.username = null;
         this.fullName = null;
         if (!closed && state != ConnectionState.DISCONNECTED) {
-            this.state = ConnectionState.CONNECTED;
+            this.state = (this.state == ConnectionState.CONNECTED)
+                    ? ConnectionState.CONNECTED
+                    : ConnectionState.NEGOTIATED;
+        }
+    }
+
+    public boolean hasActiveDownload() {
+        return activeDownload != null;
+    }
+
+    public boolean hasActiveDownloadInGroup(long groupId) {
+        ActiveDownload dl = activeDownload;
+        return dl != null && dl.groupId() == groupId;
+    }
+
+    public void startAsyncDownload(
+            UUID transferId,
+            long groupId,
+            ThrowingConsumer<AtomicBoolean> task) {
+        Objects.requireNonNull(transferId, "transferId");
+        Objects.requireNonNull(task, "task");
+
+        synchronized (downloadLock) {
+            if (closed || state == ConnectionState.DISCONNECTED) {
+                throw new IllegalStateException("Session closed: " + connId);
+            }
+            if (activeDownload != null) {
+                throw new IllegalStateException("Download transfer already active on session: " + connId);
+            }
+
+            AtomicBoolean aborted = new AtomicBoolean(false);
+            CountDownLatch done = new CountDownLatch(1);
+            AtomicReference<Thread> workerThread = new AtomicReference<>();
+
+            Future<?> future = downloadExecutor.submit(() -> {
+                workerThread.set(Thread.currentThread());
+                try {
+                    task.accept(aborted);
+                } catch (Exception e) {
+                    if (!aborted.get() && !closed) {
+                        sendTransferFailed(
+                                transferId,
+                                "DOWNLOAD",
+                                "INTERNAL_ERROR",
+                                e.getMessage() != null ? e.getMessage() : "Download failed.");
+                    }
+                } finally {
+                    workerThread.set(null);
+                    synchronized (downloadLock) {
+                        if (activeDownload != null && activeDownload.transferId().equals(transferId)) {
+                            activeDownload = null;
+                            activeDownloadHandle = null;
+                        }
+                    }
+                    done.countDown();
+                }
+            });
+
+            ActiveDownload dl = new ActiveDownload(transferId, groupId, aborted, future);
+            this.activeDownload = dl;
+            this.activeDownloadHandle = new DownloadHandle(dl, done, workerThread);
+        }
+    }
+
+    public boolean abortDownload(UUID transferId) {
+        if (transferId == null) {
+            return false;
+        }
+        final DownloadHandle handle;
+        synchronized (downloadLock) {
+            if (activeDownloadHandle == null || !activeDownloadHandle.download().transferId().equals(transferId)) {
+                return false;
+            }
+            handle = activeDownloadHandle;
+            handle.download().aborted().set(true);
+            Thread worker = handle.workerThread().get();
+            if (worker != null) {
+                worker.interrupt();
+            }
+        }
+        awaitDownloadExit(handle.done());
+        return true;
+    }
+
+    public void abortDownloadsForGroup(long groupId, boolean emitFailureEvent) {
+        abortMatchingDownload(dl -> dl.groupId() == groupId, emitFailureEvent);
+    }
+
+    public void abortAllDownloads(boolean emitFailureEvent) {
+        abortMatchingDownload(dl -> true, emitFailureEvent);
+    }
+
+    private void abortMatchingDownload(java.util.function.Predicate<ActiveDownload> predicate, boolean emitFailureEvent) {
+        final DownloadHandle handle;
+        final boolean firstAbort;
+        synchronized (downloadLock) {
+            if (activeDownloadHandle == null || !predicate.test(activeDownloadHandle.download())) {
+                return;
+            }
+            handle = activeDownloadHandle;
+            firstAbort = handle.download().aborted().compareAndSet(false, true);
+            Thread worker = handle.workerThread().get();
+            if (worker != null) {
+                worker.interrupt();
+            }
+        }
+        awaitDownloadExit(handle.done());
+        if (firstAbort && emitFailureEvent && !closed) {
+            sendTransferFailed(
+                    handle.download().transferId(),
+                    "DOWNLOAD",
+                    "TRANSFER_ABORTED",
+                    "Download transfer aborted.");
+        }
+    }
+
+    private static void awaitDownloadExit(CountDownLatch done) {
+        try {
+            done.await(ABORT_WAIT_MS, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    public void sendTransferFailed(UUID transferId, String direction, String code, String message) {
+        ObjectNode payload = JsonCodec.newObject();
+        payload.put("transferId", transferId != null ? transferId.toString() : "00000000-0000-0000-0000-000000000000");
+        payload.put("direction", direction);
+        payload.put("code", code);
+        payload.put("message", message != null ? message : "Transfer failed.");
+        try {
+            sendEnvelope(Envelope.event("TRANSFER_FAILED", payload));
+        } catch (IOException ignored) {
         }
     }
 
@@ -201,14 +380,36 @@ public final class ClientSession implements Runnable, AutoCloseable {
         }
         String labelBeforeClear = peerLabel();
         closed = true;
+        abortAllDownloads(false);
         router.onSessionClosed(this);
         clearUser();
         state = ConnectionState.DISCONNECTED;
         registry.unregister(this);
+        if (ownsDownloadExecutor) {
+            downloadExecutor.shutdownNow();
+        }
         try {
             socket.close();
         } catch (IOException ignored) {
         }
         WireLogger.logClose(labelBeforeClear, reason);
+    }
+
+    @FunctionalInterface
+    public interface ThrowingConsumer<T> {
+        void accept(T value) throws Exception;
+    }
+
+    public record ActiveDownload(
+            UUID transferId,
+            long groupId,
+            AtomicBoolean aborted,
+            Future<?> future) {
+    }
+
+    private record DownloadHandle(
+            ActiveDownload download,
+            CountDownLatch done,
+            AtomicReference<Thread> workerThread) {
     }
 }

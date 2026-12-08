@@ -1,11 +1,11 @@
 package com.fileshare.server.tui;
 
-import com.fileshare.server.concurrency.GroupLockManager;
 import com.fileshare.server.concurrency.PathLockManager;
 import com.fileshare.server.net.SessionRegistry;
 import com.fileshare.server.net.TcpServer;
 import com.fileshare.server.net.WireLogger;
 import com.fileshare.server.pipeline.RequestRouter;
+import com.fileshare.server.storage.EventStore;
 import com.fileshare.server.storage.FileMetadataStore;
 import com.fileshare.server.storage.GroupStore;
 import com.fileshare.server.storage.UploadStagingManager;
@@ -34,7 +34,7 @@ class ServerTuiTest {
     @TempDir
     Path tempDir;
 
-    private GroupLockManager lockManager;
+    private PathLockManager lockManager;
     private UploadStagingManager uploadStagingManager;
     private TcpServer server;
 
@@ -45,12 +45,19 @@ class ServerTuiTest {
         UserStore userStore = new UserStore(tempDir);
         GroupStore groupStore = new GroupStore(tempDir, userStore);
         FileMetadataStore fileMetadataStore = new FileMetadataStore(tempDir, groupStore);
-        lockManager = new GroupLockManager();
+        EventStore eventStore = new EventStore(tempDir);
+        lockManager = new PathLockManager();
         uploadStagingManager = new UploadStagingManager(
-                tempDir, groupStore, fileMetadataStore, lockManager, 0L, 0L);
-        RequestRouter router = new RequestRouter(
-                userStore, groupStore, fileMetadataStore, lockManager, uploadStagingManager);
+                tempDir,
+                groupStore,
+                fileMetadataStore,
+                lockManager,
+                UploadStagingManager.DEFAULT_MAX_UPLOAD_BYTES,
+                0L,
+                0L);
         SessionRegistry registry = new SessionRegistry();
+        RequestRouter router = new RequestRouter(
+                userStore, groupStore, fileMetadataStore, lockManager, uploadStagingManager, eventStore, registry);
         server = new TcpServer(0, registry, router);
         server.start();
     }
@@ -101,7 +108,7 @@ class ServerTuiTest {
         assertTrue(output.contains("Protocol: v2 LTV Framing over TCP"));
         assertTrue(output.contains("Operator Commands:"));
         assertTrue(output.contains("Active Sessions (0)"));
-        assertTrue(output.contains("Active Group Locks (0)"));
+        assertTrue(output.contains("Active Path Locks (0)"));
         assertTrue(output.contains("Active Staged Uploads (0)"));
         assertTrue(output.contains("[SERVER TUI] Unknown command 'unknown'."));
         assertTrue(output.contains("[SERVER TUI] Shutting down server..."));

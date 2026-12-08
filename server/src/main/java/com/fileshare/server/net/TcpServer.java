@@ -10,6 +10,7 @@ import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Pure TCP socket server accepting client connections and dispatching each to a {@link ClientSession} worker.
@@ -20,6 +21,7 @@ public final class TcpServer implements AutoCloseable {
     private final SessionRegistry registry;
     private final RequestRouter router;
     private final ExecutorService workerPool;
+    private final ExecutorService downloadExecutor;
 
     private volatile ServerSocket serverSocket;
     private volatile Thread acceptThread;
@@ -35,6 +37,12 @@ public final class TcpServer implements AutoCloseable {
         this.workerPool = Executors.newCachedThreadPool(r -> {
             Thread t = new Thread(r);
             t.setDaemon(false);
+            return t;
+        });
+        AtomicInteger dlThreadSeq = new AtomicInteger(0);
+        this.downloadExecutor = Executors.newCachedThreadPool(r -> {
+            Thread t = new Thread(r, "download-worker-" + dlThreadSeq.incrementAndGet());
+            t.setDaemon(true);
             return t;
         });
     }
@@ -70,7 +78,7 @@ public final class TcpServer implements AutoCloseable {
             try {
                 Socket clientSocket = serverSocket.accept();
                 String connId = registry.nextConnectionId();
-                ClientSession session = new ClientSession(connId, clientSocket, registry, router);
+                ClientSession session = new ClientSession(connId, clientSocket, registry, router, downloadExecutor);
                 workerPool.execute(session);
             } catch (SocketException e) {
                 if (!running) {
@@ -101,8 +109,10 @@ public final class TcpServer implements AutoCloseable {
         }
         registry.closeAll();
         workerPool.shutdownNow();
+        downloadExecutor.shutdownNow();
         try {
             workerPool.awaitTermination(2, TimeUnit.SECONDS);
+            downloadExecutor.awaitTermination(2, TimeUnit.SECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }

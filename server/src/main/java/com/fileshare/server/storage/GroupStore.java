@@ -871,11 +871,6 @@ public final class GroupStore {
             String role,
             String adminUsername,
             long adminUserId) {
-
-        @Deprecated
-        public String adminName() {
-            return adminUsername;
-        }
     }
 
     public record MemberSummary(

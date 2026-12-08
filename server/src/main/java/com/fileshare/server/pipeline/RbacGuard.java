@@ -10,30 +10,39 @@ import java.util.Optional;
 import java.util.Set;
 
 /**
- * Enforces connection-state and role-based access rules (Slides 3 & 12 of Slide_HUST.tex).
+ * Enforces protocol v2 connection-state FSM and role-based access rules.
  */
 public final class RbacGuard {
 
     private static final Set<String> AUTH_REQUIRED_COMMANDS = Set.of(
             "AUTH_LOGOUT",
+            "AUTH_CHANGE_PASSWORD",
+            "EVENT_SYNC",
             "GROUP_CREATE",
+            "GROUP_UPDATE",
+            "GROUP_DELETE",
             "GROUP_LIST",
-            "GROUP_JOIN_REQ",
-            "GROUP_JOIN_REVIEW",
-            "GROUP_JOIN_LIST",
             "GROUP_MEMBERS",
+            "GROUP_JOIN_REQ",
+            "GROUP_JOIN_MINE",
+            "GROUP_JOIN_CANCEL",
+            "GROUP_JOIN_LIST",
+            "GROUP_JOIN_REVIEW",
             "GROUP_LEAVE",
+            "GROUP_KICK",
+            "GROUP_TRANSFER_ADMIN",
             "DIR_LIST",
             "DIR_CREATE",
-            "FILE_INFO",
+            "ENTRY_INFO",
+            "FILE_SEARCH",
+            "ENTRY_RENAME",
+            "ENTRY_MOVE",
+            "ENTRY_DELETE",
             "FILE_UPLOAD_INIT",
             "FILE_UPLOAD_FINISH",
             "FILE_UPLOAD_ABORT",
             "FILE_DOWNLOAD_INIT",
-            "FILE_RENAME",
-            "DIR_RENAME",
-            "FILE_DELETE",
-            "DIR_DELETE");
+            "FILE_DOWNLOAD_ABORT");
 
     /**
      * Checks whether the session is permitted to invoke a known command.
@@ -41,18 +50,26 @@ public final class RbacGuard {
      * @return empty if authorized, or an error {@link Envelope} explaining the denial.
      */
     public Optional<Envelope> authorize(ClientSession session, String reqId, String cmd) {
-        if ("HEARTBEAT_PING".equals(cmd)) {
-            if (session.state() == ConnectionState.DISCONNECTED) {
-                return Optional.of(Envelope.error(reqId, cmd, "UNAUTHENTICATED", "Connection is closed."));
-            }
+        ConnectionState state = session.state();
+        if (state == ConnectionState.DISCONNECTED) {
+            return Optional.of(Envelope.error(reqId, "BAD_REQUEST", "Connection is closed."));
+        }
+
+        if ("HELLO".equals(cmd) || "HEARTBEAT_PING".equals(cmd)) {
             return Optional.empty();
+        }
+
+        if (state == ConnectionState.CONNECTED) {
+            return Optional.of(Envelope.error(
+                    reqId,
+                    "HANDSHAKE_REQUIRED",
+                    "HELLO handshake required before calling " + cmd + "."));
         }
 
         if ("AUTH_REGISTER".equals(cmd) || "AUTH_LOGIN".equals(cmd)) {
             if (session.isAuthenticated()) {
                 return Optional.of(Envelope.error(
                         reqId,
-                        cmd,
                         "ALREADY_AUTHENTICATED",
                         "Already logged in as '" + session.username() + "'. Logout first."));
             }
@@ -62,7 +79,6 @@ public final class RbacGuard {
         if (AUTH_REQUIRED_COMMANDS.contains(cmd) && !session.isAuthenticated()) {
             return Optional.of(Envelope.error(
                     reqId,
-                    cmd,
                     "UNAUTHENTICATED",
                     "Authentication required before calling " + cmd + "."));
         }
@@ -80,13 +96,12 @@ public final class RbacGuard {
             String cmd,
             long groupId) {
         if (groupStore.findGroup(groupId).isEmpty()) {
-            return Optional.of(Envelope.error(reqId, cmd, "NOT_FOUND", "Group not found: " + groupId));
+            return Optional.of(Envelope.error(reqId, "NOT_FOUND", "Group not found: " + groupId));
         }
         Optional<GroupRole> role = groupStore.getRole(groupId, session.userId());
         if (role.isEmpty()) {
             return Optional.of(Envelope.error(
                     reqId,
-                    cmd,
                     "FORBIDDEN_NOT_MEMBER",
                     "Only approved members of group " + groupId + " can perform " + cmd + "."));
         }
@@ -94,7 +109,7 @@ public final class RbacGuard {
     }
 
     /**
-     * Verifies group existence and Group Admin role (Slide 3 & Slide 8).
+     * Verifies group existence and Group Admin role.
      */
     public Optional<Envelope> requireGroupAdmin(
             ClientSession session,
@@ -103,13 +118,12 @@ public final class RbacGuard {
             String cmd,
             long groupId) {
         if (groupStore.findGroup(groupId).isEmpty()) {
-            return Optional.of(Envelope.error(reqId, cmd, "NOT_FOUND", "Group not found: " + groupId));
+            return Optional.of(Envelope.error(reqId, "NOT_FOUND", "Group not found: " + groupId));
         }
         Optional<GroupRole> role = groupStore.getRole(groupId, session.userId());
         if (role.isEmpty() || role.get() != GroupRole.ADMIN) {
             return Optional.of(Envelope.error(
                     reqId,
-                    cmd,
                     "FORBIDDEN_NOT_ADMIN",
                     "Only Group Admin can perform " + cmd + "."));
         }

@@ -3,6 +3,7 @@ package com.fileshare.server.net;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -34,6 +35,10 @@ public final class SessionRegistry {
         List<ClientSession> list = new ArrayList<>(sessions.values());
         list.sort(Comparator.comparing(ClientSession::connectedAt));
         return list;
+    }
+
+    public Optional<ClientSession> findByConnId(String connId) {
+        return connId == null ? Optional.empty() : Optional.ofNullable(sessions.get(connId));
     }
 
     public List<ClientSession> findByUserId(long userId) {

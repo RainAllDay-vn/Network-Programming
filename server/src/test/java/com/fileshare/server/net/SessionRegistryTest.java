@@ -1,7 +1,8 @@
 package com.fileshare.server.net;
 
-import com.fileshare.server.concurrency.GroupLockManager;
+import com.fileshare.server.concurrency.PathLockManager;
 import com.fileshare.server.pipeline.RequestRouter;
+import com.fileshare.server.storage.EventStore;
 import com.fileshare.server.storage.FileMetadataStore;
 import com.fileshare.server.storage.GroupStore;
 import com.fileshare.server.storage.UploadStagingManager;
@@ -37,10 +38,12 @@ class SessionRegistryTest {
         UserStore userStore = new UserStore(tempDir);
         GroupStore groupStore = new GroupStore(tempDir, userStore);
         FileMetadataStore fileStore = new FileMetadataStore(tempDir, groupStore);
-        GroupLockManager lockManager = new GroupLockManager();
-        uploadManager = new UploadStagingManager(tempDir, groupStore, fileStore, lockManager, 0L, 0L);
-        router = new RequestRouter(userStore, groupStore, fileStore, lockManager, uploadManager);
+        EventStore eventStore = new EventStore(tempDir);
+        PathLockManager lockManager = new PathLockManager();
         registry = new SessionRegistry();
+        uploadManager = new UploadStagingManager(
+                tempDir, groupStore, fileStore, lockManager, UploadStagingManager.DEFAULT_MAX_UPLOAD_BYTES, 0L, 0L);
+        router = new RequestRouter(userStore, groupStore, fileStore, lockManager, uploadManager, eventStore, registry);
     }
 
     @AfterEach
@@ -86,6 +89,8 @@ class SessionRegistryTest {
         assertEquals(s3.connId(), bobSessions.get(0).connId());
 
         assertTrue(registry.findByUserId(999L).isEmpty());
+        assertEquals(s1.connId(), registry.findByConnId(s1.connId()).orElseThrow().connId());
+        assertTrue(registry.findByConnId("missing-conn").isEmpty());
     }
 
     @Test

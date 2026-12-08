@@ -478,12 +478,15 @@ class UploadAndDownloadUnitTest {
                 fileMetadataStore, lockManager, uploadStagingManager, 40L);
 
         SessionRegistry registry = new SessionRegistry();
+        EventStore eventStore = new EventStore(tempDir);
         RequestRouter dummyRouter = new RequestRouter(
                 userStore,
                 groupStore,
                 fileMetadataStore,
-                new com.fileshare.server.concurrency.GroupLockManager(),
-                uploadStagingManager);
+                lockManager,
+                uploadStagingManager,
+                eventStore,
+                registry);
 
         try (ServerSocket ss = new ServerSocket(0);
              Socket clientSide = new Socket("127.0.0.1", ss.getLocalPort());

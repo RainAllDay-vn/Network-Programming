@@ -285,15 +285,6 @@ public final class FileMetadataStore {
         }
     }
 
-    @Deprecated
-    public CreateDirResult createDirectory(long groupId, String rawParentPath, String rawDirName, String author)
-            throws FileStoreException {
-        String dirName = validateSegmentName(rawDirName, "dirName");
-        ResolvedPath parent = resolveSafePath(groupId, rawParentPath);
-        String combinedPath = childVirtualPath(parent.virtualPath(), dirName);
-        return createDirectory(groupId, combinedPath, false, author).get(0);
-    }
-
     /**
      * Returns metadata for either a file or directory (including {@code "/"}).
      */
@@ -326,15 +317,6 @@ public final class FileMetadataStore {
         } catch (IOException e) {
             throw new FileStoreException("INTERNAL_ERROR", "Failed to inspect entry: " + e.getMessage());
         }
-    }
-
-    @Deprecated
-    public FileEntryRecord getFileInfo(long groupId, String rawFilePath) throws FileStoreException {
-        FileEntryRecord info = getEntryInfo(groupId, rawFilePath);
-        if (info.isDir()) {
-            throw new FileStoreException("TYPE_MISMATCH", "Path is a directory, not a file: " + info.relativePath());
-        }
-        return info;
     }
 
     public RenameResult renameFile(long groupId, String rawFilePath, String rawNewName) throws FileStoreException {
@@ -745,6 +727,24 @@ public final class FileMetadataStore {
     }
 
     /**
+     * Removes all indexed metadata for a deleted group and persists {@code entries.csv}.
+     */
+    public void purgeGroupEntries(long groupId) throws IOException {
+        synchronized (lock) {
+            Map<String, FileEntryRecord> removed = entriesByGroup.remove(groupId);
+            if (removed == null) {
+                return;
+            }
+            try {
+                persistLocked();
+            } catch (IOException e) {
+                entriesByGroup.put(groupId, removed);
+                throw e;
+            }
+        }
+    }
+
+    /**
      * Records or updates metadata for an entry on disk (used when indexing/committing files).
      */
     public void putEntry(FileEntryRecord record) throws IOException {
@@ -902,10 +902,6 @@ public final class FileMetadataStore {
 
     public record DirectoryEntry(
             String name, boolean isDir, long size, String sha256, String author, long modifiedAt) {
-        @Deprecated
-        public long modified() {
-            return modifiedAt;
-        }
     }
 
     public record CreateDirResult(String relativePath, String dirName, FileEntryRecord record) {

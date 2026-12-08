@@ -1,13 +1,19 @@
 package com.fileshare.server.pipeline;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.fileshare.server.concurrency.GroupLockManager;
+import com.fileshare.server.concurrency.PathLockManager;
 import com.fileshare.server.net.ClientSession;
+import com.fileshare.server.net.ConnectionState;
 import com.fileshare.server.net.Envelope;
 import com.fileshare.server.net.JsonCodec;
+import com.fileshare.server.net.LtvCodec;
 import com.fileshare.server.net.LtvFrame;
 import com.fileshare.server.net.SessionRegistry;
+import com.fileshare.server.net.TcpServer;
 import com.fileshare.server.net.WireLogger;
+import com.fileshare.server.storage.DownloadStreamer;
+import com.fileshare.server.storage.EventStore;
 import com.fileshare.server.storage.FileMetadataStore;
 import com.fileshare.server.storage.GroupRecord;
 import com.fileshare.server.storage.GroupStore;
@@ -19,18 +25,23 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class RbacGuardAndRouterTest {
@@ -38,9 +49,13 @@ class RbacGuardAndRouterTest {
     @TempDir
     Path tempDir;
 
+    private UserStore userStore;
     private GroupStore groupStore;
-    private GroupLockManager lockManager;
+    private FileMetadataStore fileMetadataStore;
+    private EventStore eventStore;
+    private PathLockManager lockManager;
     private UploadStagingManager uploadStagingManager;
+    private DownloadStreamer downloadStreamer;
     private SessionRegistry registry;
     private RbacGuard rbacGuard;
     private RequestRouter router;
@@ -54,19 +69,39 @@ class RbacGuardAndRouterTest {
     void setUp() throws Exception {
         WireLogger.setSink(line -> {
         });
-        UserStore userStore = new UserStore(tempDir);
+        userStore = new UserStore(tempDir);
         groupStore = new GroupStore(tempDir, userStore);
-        FileMetadataStore fileMetadataStore = new FileMetadataStore(tempDir, groupStore);
-        lockManager = new GroupLockManager();
-        uploadStagingManager = new UploadStagingManager(tempDir, groupStore, fileMetadataStore, lockManager, 0L, 0L);
+        fileMetadataStore = new FileMetadataStore(tempDir, groupStore);
+        eventStore = new EventStore(tempDir);
+        lockManager = new PathLockManager();
         registry = new SessionRegistry();
+        uploadStagingManager = new UploadStagingManager(
+                tempDir,
+                groupStore,
+                fileMetadataStore,
+                lockManager,
+                10_485_760L,
+                0L,
+                0L);
+        uploadStagingManager.setSessionEventEmitter((connId, event) ->
+                registry.findByConnId(connId).ifPresent(s -> {
+                    try {
+                        s.sendEnvelope(event);
+                    } catch (IOException ignored) {
+                    }
+                }));
+        downloadStreamer = new DownloadStreamer(fileMetadataStore, lockManager, uploadStagingManager, 0L);
         rbacGuard = new RbacGuard();
         router = new RequestRouter(
                 userStore,
                 groupStore,
                 fileMetadataStore,
                 lockManager,
-                uploadStagingManager);
+                uploadStagingManager,
+                downloadStreamer,
+                eventStore,
+                registry,
+                rbacGuard);
 
         alice = userStore.register("alice", "pass1234", "Alice Admin");
         bob = userStore.register("bob", "pass1234", "Bob Member");
@@ -92,181 +127,735 @@ class RbacGuardAndRouterTest {
     }
 
     @Test
-    void nonRequestEnvelopeRoutedDirectlyReturnsBadRequest() {
-        ClientSession guest = newGuestSession();
+    void nonRequestAndRemovedOrUnknownCommandsReturnExpectedErrors() {
+        ClientSession guest = newConnectedSession();
 
         Envelope eventEnv = Envelope.event("JOIN_ACCEPTED", JsonCodec.newObject());
         try (RequestRouter.RouteResult eventRes = router.route(guest, eventEnv)) {
-            assertErrorResponse(eventRes.response(), "UNKNOWN", "BAD_REQUEST");
+            assertErrorResponse(eventRes.response(), "BAD_REQUEST");
         }
 
-        Envelope responseEnv = Envelope.ok("req-resp", "HEARTBEAT_PING", JsonCodec.newObject());
+        Envelope responseEnv = Envelope.ok("req-resp", JsonCodec.newObject());
         try (RequestRouter.RouteResult respRes = router.route(guest, responseEnv)) {
-            assertErrorResponse(respRes.response(), "HEARTBEAT_PING", "BAD_REQUEST");
+            assertErrorResponse(respRes.response(), "BAD_REQUEST");
             assertEquals("req-resp", respRes.response().reqId());
         }
-    }
 
-    @Test
-    void unknownCommandReturnsUnknownCommandError() {
-        ClientSession guest = newGuestSession();
-
-        Envelope request = Envelope.request("req-unk", "UNKNOWN_COMMAND", JsonCodec.newObject());
-        try (RequestRouter.RouteResult result = router.route(guest, request)) {
-            assertErrorResponse(result.response(), "UNKNOWN_COMMAND", "UNKNOWN_COMMAND");
-            assertEquals("req-unk", result.response().reqId());
-        }
-    }
-
-    @Test
-    void rbacAuthorizeEnforcesAuthenticationAndRejectsLoginOrRegisterWhenAuthenticated() {
-        ClientSession guest = newGuestSession();
-
-        assertTrue(rbacGuard.authorize(guest, "r-hb", "HEARTBEAT_PING").isEmpty());
-
-        Envelope unauthDirList = rbacGuard.authorize(guest, "r-1", "DIR_LIST").orElseThrow();
-        assertErrorResponse(unauthDirList, "DIR_LIST", "UNAUTHENTICATED");
-
-        try (RequestRouter.RouteResult routedUnauth =
-                     router.route(guest, Envelope.request("r-2", "GROUP_CREATE", JsonCodec.newObject()))) {
-            assertErrorResponse(routedUnauth.response(), "GROUP_CREATE", "UNAUTHENTICATED");
-        }
-
-        ClientSession disconnected = newGuestSession();
-        disconnected.close();
-        Envelope closedHb = rbacGuard.authorize(disconnected, "r-hb2", "HEARTBEAT_PING").orElseThrow();
-        assertErrorResponse(closedHb, "HEARTBEAT_PING", "UNAUTHENTICATED");
-
-        ClientSession authenticated = newAuthenticatedSession(alice);
-
-        for (String authCmd : new String[]{"AUTH_LOGIN", "AUTH_REGISTER"}) {
-            Envelope directDenied = rbacGuard.authorize(authenticated, "r-auth", authCmd).orElseThrow();
-            assertErrorResponse(directDenied, authCmd, "ALREADY_AUTHENTICATED");
-
-            try (RequestRouter.RouteResult routedDenied =
-                         router.route(authenticated, Envelope.request("r-auth-route", authCmd, JsonCodec.newObject()))) {
-                assertErrorResponse(routedDenied.response(), authCmd, "ALREADY_AUTHENTICATED");
+        for (String removedOrUnknown : List.of(
+                "UNKNOWN_COMMAND", "FILE_INFO", "FILE_RENAME", "DIR_RENAME", "FILE_DELETE", "DIR_DELETE")) {
+            Envelope req = Envelope.request("r-" + removedOrUnknown, removedOrUnknown, JsonCodec.newObject());
+            try (RequestRouter.RouteResult res = router.route(guest, req)) {
+                assertErrorResponse(res.response(), "UNKNOWN_COMMAND");
+                assertEquals("r-" + removedOrUnknown, res.response().reqId());
             }
         }
     }
 
     @Test
-    void requireGroupMemberAndRequireGroupAdminEnforceGroupExistenceAndRoles() {
-        ClientSession adminSession = newAuthenticatedSession(alice);
+    void helloHandshakeAndConnectionStateFsmEnforcedAcrossStates() {
+        ClientSession session = newConnectedSession();
+        assertEquals(ConnectionState.CONNECTED, session.state());
+
+        // HEARTBEAT_PING is allowed before HELLO
+        try (RequestRouter.RouteResult hbBefore = router.route(
+                session, Envelope.request("hb-1", "HEARTBEAT_PING", JsonCodec.newObject().put("timestamp", 123L)))) {
+            assertTrue(hbBefore.response().isOk());
+            assertTrue(hbBefore.response().payload().get("pong").asBoolean());
+            assertEquals(123L, hbBefore.response().payload().get("timestamp").asLong());
+        }
+
+        // Auth and protected commands rejected before HELLO
+        for (String cmd : List.of("AUTH_LOGIN", "AUTH_REGISTER", "GROUP_CREATE", "DIR_LIST", "EVENT_SYNC")) {
+            try (RequestRouter.RouteResult preHello =
+                         router.route(session, Envelope.request("pre-" + cmd, cmd, JsonCodec.newObject()))) {
+                assertErrorResponse(preHello.response(), "HANDSHAKE_REQUIRED");
+            }
+        }
+
+        // Unsupported protocolVersion rejected without changing state
+        try (RequestRouter.RouteResult badHello = router.route(
+                session, Envelope.request("h-bad", "HELLO", JsonCodec.newObject().put("protocolVersion", 1)))) {
+            assertErrorResponse(badHello.response(), "UNSUPPORTED_VERSION");
+            assertEquals(ConnectionState.CONNECTED, session.state());
+        }
+
+        // Valid HELLO v=2 transitions to NEGOTIATED
+        try (RequestRouter.RouteResult okHello = router.route(
+                session, Envelope.request("h-ok", "HELLO", JsonCodec.newObject().put("protocolVersion", 2)))) {
+            assertTrue(okHello.response().isOk());
+            assertEquals(2, okHello.response().payload().get("protocolVersion").asInt());
+            assertEquals(LtvFrame.MAX_FRAME_LENGTH, okHello.response().payload().get("maxFrameBytes").asInt());
+            assertEquals(LtvFrame.MAX_CHUNK_LEN, okHello.response().payload().get("maxChunkBytes").asInt());
+            assertEquals(10_485_760L, okHello.response().payload().get("maxUploadBytes").asLong());
+            assertEquals(ConnectionState.NEGOTIATED, session.state());
+        }
+
+        // NEGOTIATED rejects protected commands with UNAUTHENTICATED
+        try (RequestRouter.RouteResult unauth = router.route(
+                session, Envelope.request("unauth-1", "GROUP_CREATE", JsonCodec.newObject()))) {
+            assertErrorResponse(unauth.response(), "UNAUTHENTICATED");
+        }
+
+        // AUTH_LOGIN transitions to AUTHENTICATED
+        try (RequestRouter.RouteResult login = router.route(
+                session,
+                Envelope.request("login-1", "AUTH_LOGIN",
+                        JsonCodec.newObject().put("username", "alice").put("password", "pass1234")))) {
+            assertTrue(login.response().isOk());
+            assertEquals(alice.userId(), login.response().payload().get("userId").asLong());
+            assertEquals(ConnectionState.AUTHENTICATED, session.state());
+        }
+
+        // AUTHENTICATED rejects AUTH_LOGIN and AUTH_REGISTER with ALREADY_AUTHENTICATED
+        for (String authCmd : List.of("AUTH_LOGIN", "AUTH_REGISTER")) {
+            try (RequestRouter.RouteResult dupAuth =
+                         router.route(session, Envelope.request("dup-" + authCmd, authCmd, JsonCodec.newObject()))) {
+                assertErrorResponse(dupAuth.response(), "ALREADY_AUTHENTICATED");
+            }
+        }
+
+        // AUTH_LOGOUT aborts active upload (emitting TRANSFER_FAILED) and returns to NEGOTIATED (not CONNECTED)
+        try (RequestRouter.RouteResult upOnAuth = router.route(
+                session,
+                Envelope.request("up-before-logout", "FILE_UPLOAD_INIT",
+                        JsonCodec.newObject().put("groupId", alphaGroup.groupId()).put("path", "/tmp.bin").put("fileSize", 10L)))) {
+            assertTrue(upOnAuth.response().isOk());
+            assertTrue(uploadStagingManager.hasActiveUpload(session.connId()));
+        }
+        try (RequestRouter.RouteResult logout =
+                     router.route(session, Envelope.request("logout-1", "AUTH_LOGOUT", JsonCodec.newObject()))) {
+            assertTrue(logout.response().isOk());
+            assertTrue(logout.response().payload().get("loggedOut").asBoolean());
+            assertFalse(uploadStagingManager.hasActiveUpload(session.connId()));
+            assertEquals(ConnectionState.NEGOTIATED, session.state());
+        }
+
+        // Can re-login without re-sending HELLO
+        try (RequestRouter.RouteResult relogin = router.route(
+                session,
+                Envelope.request("login-2", "AUTH_LOGIN",
+                        JsonCodec.newObject().put("username", "bob").put("password", "pass1234")))) {
+            assertTrue(relogin.response().isOk());
+            assertEquals(ConnectionState.AUTHENTICATED, session.state());
+        }
+
+        // Disconnected session never returns UNAUTHENTICATED from RbacGuard
+        ClientSession disconnected = newConnectedSession();
+        disconnected.close();
+        Optional<Envelope> discAuth = rbacGuard.authorize(disconnected, "r-disc", "HEARTBEAT_PING");
+        assertTrue(discAuth.isEmpty() || !"UNAUTHENTICATED".equals(discAuth.get().error().code()));
+    }
+
+    @Test
+    void rbacChecksExecuteBeforePathOffsetOrFlagValidation() {
         ClientSession memberSession = newAuthenticatedSession(bob);
         ClientSession outsiderSession = newAuthenticatedSession(charlie);
         long gid = alphaGroup.groupId();
-        long missingGid = 999L;
 
-        assertErrorResponse(
-                rbacGuard.requireGroupMember(adminSession, groupStore, "r1", "DIR_LIST", missingGid).orElseThrow(),
-                "DIR_LIST",
-                "NOT_FOUND");
-        assertErrorResponse(
-                rbacGuard.requireGroupAdmin(adminSession, groupStore, "r2", "FILE_DELETE", missingGid).orElseThrow(),
-                "FILE_DELETE",
-                "NOT_FOUND");
-
-        assertErrorResponse(
-                rbacGuard.requireGroupMember(outsiderSession, groupStore, "r3", "DIR_LIST", gid).orElseThrow(),
-                "DIR_LIST",
-                "FORBIDDEN_NOT_MEMBER");
-        assertErrorResponse(
-                rbacGuard.requireGroupAdmin(outsiderSession, groupStore, "r4", "FILE_DELETE", gid).orElseThrow(),
-                "FILE_DELETE",
-                "FORBIDDEN_NOT_ADMIN");
-
-        assertTrue(rbacGuard.requireGroupMember(memberSession, groupStore, "r5", "DIR_LIST", gid).isEmpty());
-        assertErrorResponse(
-                rbacGuard.requireGroupAdmin(memberSession, groupStore, "r6", "FILE_DELETE", gid).orElseThrow(),
-                "FILE_DELETE",
-                "FORBIDDEN_NOT_ADMIN");
-
-        assertTrue(rbacGuard.requireGroupMember(adminSession, groupStore, "r7", "DIR_LIST", gid).isEmpty());
-        assertTrue(rbacGuard.requireGroupAdmin(adminSession, groupStore, "r8", "FILE_DELETE", gid).isEmpty());
-
-        ObjectNode dirListPayload = JsonCodec.newObject().put("groupId", gid);
-        try (RequestRouter.RouteResult outsiderRoute =
-                     router.route(outsiderSession, Envelope.request("r9", "DIR_LIST", dirListPayload))) {
-            assertErrorResponse(outsiderRoute.response(), "DIR_LIST", "FORBIDDEN_NOT_MEMBER");
+        // Non-member calling FILE_DOWNLOAD_INIT with invalid offset=-1 gets FORBIDDEN_NOT_MEMBER, not INVALID_OFFSET
+        ObjectNode badDownload = JsonCodec.newObject()
+                .put("groupId", gid)
+                .put("path", "/../secret.txt")
+                .put("offset", -1L);
+        try (RequestRouter.RouteResult res = router.route(
+                outsiderSession, Envelope.request("dl-rbac", "FILE_DOWNLOAD_INIT", badDownload))) {
+            assertErrorResponse(res.response(), "FORBIDDEN_NOT_MEMBER");
         }
 
-        ObjectNode deletePayload = JsonCodec.newObject().put("groupId", gid).put("filePath", "/x.txt");
-        try (RequestRouter.RouteResult memberDeleteRoute =
-                     router.route(memberSession, Envelope.request("r10", "FILE_DELETE", deletePayload))) {
-            assertErrorResponse(memberDeleteRoute.response(), "FILE_DELETE", "FORBIDDEN_NOT_ADMIN");
+        // Non-member calling FILE_UPLOAD_INIT(overwrite=true) with bad path/size gets FORBIDDEN_NOT_MEMBER
+        ObjectNode badUpload = JsonCodec.newObject()
+                .put("groupId", gid)
+                .put("path", "/../bad.txt")
+                .put("fileSize", -5L)
+                .put("overwrite", true);
+        try (RequestRouter.RouteResult res = router.route(
+                outsiderSession, Envelope.request("up-outsider", "FILE_UPLOAD_INIT", badUpload))) {
+            assertErrorResponse(res.response(), "FORBIDDEN_NOT_MEMBER");
+        }
+
+        // Member calling FILE_UPLOAD_INIT(overwrite=true) with bad path/size gets FORBIDDEN_NOT_ADMIN
+        try (RequestRouter.RouteResult res = router.route(
+                memberSession, Envelope.request("up-member", "FILE_UPLOAD_INIT", badUpload))) {
+            assertErrorResponse(res.response(), "FORBIDDEN_NOT_ADMIN");
+        }
+
+        // Member calling ENTRY_DELETE with invalid recursive field gets FORBIDDEN_NOT_ADMIN
+        ObjectNode badDelete = JsonCodec.newObject()
+                .put("groupId", gid)
+                .put("path", "/")
+                .put("recursive", "invalid");
+        try (RequestRouter.RouteResult res = router.route(
+                memberSession, Envelope.request("del-member", "ENTRY_DELETE", badDelete))) {
+            assertErrorResponse(res.response(), "FORBIDDEN_NOT_ADMIN");
+        }
+
+        // Missing group returns NOT_FOUND before path validation
+        ObjectNode missingGroup = JsonCodec.newObject()
+                .put("groupId", 9999L)
+                .put("path", "/../bad");
+        try (RequestRouter.RouteResult res = router.route(
+                outsiderSession, Envelope.request("missing-g", "DIR_LIST", missingGroup))) {
+            assertErrorResponse(res.response(), "NOT_FOUND");
         }
     }
 
     @Test
-    void handleBinaryChunkRejectsGuestWithBadRequestAndIdleAuthSessionWithInvalidTransfer() throws Exception {
+    void authChangePasswordAndEventSyncCursorPagination() throws Exception {
+        ClientSession bobSession = newAuthenticatedSession(bob);
+
+        try (RequestRouter.RouteResult badOld = router.route(
+                bobSession,
+                Envelope.request("pw-1", "AUTH_CHANGE_PASSWORD",
+                        JsonCodec.newObject().put("oldPassword", "wrong").put("newPassword", "newPass99")))) {
+            assertErrorResponse(badOld.response(), "INVALID_CREDENTIALS");
+        }
+
+        try (RequestRouter.RouteResult goodPw = router.route(
+                bobSession,
+                Envelope.request("pw-2", "AUTH_CHANGE_PASSWORD",
+                        JsonCodec.newObject().put("oldPassword", "pass1234").put("newPassword", "newPass99")))) {
+            assertTrue(goodPw.response().isOk());
+            assertTrue(goodPw.response().payload().get("changed").asBoolean());
+        }
+        assertTrue(userStore.authenticate("bob", "pass1234").isEmpty());
+        assertTrue(userStore.authenticate("bob", "newPass99").isPresent());
+
+        // Generate 3 persisted events for Bob while offline (or via EventStore / router actions)
+        ClientSession aliceSession = newAuthenticatedSession(alice);
+        try (RequestRouter.RouteResult dirRes = router.route(
+                aliceSession,
+                Envelope.request("dc-1", "DIR_CREATE",
+                        JsonCodec.newObject()
+                                .put("groupId", alphaGroup.groupId())
+                                .put("path", "/a/b/c")
+                                .put("createParents", true)))) {
+            assertTrue(dirRes.response().isOk());
+            assertEquals(3, dirRes.events().size());
+            for (RequestRouter.OutboundEvent ev : dirRes.events()) {
+                assertEquals(bob.userId(), ev.targetUserId());
+                assertNotNull(ev.event().eventId());
+                assertTrue(ev.event().eventId() >= 1L);
+            }
+        }
+
+        try (RequestRouter.RouteResult page1 = router.route(
+                bobSession,
+                Envelope.request("sync-1", "EVENT_SYNC", JsonCodec.newObject().put("afterEventId", 0L).put("limit", 2)))) {
+            assertTrue(page1.response().isOk());
+            JsonNode p1 = page1.response().payload();
+            assertEquals(2, p1.get("events").size());
+            assertTrue(p1.get("hasMore").asBoolean());
+            assertEquals("/a", p1.get("events").get(0).get("payload").get("path").asText());
+            assertEquals("/a/b", p1.get("events").get(1).get("payload").get("path").asText());
+            long cursor = p1.get("latestEventId").asLong();
+
+            try (RequestRouter.RouteResult page2 = router.route(
+                    bobSession,
+                    Envelope.request("sync-2", "EVENT_SYNC",
+                            JsonCodec.newObject().put("afterEventId", cursor).put("limit", 2)))) {
+                assertTrue(page2.response().isOk());
+                JsonNode p2 = page2.response().payload();
+                assertEquals(1, p2.get("events").size());
+                assertFalse(p2.get("hasMore").asBoolean());
+                assertEquals("/a/b/c", p2.get("events").get(0).get("payload").get("path").asText());
+                long cursor2 = p2.get("latestEventId").asLong();
+
+                try (RequestRouter.RouteResult emptyPage = router.route(
+                        bobSession,
+                        Envelope.request("sync-3", "EVENT_SYNC",
+                                JsonCodec.newObject().put("afterEventId", cursor2).put("limit", 2)))) {
+                    assertTrue(emptyPage.response().isOk());
+                    assertEquals(0, emptyPage.response().payload().get("events").size());
+                    assertFalse(emptyPage.response().payload().get("hasMore").asBoolean());
+                    assertEquals(cursor2, emptyPage.response().payload().get("latestEventId").asLong());
+                }
+            }
+        }
+    }
+
+    @Test
+    void groupLifecycleJoinMineCancelKickTransferAdminUpdateAndDelete() throws Exception {
+        ClientSession aliceSession = newAuthenticatedSession(alice);
+        ClientSession bobSession = newAuthenticatedSession(bob);
+        ClientSession charlieSession = newAuthenticatedSession(charlie);
+        long gid = alphaGroup.groupId();
+
+        // GROUP_LIST uses v2 field names: groupName, adminUserId, adminUsername
+        try (RequestRouter.RouteResult listRes = router.route(
+                aliceSession, Envelope.request("gl-1", "GROUP_LIST", JsonCodec.newObject().put("filter", "MY_GROUPS")))) {
+            assertTrue(listRes.response().isOk());
+            JsonNode g = listRes.response().payload().get("groups").get(0);
+            assertEquals("Alpha", g.get("groupName").asText());
+            assertEquals(alice.userId(), g.get("adminUserId").asLong());
+            assertEquals("alice", g.get("adminUsername").asText());
+        }
+
+        // GROUP_UPDATE emits persisted GROUP_UPDATED to other members
+        try (RequestRouter.RouteResult updRes = router.route(
+                aliceSession,
+                Envelope.request("gu-1", "GROUP_UPDATE",
+                        JsonCodec.newObject().put("groupId", gid).put("groupName", "Alpha v2").put("description", "New")))) {
+            assertTrue(updRes.response().isOk());
+            assertEquals("Alpha v2", updRes.response().payload().get("groupName").asText());
+            assertEquals(1, updRes.events().size());
+            assertEquals("GROUP_UPDATED", updRes.events().get(0).event().event());
+            assertNotNull(updRes.events().get(0).event().eventId());
+        }
+
+        // GROUP_JOIN_REQ -> GROUP_JOIN_MINE -> GROUP_JOIN_CANCEL
+        long reqId;
+        try (RequestRouter.RouteResult joinReq = router.route(
+                charlieSession,
+                Envelope.request("jr-1", "GROUP_JOIN_REQ",
+                        JsonCodec.newObject().put("groupId", gid).put("message", "Hello")))) {
+            assertTrue(joinReq.response().isOk());
+            reqId = joinReq.response().payload().get("joinRequestId").asLong();
+            assertEquals("JOIN_REQUESTED", joinReq.events().get(0).event().event());
+        }
+
+        try (RequestRouter.RouteResult mineRes = router.route(
+                charlieSession, Envelope.request("jm-1", "GROUP_JOIN_MINE", JsonCodec.newObject()))) {
+            assertTrue(mineRes.response().isOk());
+            assertEquals(1, mineRes.response().payload().get("requests").size());
+            assertEquals("PENDING", mineRes.response().payload().get("requests").get(0).get("status").asText());
+        }
+
+        // Non-owner cannot cancel
+        try (RequestRouter.RouteResult badCancel = router.route(
+                bobSession, Envelope.request("jc-bad", "GROUP_JOIN_CANCEL",
+                        JsonCodec.newObject().put("joinRequestId", reqId)))) {
+            assertErrorResponse(badCancel.response(), "FORBIDDEN_NOT_OWNER");
+        }
+
+        try (RequestRouter.RouteResult cancelRes = router.route(
+                charlieSession, Envelope.request("jc-1", "GROUP_JOIN_CANCEL",
+                        JsonCodec.newObject().put("joinRequestId", reqId)))) {
+            assertTrue(cancelRes.response().isOk());
+            assertEquals("CANCELLED", cancelRes.response().payload().get("status").asText());
+            assertEquals("JOIN_CANCELLED", cancelRes.events().get(0).event().event());
+        }
+
+        // New join request accepted -> applicant gets JOIN_ACCEPTED, existing members get GROUP_MEMBER_JOINED
+        long reqId2;
+        try (RequestRouter.RouteResult joinReq2 = router.route(
+                charlieSession,
+                Envelope.request("jr-2", "GROUP_JOIN_REQ", JsonCodec.newObject().put("groupId", gid)))) {
+            reqId2 = joinReq2.response().payload().get("joinRequestId").asLong();
+        }
+        try (RequestRouter.RouteResult reviewRes = router.route(
+                aliceSession,
+                Envelope.request("jrev-1", "GROUP_JOIN_REVIEW",
+                        JsonCodec.newObject().put("joinRequestId", reqId2).put("decision", "ACCEPT")))) {
+            assertTrue(reviewRes.response().isOk());
+            List<String> eventNames = reviewRes.events().stream().map(e -> e.event().event()).toList();
+            assertTrue(eventNames.contains("JOIN_ACCEPTED"));
+            assertTrue(eventNames.contains("GROUP_MEMBER_JOINED"));
+        }
+
+        // GROUP_KICK aborts active upload of kicked user and emits GROUP_MEMBER_REMOVED
+        try (RequestRouter.RouteResult upInit = router.route(
+                charlieSession,
+                Envelope.request("c-up", "FILE_UPLOAD_INIT",
+                        JsonCodec.newObject().put("groupId", gid).put("path", "/charlie.bin").put("fileSize", 10L)))) {
+            assertTrue(upInit.response().isOk());
+            assertTrue(uploadStagingManager.hasActiveUpload(charlieSession.connId()));
+        }
+        try (RequestRouter.RouteResult kickRes = router.route(
+                aliceSession,
+                Envelope.request("kick-1", "GROUP_KICK",
+                        JsonCodec.newObject().put("groupId", gid).put("targetUserId", charlie.userId())))) {
+            assertTrue(kickRes.response().isOk());
+            assertTrue(kickRes.response().payload().get("removed").asBoolean());
+            assertFalse(uploadStagingManager.hasActiveUpload(charlieSession.connId()));
+            assertTrue(kickRes.events().stream().allMatch(e -> "GROUP_MEMBER_REMOVED".equals(e.event().event())));
+        }
+
+        // GROUP_DELETE returns LOCK_CONFLICT if upload or lock is active
+        try (RequestRouter.RouteResult bobUp = router.route(
+                bobSession,
+                Envelope.request("b-up", "FILE_UPLOAD_INIT",
+                        JsonCodec.newObject().put("groupId", gid).put("path", "/bob.bin").put("fileSize", 10L)))) {
+            assertTrue(bobUp.response().isOk());
+        }
+        try (RequestRouter.RouteResult delBusy = router.route(
+                aliceSession, Envelope.request("gd-busy", "GROUP_DELETE", JsonCodec.newObject().put("groupId", gid)))) {
+            assertErrorResponse(delBusy.response(), "LOCK_CONFLICT");
+        }
+        uploadStagingManager.abortConnectionTransfers(bobSession.connId());
+
+        // GROUP_TRANSFER_ADMIN -> former admin leaves -> new admin deletes group
+        try (RequestRouter.RouteResult xferRes = router.route(
+                aliceSession,
+                Envelope.request("ta-1", "GROUP_TRANSFER_ADMIN",
+                        JsonCodec.newObject().put("groupId", gid).put("targetUserId", bob.userId())))) {
+            assertTrue(xferRes.response().isOk());
+            assertEquals(alice.userId(), xferRes.response().payload().get("previousAdminUserId").asLong());
+            assertEquals(bob.userId(), xferRes.response().payload().get("newAdminUserId").asLong());
+            assertEquals(2, xferRes.events().size());
+            assertTrue(xferRes.events().stream().allMatch(e -> "GROUP_ADMIN_TRANSFERRED".equals(e.event().event())));
+        }
+
+        try (RequestRouter.RouteResult leaveRes = router.route(
+                aliceSession, Envelope.request("glv-1", "GROUP_LEAVE", JsonCodec.newObject().put("groupId", gid)))) {
+            assertTrue(leaveRes.response().isOk());
+            assertEquals(1, leaveRes.events().size());
+            assertEquals("GROUP_MEMBER_LEFT", leaveRes.events().get(0).event().event());
+        }
+
+        // Re-join charlie under bob so GROUP_DELETE broadcasts GROUP_DELETED to charlie
+        GroupStore.CreateJoinRequestResult rejoin =
+                groupStore.createJoinRequest(charlie.userId(), gid, "rejoin");
+        groupStore.reviewJoinRequest(bob.userId(), rejoin.request().joinRequestId(), "ACCEPT");
+
+        try (RequestRouter.RouteResult delOk = router.route(
+                bobSession, Envelope.request("gd-ok", "GROUP_DELETE", JsonCodec.newObject().put("groupId", gid)))) {
+            assertTrue(delOk.response().isOk());
+            assertTrue(delOk.response().payload().get("deleted").asBoolean());
+            assertEquals(1, delOk.events().size());
+            assertEquals(charlie.userId(), delOk.events().get(0).targetUserId());
+            assertEquals("GROUP_DELETED", delOk.events().get(0).event().event());
+        }
+    }
+
+    @Test
+    void entryInfoSearchRenameMoveDeleteAndOverwriteUploadWorkWithPathLocks() throws Exception {
+        ClientSession aliceSession = newAuthenticatedSession(alice);
+        long gid = alphaGroup.groupId();
+
+        // Create /docs/sub via DIR_CREATE(createParents=true)
+        try (RequestRouter.RouteResult dc = router.route(
+                aliceSession,
+                Envelope.request("dc", "DIR_CREATE",
+                        JsonCodec.newObject().put("groupId", gid).put("path", "/docs/sub").put("createParents", true)))) {
+            assertTrue(dc.response().isOk());
+            assertEquals("/docs/sub", dc.response().payload().get("path").asText());
+        }
+
+        // Upload /docs/sub/plan.txt
+        byte[] v1 = "plan-v1".getBytes(StandardCharsets.UTF_8);
+        UUID up1 = uploadFile(aliceSession, gid, "/docs/sub/plan.txt", v1, false, false);
+
+        // Overwrite /docs/sub/plan.txt as Admin
+        byte[] v2 = "plan-v2-updated".getBytes(StandardCharsets.UTF_8);
+        UUID up2 = uploadFile(aliceSession, gid, "/docs/sub/plan.txt", v2, true, true);
+        assertNotNull(up1);
+        assertNotNull(up2);
+
+        // ENTRY_INFO on file and root
+        try (RequestRouter.RouteResult info = router.route(
+                aliceSession,
+                Envelope.request("ei-1", "ENTRY_INFO",
+                        JsonCodec.newObject().put("groupId", gid).put("path", "/docs/sub/plan.txt")))) {
+            assertTrue(info.response().isOk());
+            assertEquals(v2.length, info.response().payload().get("size").asLong());
+            assertEquals(sha256Hex(v2), info.response().payload().get("sha256").asText());
+            assertFalse(info.response().payload().get("isDir").asBoolean());
+        }
+
+        // FILE_SEARCH succeeds even while a write lock is held in the group
+        try (PathLockManager.LockLease writeLock =
+                     lockManager.tryWriteLock(gid, "/docs/sub/plan.txt", false).orElseThrow();
+             RequestRouter.RouteResult search = router.route(
+                     aliceSession,
+                     Envelope.request("fs-1", "FILE_SEARCH",
+                             JsonCodec.newObject().put("query", "plan").put("type", "FILE")))) {
+            assertNotNull(writeLock);
+            assertTrue(search.response().isOk());
+            assertEquals(1, search.response().payload().get("matches").size());
+            assertEquals("/docs/sub/plan.txt", search.response().payload().get("matches").get(0).get("path").asText());
+        }
+
+        // ENTRY_RENAME
+        try (RequestRouter.RouteResult ren = router.route(
+                aliceSession,
+                Envelope.request("er-1", "ENTRY_RENAME",
+                        JsonCodec.newObject().put("groupId", gid).put("path", "/docs/sub/plan.txt")
+                                .put("newName", "roadmap.txt").put("expectedType", "FILE")))) {
+            assertTrue(ren.response().isOk());
+            assertEquals("/docs/sub/roadmap.txt", ren.response().payload().get("newPath").asText());
+            assertEquals("GROUP_ENTRY_RENAMED", ren.events().get(0).event().event());
+        }
+
+        // FILE_SEARCH single-group RBAC check
+        try (RequestRouter.RouteResult searchNonMember = router.route(
+                newAuthenticatedSession(charlie),
+                Envelope.request("fs-rbac", "FILE_SEARCH",
+                        JsonCodec.newObject().put("groupId", gid).put("query", "plan")))) {
+            assertErrorResponse(searchNonMember.response(), "FORBIDDEN_NOT_MEMBER");
+        }
+
+        // ENTRY_MOVE returns LOCK_CONFLICT when destination or source is locked
+        try (PathLockManager.LockLease destLock =
+                     lockManager.tryReadLock(gid, "/roadmap.txt").orElseThrow();
+             RequestRouter.RouteResult mvLocked = router.route(
+                     aliceSession,
+                     Envelope.request("em-lock", "ENTRY_MOVE",
+                             JsonCodec.newObject().put("groupId", gid)
+                                     .put("path", "/docs/sub/roadmap.txt").put("destPath", "/roadmap.txt")))) {
+            assertNotNull(destLock);
+            assertErrorResponse(mvLocked.response(), "LOCK_CONFLICT");
+        }
+
+        // ENTRY_MOVE rejects descendant move with INVALID_PATH, then moves cleanly
+        try (RequestRouter.RouteResult badMove = router.route(
+                aliceSession,
+                Envelope.request("em-bad", "ENTRY_MOVE",
+                        JsonCodec.newObject().put("groupId", gid).put("path", "/docs").put("destPath", "/docs/sub/x")))) {
+            assertErrorResponse(badMove.response(), "INVALID_PATH");
+        }
+        try (RequestRouter.RouteResult mv = router.route(
+                aliceSession,
+                Envelope.request("em-1", "ENTRY_MOVE",
+                        JsonCodec.newObject().put("groupId", gid).put("path", "/docs/sub/roadmap.txt").put("destPath", "/roadmap.txt")))) {
+            assertTrue(mv.response().isOk());
+            assertEquals("/roadmap.txt", mv.response().payload().get("newPath").asText());
+            assertEquals("GROUP_ENTRY_MOVED", mv.events().get(0).event().event());
+        }
+
+        // ENTRY_DELETE non-recursive fails on non-empty dir, recursive succeeds
+        try (RequestRouter.RouteResult delNonEmpty = router.route(
+                aliceSession,
+                Envelope.request("ed-1", "ENTRY_DELETE",
+                        JsonCodec.newObject().put("groupId", gid).put("path", "/docs").put("recursive", false)))) {
+            assertErrorResponse(delNonEmpty.response(), "DIR_NOT_EMPTY");
+        }
+        try (RequestRouter.RouteResult delRec = router.route(
+                aliceSession,
+                Envelope.request("ed-2", "ENTRY_DELETE",
+                        JsonCodec.newObject().put("groupId", gid).put("path", "/docs").put("recursive", true)))) {
+            assertTrue(delRec.response().isOk());
+            assertEquals(2, delRec.response().payload().get("removedEntries").asInt());
+            assertEquals("GROUP_ENTRY_DELETED", delRec.events().get(0).event().event());
+        }
+    }
+
+    @Test
+    void binaryChunkErrorsEmitTransferFailedEventAndUploadFinishPreservesTmpOnLockConflict() throws Exception {
         LtvFrame chunk = LtvFrame.binaryChunk(UUID.randomUUID(), 0L, new byte[]{1, 2, 3, 4});
 
-        ClientSession guest = newGuestSession();
+        ClientSession guest = newNegotiatedSession();
         Envelope guestErr = router.handleBinaryChunk(guest, chunk).orElseThrow();
-        assertErrorResponse(guestErr, "BINARY_CHUNK", "BAD_REQUEST");
+        assertTransferFailedEvent(guestErr, "UNAUTHENTICATED");
 
-        ClientSession authWithoutUpload = newAuthenticatedSession(alice);
-        Envelope authErr = router.handleBinaryChunk(authWithoutUpload, chunk).orElseThrow();
-        assertErrorResponse(authErr, "BINARY_CHUNK", "INVALID_TRANSFER");
+        ClientSession aliceSession = newAuthenticatedSession(alice);
+        Envelope invalidTransferErr = router.handleBinaryChunk(aliceSession, chunk).orElseThrow();
+        assertTransferFailedEvent(invalidTransferErr, "INVALID_TRANSFER");
+
+        // Active upload with bad offset emits TRANSFER_FAILED(INVALID_OFFSET) and aborts staged upload
+        UUID upId;
+        try (RequestRouter.RouteResult initRes = router.route(
+                aliceSession,
+                Envelope.request("up-off", "FILE_UPLOAD_INIT",
+                        JsonCodec.newObject().put("groupId", alphaGroup.groupId()).put("path", "/bad.bin").put("fileSize", 10L)))) {
+            upId = UUID.fromString(initRes.response().payload().get("transferId").asText());
+        }
+        Envelope badOffsetEvent = router.handleBinaryChunk(
+                aliceSession, LtvFrame.binaryChunk(upId, 5L, new byte[]{1, 2})).orElseThrow();
+        assertTransferFailedEvent(badOffsetEvent, "INVALID_OFFSET");
+        assertFalse(uploadStagingManager.hasActiveUpload(aliceSession.connId()));
+
+        // LOCK_CONFLICT on FILE_UPLOAD_FINISH preserves staged upload and succeeds on retry
+        byte[] content = "concurrent-lock-check".getBytes(StandardCharsets.UTF_8);
+        String expectedSha = sha256Hex(content);
+        UUID retryId;
+        try (RequestRouter.RouteResult initRes = router.route(
+                aliceSession,
+                Envelope.request("up-init", "FILE_UPLOAD_INIT",
+                        JsonCodec.newObject().put("groupId", alphaGroup.groupId())
+                                .put("path", "/report.txt").put("fileSize", content.length)))) {
+            assertTrue(initRes.response().isOk());
+            assertFalse(initRes.response().payload().has("nextOffset"));
+            retryId = UUID.fromString(initRes.response().payload().get("transferId").asText());
+        }
+        assertTrue(router.handleBinaryChunk(aliceSession, LtvFrame.binaryChunk(retryId, 0L, content)).isEmpty());
+
+        ObjectNode finishPayload = JsonCodec.newObject()
+                .put("transferId", retryId.toString())
+                .put("sha256", expectedSha);
+        try (PathLockManager.LockLease readLock =
+                     lockManager.tryReadLock(alphaGroup.groupId(), "/report.txt").orElseThrow();
+             RequestRouter.RouteResult finishConflict = router.route(
+                     aliceSession, Envelope.request("up-fin-1", "FILE_UPLOAD_FINISH", finishPayload))) {
+            assertNotNull(readLock);
+            assertErrorResponse(finishConflict.response(), "LOCK_CONFLICT");
+        }
+        assertTrue(uploadStagingManager.hasActiveUpload(aliceSession.connId()));
+
+        try (RequestRouter.RouteResult finishOk = router.route(
+                aliceSession, Envelope.request("up-fin-2", "FILE_UPLOAD_FINISH", finishPayload))) {
+            assertTrue(finishOk.response().isOk());
+            assertFalse(finishOk.response().payload().get("overwritten").asBoolean());
+            assertTrue(Files.exists(groupStore.groupDirectory(alphaGroup.groupId()).resolve("report.txt")));
+        }
     }
 
     @Test
-    void fileUploadFinishReturnsLockConflictWhenReadLockIsHeldOnTargetGroup() throws Exception {
-        ClientSession aliceSession = newAuthenticatedSession(alice);
-        byte[] content = "concurrent-lock-check".getBytes(StandardCharsets.UTF_8);
-        String expectedSha = sha256Hex(content);
+    void asyncDownloadCanBeAbortedViaFileDownloadAbortAndKickOverTcpServer() throws Exception {
+        byte[] big = new byte[DownloadStreamer.CHUNK_SIZE * 4];
+        Arrays.fill(big, (byte) 'A');
+        ClientSession seedSession = newAuthenticatedSession(alice);
+        uploadFile(seedSession, alphaGroup.groupId(), "/big.bin", big, false, false);
 
-        ObjectNode initPayload = JsonCodec.newObject()
-                .put("groupId", alphaGroup.groupId())
-                .put("path", "/report.txt")
-                .put("fileSize", content.length);
+        DownloadStreamer slowStreamer = new DownloadStreamer(fileMetadataStore, lockManager, uploadStagingManager, 40L);
+        RequestRouter slowRouter = new RequestRouter(
+                userStore, groupStore, fileMetadataStore, lockManager, uploadStagingManager, slowStreamer, eventStore, registry);
 
-        UUID transferId;
-        try (RequestRouter.RouteResult initRes =
-                     router.route(aliceSession, Envelope.request("up-init", "FILE_UPLOAD_INIT", initPayload))) {
-            assertTrue(initRes.response().isOk());
-            transferId = UUID.fromString(initRes.response().payload().get("transferId").asText());
+        try (TcpServer tcpServer = new TcpServer(0, registry, slowRouter)) {
+            tcpServer.start();
+            try (Socket sock = new Socket("127.0.0.1", tcpServer.actualPort())) {
+                sock.setSoTimeout(3000);
+                sendReq(sock, "h1", "HELLO", JsonCodec.newObject().put("protocolVersion", 2));
+                assertTrue(readJson(sock).isOk());
+
+                sendReq(sock, "l1", "AUTH_LOGIN",
+                        JsonCodec.newObject().put("username", "bob").put("password", "pass1234"));
+                assertTrue(readJson(sock).isOk());
+
+                sendReq(sock, "dl1", "FILE_DOWNLOAD_INIT",
+                        JsonCodec.newObject().put("groupId", alphaGroup.groupId()).put("path", "/big.bin"));
+                Envelope dlInitResp = readJson(sock);
+                assertTrue(dlInitResp.isOk());
+                UUID dlId = UUID.fromString(dlInitResp.payload().get("transferId").asText());
+
+                // Read first binary chunk while download streams asynchronously
+                LtvFrame firstChunk = LtvCodec.readFrame(sock.getInputStream());
+                assertTrue(firstChunk.isBinaryChunk());
+                assertEquals(dlId, firstChunk.transferId());
+
+                // HEARTBEAT_PING succeeds concurrently during async download
+                sendReq(sock, "hb-dl", "HEARTBEAT_PING", JsonCodec.newObject());
+                Envelope hbResp = readJsonSkippingBinary(sock);
+                assertTrue(hbResp.isOk());
+                assertEquals("hb-dl", hbResp.reqId());
+
+                // FILE_DOWNLOAD_ABORT stops stream and releases PathLockManager read lock
+                sendReq(sock, "ab-1", "FILE_DOWNLOAD_ABORT",
+                        JsonCodec.newObject().put("transferId", dlId.toString()));
+                Envelope abortResp = readJsonSkippingBinary(sock);
+                assertTrue(abortResp.isOk());
+                assertTrue(abortResp.payload().get("aborted").asBoolean());
+
+                assertTrue(lockManager.snapshot().isEmpty());
+
+                // Start a second download and abort it via GROUP_KICK from Alice
+                sendReq(sock, "dl2", "FILE_DOWNLOAD_INIT",
+                        JsonCodec.newObject().put("groupId", alphaGroup.groupId()).put("path", "/big.bin"));
+                Envelope dl2Resp = readJsonSkippingBinary(sock);
+                assertTrue(dl2Resp.isOk());
+
+                LtvFrame chunk2 = LtvCodec.readFrame(sock.getInputStream());
+                assertTrue(chunk2.isBinaryChunk());
+
+                try (RequestRouter.RouteResult kickRes = slowRouter.route(
+                        seedSession,
+                        Envelope.request("k-dl", "GROUP_KICK",
+                                JsonCodec.newObject().put("groupId", alphaGroup.groupId()).put("targetUserId", bob.userId())))) {
+                    assertTrue(kickRes.response().isOk());
+                }
+
+                List<Envelope> tailEvents = new ArrayList<>();
+                for (int i = 0; i < 8; i++) {
+                    LtvFrame f = LtvCodec.readFrame(sock.getInputStream());
+                    if (f != null && f.isJson()) {
+                        tailEvents.add(JsonCodec.fromFrame(f));
+                        if (tailEvents.stream().anyMatch(e -> "TRANSFER_FAILED".equals(e.event()))) {
+                            break;
+                        }
+                    }
+                }
+                Envelope tf = tailEvents.stream()
+                        .filter(e -> "TRANSFER_FAILED".equals(e.event()))
+                        .findFirst()
+                        .orElseThrow();
+                assertTransferFailedEvent(tf, "TRANSFER_ABORTED");
+                assertTrue(lockManager.snapshot().isEmpty());
+            }
         }
-
-        Optional<Envelope> chunkErr = router.handleBinaryChunk(
-                aliceSession,
-                LtvFrame.binaryChunk(transferId, 0L, content));
-        assertTrue(chunkErr.isEmpty());
-
-        ObjectNode finishPayload = JsonCodec.newObject()
-                .put("transferId", transferId.toString())
-                .put("sha256", expectedSha);
-
-        try (GroupLockManager.LockLease readLock = lockManager.tryReadLock(alphaGroup.groupId()).orElseThrow();
-             RequestRouter.RouteResult finishRes =
-                     router.route(aliceSession, Envelope.request("up-fin", "FILE_UPLOAD_FINISH", finishPayload))) {
-            assertNotNull(readLock);
-            assertErrorResponse(finishRes.response(), "FILE_UPLOAD_FINISH", "LOCK_CONFLICT");
-        }
-
-        assertFalse(uploadStagingManager.hasActiveUpload(aliceSession.connId()));
-        assertTrue(Files.notExists(groupStore.groupDirectory(alphaGroup.groupId()).resolve("report.txt")));
     }
 
-    private ClientSession newGuestSession() {
+    private UUID uploadFile(
+            ClientSession session,
+            long groupId,
+            String path,
+            byte[] content,
+            boolean overwrite,
+            boolean expectedOverwritten) throws Exception {
+        UUID transferId;
+        try (RequestRouter.RouteResult init = router.route(
+                session,
+                Envelope.request("up-i-" + path, "FILE_UPLOAD_INIT",
+                        JsonCodec.newObject()
+                                .put("groupId", groupId)
+                                .put("path", path)
+                                .put("fileSize", content.length)
+                                .put("overwrite", overwrite)))) {
+            assertTrue(init.response().isOk());
+            transferId = UUID.fromString(init.response().payload().get("transferId").asText());
+        }
+        for (int offset = 0; offset < content.length; offset += LtvFrame.MAX_CHUNK_LEN) {
+            int len = Math.min(LtvFrame.MAX_CHUNK_LEN, content.length - offset);
+            assertTrue(router.handleBinaryChunk(
+                    session, LtvFrame.binaryChunk(transferId, offset, content, offset, len)).isEmpty());
+        }
+        try (RequestRouter.RouteResult fin = router.route(
+                session,
+                Envelope.request("up-f-" + path, "FILE_UPLOAD_FINISH",
+                        JsonCodec.newObject().put("transferId", transferId.toString()).put("sha256", sha256Hex(content))))) {
+            assertTrue(fin.response().isOk());
+            assertEquals(expectedOverwritten, fin.response().payload().get("overwritten").asBoolean());
+        }
+        return transferId;
+    }
+
+    private ClientSession newConnectedSession() {
         ClientSession session = new ClientSession(registry.nextConnectionId(), new Socket(), registry, router);
         registry.register(session);
         return session;
     }
 
+    private ClientSession newNegotiatedSession() {
+        ClientSession session = newConnectedSession();
+        session.markNegotiated();
+        return session;
+    }
+
     private ClientSession newAuthenticatedSession(UserRecord user) {
-        ClientSession session = newGuestSession();
+        ClientSession session = newNegotiatedSession();
         session.bindUser(user.userId(), user.username(), user.fullName());
         return session;
     }
 
-    private static void assertErrorResponse(Envelope response, String expectedCmd, String expectedCode) {
+    private static void sendReq(Socket sock, String reqId, String cmd, ObjectNode payload) throws IOException {
+        LtvCodec.writeFrame(sock.getOutputStream(), JsonCodec.toFrame(Envelope.request(reqId, cmd, payload)));
+    }
+
+    private static Envelope readJson(Socket sock) throws IOException {
+        return JsonCodec.fromFrame(LtvCodec.readFrame(sock.getInputStream()));
+    }
+
+    private static Envelope readJsonSkippingBinary(Socket sock) throws IOException {
+        while (true) {
+            LtvFrame frame = LtvCodec.readFrame(sock.getInputStream());
+            assertNotNull(frame);
+            if (frame.isJson()) {
+                return JsonCodec.fromFrame(frame);
+            }
+        }
+    }
+
+    private static void assertErrorResponse(Envelope response, String expectedCode) {
+        assertEquals(Envelope.KIND_RESPONSE, response.kind());
         assertFalse(response.isOk());
-        assertEquals(Boolean.FALSE, response.ok());
-        assertEquals(expectedCmd, response.cmd());
+        assertNull(response.cmd());
         assertNotNull(response.error());
         assertEquals(expectedCode, response.error().code());
+    }
+
+    private static void assertTransferFailedEvent(Envelope event, String expectedCode) {
+        assertEquals(Envelope.KIND_EVENT, event.kind());
+        assertEquals("TRANSFER_FAILED", event.event());
+        assertNull(event.eventId());
+        assertEquals(expectedCode, event.payload().get("code").asText());
     }
 
     private static String sha256Hex(byte[] bytes) throws Exception {

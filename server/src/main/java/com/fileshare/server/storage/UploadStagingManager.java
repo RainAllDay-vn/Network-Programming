@@ -1,7 +1,6 @@
 package com.fileshare.server.storage;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.fileshare.server.concurrency.GroupLockManager;
 import com.fileshare.server.concurrency.PathLockManager;
 import com.fileshare.server.net.Envelope;
 import com.fileshare.server.net.JsonCodec;
@@ -143,47 +142,6 @@ public final class UploadStagingManager implements AutoCloseable {
         } else {
             this.watchdogExecutor = null;
         }
-    }
-
-    /**
-     * Temporary compile bridge for pre-Task-6 callers still using {@link GroupLockManager}.
-     */
-    @Deprecated
-    public UploadStagingManager(
-            Path storageRoot,
-            GroupStore groupStore,
-            FileMetadataStore fileMetadataStore,
-            GroupLockManager lockManager) throws IOException {
-        this(
-                storageRoot,
-                groupStore,
-                fileMetadataStore,
-                lockManager,
-                DEFAULT_IDLE_TIMEOUT_MS,
-                DEFAULT_WATCHDOG_INTERVAL_MS);
-    }
-
-    /**
-     * Temporary compile bridge for pre-Task-6 callers still using {@link GroupLockManager}.
-     */
-    @Deprecated
-    public UploadStagingManager(
-            Path storageRoot,
-            GroupStore groupStore,
-            FileMetadataStore fileMetadataStore,
-            GroupLockManager lockManager,
-            long idleTimeoutMs,
-            long watchdogIntervalMs) throws IOException {
-        this(
-                storageRoot,
-                groupStore,
-                fileMetadataStore,
-                new PathLockManager(),
-                DEFAULT_MAX_UPLOAD_BYTES,
-                idleTimeoutMs,
-                watchdogIntervalMs,
-                null);
-        Objects.requireNonNull(lockManager, "lockManager");
     }
 
     public void setSessionEventEmitter(BiConsumer<String, Envelope> sessionEventEmitter) {
@@ -355,20 +313,6 @@ public final class UploadStagingManager implements AutoCloseable {
             }
         }
         return aborted;
-    }
-
-    /**
-     * Temporary compile bridge for pre-Task-6 callers invoking the 6-arg overload.
-     */
-    @Deprecated
-    public UploadSession initUpload(
-            String connId,
-            long userId,
-            String username,
-            long groupId,
-            String rawPath,
-            long fileSize) throws FileMetadataStore.FileStoreException {
-        return initUpload(connId, userId, username, groupId, rawPath, fileSize, false);
     }
 
     public UploadSession initUpload(
@@ -601,20 +545,33 @@ public final class UploadStagingManager implements AutoCloseable {
     }
 
     public void abortConnectionTransfers(String connId) {
+        abortConnectionTransfers(connId, null, null);
+    }
+
+    public boolean abortConnectionTransfers(String connId, String reasonCode, String message) {
         if (connId == null) {
-            return;
+            return false;
         }
         UploadSession session = activeByConnId.get(connId);
         if (session == null) {
-            return;
+            return false;
         }
+        boolean removed = false;
         synchronized (session) {
             if (!session.isCommitted()
                     && !session.isAborted()
                     && activeByConnId.remove(connId, session)) {
-                session.abortAndDelete();
+                session.markAborted();
+                removed = true;
             }
         }
+        if (removed) {
+            if (reasonCode != null && !reasonCode.isBlank()) {
+                emitTransferFailed(connId, session.transferId(), reasonCode, message);
+            }
+            session.abortAndDelete();
+        }
+        return removed;
     }
 
     private UploadSession requireOwnedTransfer(String connId, UUID transferId)
