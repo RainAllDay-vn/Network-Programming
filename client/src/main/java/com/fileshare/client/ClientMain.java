@@ -24,6 +24,7 @@ public final class ClientMain {
         String host = DEFAULT_HOST;
         int port = DEFAULT_PORT;
         boolean oneShotPing = false;
+        Boolean forceColor = null;
 
         for (int i = 0; i < args.length; i++) {
             if ("--host".equals(args[i]) && i + 1 < args.length) {
@@ -32,6 +33,10 @@ public final class ClientMain {
                 port = Integer.parseInt(args[++i]);
             } else if ("--ping".equals(args[i])) {
                 oneShotPing = true;
+            } else if ("--no-color".equals(args[i])) {
+                forceColor = Boolean.FALSE;
+            } else if ("--color".equals(args[i])) {
+                forceColor = Boolean.TRUE;
             }
         }
 
@@ -54,7 +59,17 @@ public final class ClientMain {
                 return;
             }
 
-            ClientTui tui = new ClientTui(connection, host, port);
+            com.fileshare.client.tui.TuiStyle style = forceColor != null
+                    ? new com.fileshare.client.tui.TuiStyle(forceColor)
+                    : com.fileshare.client.tui.TuiStyle.detectDefault();
+            ClientTui tui = new ClientTui(
+                    connection,
+                    host,
+                    port,
+                    new java.io.BufferedReader(
+                            new java.io.InputStreamReader(System.in, java.nio.charset.StandardCharsets.UTF_8)),
+                    style,
+                    System.console() != null);
             tui.run();
         }
     }

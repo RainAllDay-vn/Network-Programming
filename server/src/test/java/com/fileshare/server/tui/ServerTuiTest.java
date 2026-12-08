@@ -1,6 +1,8 @@
 package com.fileshare.server.tui;
 
 import com.fileshare.server.concurrency.PathLockManager;
+import com.fileshare.server.net.Envelope;
+import com.fileshare.server.net.JsonCodec;
 import com.fileshare.server.net.SessionRegistry;
 import com.fileshare.server.net.TcpServer;
 import com.fileshare.server.net.WireLogger;
@@ -21,8 +23,11 @@ import java.io.PrintStream;
 import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -191,6 +196,42 @@ class ServerTuiTest {
             stopLatch.countDown();
             tuiThread.join(2_000L);
             System.setOut(origOut);
+        }
+    }
+
+    @Test
+    void ansiStyledModeHighlightsStatusLeavesWireLogsUncoloredAndSupportsManualClear() throws Exception {
+        List<String> observedWireLines = new ArrayList<>();
+        WireLogger.setSink(line -> {
+            observedWireLines.add(line);
+            System.out.println(line);
+        });
+
+        CountDownLatch stopLatch = new CountDownLatch(1);
+        BufferedReader reader = new BufferedReader(
+                new StringReader("status\nlocks\nsessions\nhelp\nclear\nquit\n"));
+        ServerTui tui = new ServerTui(
+                server, tempDir, lockManager, uploadStagingManager, reader, stopLatch, new TuiStyle(true));
+
+        PrintStream origOut = System.out;
+        ByteArrayOutputStream captured = new ByteArrayOutputStream();
+        try {
+            System.setOut(new PrintStream(captured, true, StandardCharsets.UTF_8));
+            WireLogger.logTx("test-peer", JsonCodec.toFrame(Envelope.ok("req-1", JsonCodec.newObject())));
+            tui.run();
+        } finally {
+            System.setOut(origOut);
+        }
+
+        String output = captured.toString(StandardCharsets.UTF_8);
+        assertTrue(output.contains(TuiStyle.BRIGHT_CYAN));
+        assertTrue(output.contains("Server Status"));
+        int clearCount = output.split(Pattern.quote(TuiStyle.CLEAR_SCREEN), -1).length - 1;
+        assertEquals(1, clearCount, "Only manual 'clear' should emit CLEAR_SCREEN; got " + clearCount);
+
+        assertFalse(observedWireLines.isEmpty());
+        for (String wireLine : observedWireLines) {
+            assertFalse(wireLine.contains("\u001B["), "Wire log must stay default color: " + wireLine);
         }
     }
 }

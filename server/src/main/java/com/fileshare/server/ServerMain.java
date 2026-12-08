@@ -35,6 +35,7 @@ public final class ServerMain {
         long uploadIdleTimeoutMs = parseUploadIdleTimeoutMs(args);
         long uploadWatchdogIntervalMs = parseUploadWatchdogIntervalMs(args);
         long maxUploadBytes = parseMaxUploadBytes(args);
+        Boolean forceColor = parseColorFlag(args);
 
         UserStore userStore = new UserStore(storageRoot);
         GroupStore groupStore = new GroupStore(storageRoot, userStore);
@@ -88,7 +89,18 @@ public final class ServerMain {
             stopLatch.countDown();
         }, "server-shutdown"));
 
-        ServerTui tui = new ServerTui(server, storageRoot, lockManager, uploadStagingManager, stopLatch);
+        com.fileshare.server.tui.TuiStyle style = forceColor != null
+                ? new com.fileshare.server.tui.TuiStyle(forceColor)
+                : com.fileshare.server.tui.TuiStyle.detectDefault();
+        ServerTui tui = new ServerTui(
+                server,
+                storageRoot,
+                lockManager,
+                uploadStagingManager,
+                new java.io.BufferedReader(
+                        new java.io.InputStreamReader(System.in, java.nio.charset.StandardCharsets.UTF_8)),
+                stopLatch,
+                style);
         tui.run();
         uploadStagingManager.close();
     }
@@ -128,6 +140,18 @@ public final class ServerMain {
 
     static long parseMaxUploadBytes(String[] args) {
         return parseLongArg(args, "--max-upload-bytes", DEFAULT_MAX_UPLOAD_BYTES);
+    }
+
+    static Boolean parseColorFlag(String[] args) {
+        Boolean result = null;
+        for (String arg : args) {
+            if ("--no-color".equals(arg)) {
+                result = Boolean.FALSE;
+            } else if ("--color".equals(arg)) {
+                result = Boolean.TRUE;
+            }
+        }
+        return result;
     }
 
     private static long parseLongArg(String[] args, String flag, long defaultValue) {

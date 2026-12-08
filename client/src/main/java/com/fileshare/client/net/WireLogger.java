@@ -33,6 +33,13 @@ public final class WireLogger {
         sink = WireLogger::defaultPrint;
     }
 
+    /**
+     * Returns the currently active log sink.
+     */
+    public static Consumer<String> currentSink() {
+        return sink;
+    }
+
     public static void logTx(String peerLabel, LtvFrame frame) {
         Objects.requireNonNull(frame, "frame");
         emit(formatFrame("TX ->", peerLabel, frame));

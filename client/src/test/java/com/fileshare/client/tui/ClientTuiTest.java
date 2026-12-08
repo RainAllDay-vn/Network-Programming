@@ -109,6 +109,7 @@ class ClientTuiTest {
         assertTrue(out.contains("[CLIENT] Unknown option 'unknown'. Type 'help' for menu."));
         assertTrue(out.contains("[CLIENT] Unknown option 'boguscmd'. Type 'help' for menu."));
         assertTrue(out.contains("[CLIENT] Bye."));
+        assertFalse(out.contains("\u001B["), "Non-TTY plain mode must not emit ANSI escape sequences");
         assertFalse(conn.isConnected());
     }
 
@@ -172,6 +173,7 @@ class ClientTuiTest {
         assertTrue(out.contains("use <groupId>"));
         assertTrue(out.contains("(no notifications received yet)"));
         assertTrue(out.contains("[CLIENT] Bye."));
+        assertFalse(out.contains("\u001B["), "Non-TTY plain mode must not emit ANSI escape sequences");
         assertFalse(conn.isConnected());
     }
 
@@ -604,6 +606,67 @@ class ClientTuiTest {
                 default -> LtvCodec.writeFrame(out, JsonCodec.toFrame(
                         Envelope.error(req.reqId(), "UNKNOWN_COMMAND", "Unexpected: " + req.cmd())));
             }
+        }
+    }
+
+    @Test
+    void ansiStyledModeHighlightsImportantPartsLeavesWireLogsUncoloredAndPreservesScrollback() throws Exception {
+        ServerSocket ss = new ServerSocket(0);
+        int port = ss.getLocalPort();
+        List<Long> syncIds = new ArrayList<>();
+        Thread serverThread = new Thread(() -> {
+            try (Socket sock = ss.accept()) {
+                serveEndpointLoop(sock, syncIds, 0L);
+            } catch (IOException ignored) {
+            }
+        }, "tui-ansi-server");
+        serverThread.setDaemon(true);
+        serverThread.start();
+
+        List<String> observedWireLines = new ArrayList<>();
+        WireLogger.setSink(line -> {
+            observedWireLines.add(line);
+            System.out.println(line);
+        });
+
+        String commands = String.join("\n",
+                "connect 127.0.0.1 " + port,
+                "login alice secret",
+                "status",
+                "help",
+                "clear",
+                "quit") + "\n";
+
+        BufferedReader reader = new BufferedReader(new StringReader(commands));
+        ServerConnection conn = new ServerConnection();
+        ClientTui tui = new ClientTui(conn, "127.0.0.1", port, reader, new TuiStyle(true), false);
+
+        PrintStream origOut = System.out;
+        ByteArrayOutputStream captured = new ByteArrayOutputStream();
+        try {
+            System.setOut(new PrintStream(captured, true, StandardCharsets.UTF_8));
+            tui.run();
+        } finally {
+            try {
+                conn.close();
+            } finally {
+                ss.close();
+                serverThread.join(2_000L);
+                System.setOut(origOut);
+            }
+        }
+
+        String out = captured.toString(StandardCharsets.UTF_8);
+        assertTrue(out.contains(TuiStyle.BRIGHT_GREEN));
+        assertTrue(out.contains(TuiStyle.BRIGHT_CYAN));
+        assertTrue(out.contains("Client Session Status"));
+
+        int clearCount = out.split(java.util.regex.Pattern.quote(TuiStyle.CLEAR_SCREEN), -1).length - 1;
+        assertEquals(1, clearCount, "Only manual 'clear' should emit CLEAR_SCREEN; got " + clearCount);
+
+        assertFalse(observedWireLines.isEmpty());
+        for (String wireLine : observedWireLines) {
+            assertFalse(wireLine.contains("\u001B["), "Wire log must stay default color: " + wireLine);
         }
     }
 }

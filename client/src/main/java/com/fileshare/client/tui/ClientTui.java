@@ -10,6 +10,7 @@ import com.fileshare.client.net.WireLogger;
 import com.fileshare.client.transfer.TransferManager;
 
 import java.io.BufferedReader;
+import java.io.Console;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
@@ -30,6 +31,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Consumer;
 
 /**
  * Interactive console TUI for the File Sharing Client (Protocol v2).
@@ -42,6 +44,10 @@ public final class ClientTui {
     private static final DateTimeFormatter TIME_FMT =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneId.systemDefault());
     private static final int DEFAULT_SYNC_LIMIT = 100;
+    private static final String RULE_LINE =
+            "----------------------------------------------------------------------------";
+    private static final String BANNER_RULE =
+            "============================================================================";
 
     private final ServerConnection connection;
     private final ClientState clientState;
@@ -49,9 +55,12 @@ public final class ClientTui {
     private final String defaultHost;
     private final int defaultPort;
     private final BufferedReader reader;
+    private final TuiStyle style;
+    private final boolean passwordMaskingAllowed;
     private final ExecutorService refreshExecutor;
     private final ExecutorService downloadExecutor;
     private volatile boolean awaitingCommandPrompt = false;
+    private boolean activeProgressLine = false;
     private Endpoint lastConnectedEndpoint;
 
     public ClientTui(ServerConnection connection, String defaultHost, int defaultPort) {
@@ -59,7 +68,9 @@ public final class ClientTui {
                 connection,
                 defaultHost,
                 defaultPort,
-                new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)));
+                new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)),
+                TuiStyle.detectDefault(),
+                System.console() != null);
     }
 
     public ClientTui(
@@ -67,12 +78,24 @@ public final class ClientTui {
             String defaultHost,
             int defaultPort,
             BufferedReader reader) {
+        this(connection, defaultHost, defaultPort, reader, TuiStyle.detectDefault(), false);
+    }
+
+    public ClientTui(
+            ServerConnection connection,
+            String defaultHost,
+            int defaultPort,
+            BufferedReader reader,
+            TuiStyle style,
+            boolean passwordMaskingAllowed) {
         this.connection = Objects.requireNonNull(connection, "connection");
         this.clientState = new ClientState();
         this.transferManager = new TransferManager();
         this.defaultHost = Objects.requireNonNull(defaultHost, "defaultHost");
         this.defaultPort = defaultPort;
         this.reader = Objects.requireNonNull(reader, "reader");
+        this.style = Objects.requireNonNull(style, "style");
+        this.passwordMaskingAllowed = passwordMaskingAllowed;
         this.refreshExecutor = Executors.newSingleThreadExecutor(r -> {
             Thread t = new Thread(r, "client-cache-refresh");
             t.setDaemon(true);
@@ -87,7 +110,7 @@ public final class ClientTui {
         this.connection.setEventListener(this::handleServerEvent);
         this.connection.setDisconnectListener(reason -> {
             clientState.clear();
-            printAsyncLine("[CLIENT] Disconnected from server (" + reason + ")");
+            printAsyncLine(styleClientTag("[CLIENT]", false) + " Disconnected from server (" + reason + ")");
         });
     }
 
@@ -96,6 +119,25 @@ public final class ClientTui {
     }
 
     public void run() throws IOException {
+        Consumer<String> previousWireSink = null;
+        if (style.isEnabled()) {
+            previousWireSink = WireLogger.currentSink();
+            Consumer<String> delegate = previousWireSink;
+            WireLogger.setSink(wireLine -> {
+                synchronized (WireLogger.CONSOLE_LOCK) {
+                    finishProgressLineLocked();
+                    if (awaitingCommandPrompt) {
+                        System.out.print(TuiStyle.CLEAR_LINE);
+                    }
+                    // Protocol wire logs intentionally stay in the terminal's default color.
+                    delegate.accept(wireLine);
+                    if (awaitingCommandPrompt) {
+                        System.out.print(formatPromptOnly());
+                        System.out.flush();
+                    }
+                }
+            });
+        }
         printBanner();
         printMenu();
 
@@ -138,7 +180,7 @@ public final class ClientTui {
                     case "19", "kick" -> handleGroupKick(parts);
                     case "20", "transferadmin" -> handleGroupTransferAdmin(parts);
                     case "21", "use" -> handleUseGroup(parts);
-                    case "22", "ls" -> handleDirList(parts);
+                    case "22", "ls", "ll" -> handleDirList(parts);
                     case "23", "cd" -> handleChangeDir(parts);
                     case "24", "mkdir" -> handleDirCreate(parts);
                     case "25", "info" -> handleEntryInfo(parts);
@@ -151,19 +193,25 @@ public final class ClientTui {
                     case "32", "del" -> handleEntryDelete(parts);
                     case "33", "sync" -> handleSync(parts);
                     case "34", "events", "notif" -> handleEvents();
+                    case "clear", "cls" -> clearScreenManual();
+                    case "pwd", "status" -> handleStatus();
                     case "help", "h", "?" -> printMenu();
                     case "0", "quit", "exit", "q" -> {
                         if (connection.isConnected()) {
                             connection.disconnect();
                         }
-                        printLine("[CLIENT] Bye.");
+                        printLine(styleClientTag("[CLIENT]", true) + " Bye.");
                         return;
                     }
-                    default -> printLine("[CLIENT] Unknown option '" + trimmed + "'. Type 'help' for menu.");
+                    default -> printLine(styleClientTag("[CLIENT]", false)
+                            + " Unknown option '" + trimmed + "'. Type 'help' for menu.");
                 }
             }
         } finally {
             awaitingCommandPrompt = false;
+            if (previousWireSink != null) {
+                WireLogger.setSink(previousWireSink);
+            }
             refreshExecutor.shutdownNow();
             downloadExecutor.shutdownNow();
         }
@@ -350,10 +398,11 @@ public final class ClientTui {
         };
 
         clientState.recordNotification(eventName, formatted);
+        String rendered = styleNotification(eventName, formatted);
         if (fromSync) {
-            printLine(formatted);
+            printLine(rendered);
         } else {
-            printAsyncLine(formatted);
+            printAsyncLine(rendered);
         }
     }
 
@@ -454,10 +503,11 @@ public final class ClientTui {
             }
             lastConnectedEndpoint = currentEndpoint;
             clientState.setMaxUploadBytes(connection.maxUploadBytes());
-            printLine("[CLIENT] Connected to " + host + ":" + port
-                    + " (v2 negotiated, maxUploadBytes=" + connection.maxUploadBytes() + ")");
+            printLine(styleClientTag("[CLIENT]", true) + " Connected to "
+                    + style.info(host + ":" + port)
+                    + style.dim(" (v2 negotiated, maxUploadBytes=" + connection.maxUploadBytes() + ")"));
         } catch (IOException | IllegalArgumentException e) {
-            printLine("[CLIENT ERROR] Connect failed: " + e.getMessage());
+            printError("Connect failed: " + e.getMessage());
         }
     }
 
@@ -479,7 +529,7 @@ public final class ClientTui {
             if (username == null) {
                 return;
             }
-            password = promptInput("Password (min 4 chars): ");
+            password = promptPassword("Password (min 4 chars): ");
             if (password == null) {
                 return;
             }
@@ -496,7 +546,7 @@ public final class ClientTui {
 
         Envelope response = sendAndPrint("AUTH_REGISTER", payload);
         if (response != null && response.isOk()) {
-            printLine("[CLIENT] Account created. Use 'login' to sign in.");
+            printLine(styleClientTag("[CLIENT]", true) + " Account created. Use 'login' to sign in.");
         }
     }
 
@@ -516,7 +566,7 @@ public final class ClientTui {
             if (username == null) {
                 return;
             }
-            password = promptInput("Password: ");
+            password = promptPassword("Password: ");
             if (password == null) {
                 return;
             }
@@ -559,11 +609,11 @@ public final class ClientTui {
             oldPassword = parts[1];
             newPassword = parts[2];
         } else {
-            oldPassword = promptInput("Current password: ");
+            oldPassword = promptPassword("Current password: ");
             if (oldPassword == null) {
                 return;
             }
-            newPassword = promptInput("New password (min 4 chars): ");
+            newPassword = promptPassword("New password (min 4 chars): ");
             if (newPassword == null) {
                 return;
             }
@@ -605,24 +655,24 @@ public final class ClientTui {
             JsonNode groups = response.payload().path("groups");
             cacheGroupsFromPayload(groups);
             synchronized (WireLogger.CONSOLE_LOCK) {
-                System.out.println("----------------------------------------------------------------------------");
-                System.out.println(" Groups (" + filter + "): " + groups.size());
-                System.out.println("----------------------------------------------------------------------------");
+                printTableHeaderLocked("Groups (" + filter + "): " + groups.size());
                 if (groups.isEmpty()) {
-                    System.out.println(" (none)");
+                    printlnCountedLocked(style.dim(" (none)"));
                 } else {
-                    System.out.printf(" %-5s %-22s %-10s %-16s %s%n", "ID", "NAME", "ROLE", "ADMIN", "DESCRIPTION");
+                    printlnCountedLocked(style.header(String.format(
+                            " %-5s %-22s %-10s %-16s %s", "ID", "NAME", "ROLE", "ADMIN", "DESCRIPTION")));
                     for (JsonNode g : groups) {
-                        System.out.printf(
-                                " %-5d %-22s %-10s %-16s %s%n",
+                        String role = g.path("role").asText();
+                        printlnCountedLocked(String.format(
+                                " %-5d %-22s %s %-16s %s",
                                 g.path("groupId").asLong(),
                                 g.path("groupName").asText(),
-                                g.path("role").asText(),
+                                TuiStyle.padCell(role, 10, style.formatRole(role)),
                                 g.path("adminUsername").asText(),
-                                g.path("description").asText(""));
+                                style.dim(g.path("description").asText(""))));
                     }
                 }
-                System.out.println("----------------------------------------------------------------------------");
+                printRuleLocked();
                 System.out.flush();
             }
         }
@@ -756,25 +806,25 @@ public final class ClientTui {
         if (response != null && response.isOk() && response.payload() != null) {
             JsonNode requests = response.payload().path("requests");
             synchronized (WireLogger.CONSOLE_LOCK) {
-                System.out.println("----------------------------------------------------------------------------");
-                System.out.println(" My Join Requests (" + requests.size() + ")");
-                System.out.println("----------------------------------------------------------------------------");
+                printTableHeaderLocked("My Join Requests (" + requests.size() + ")");
                 if (requests.isEmpty()) {
-                    System.out.println(" (none)");
+                    printlnCountedLocked(style.dim(" (none)"));
                 } else {
-                    System.out.printf(" %-7s %-8s %-20s %-10s %s%n",
-                            "REQ_ID", "GROUP_ID", "GROUP_NAME", "STATUS", "MESSAGE");
+                    printlnCountedLocked(style.header(String.format(
+                            " %-7s %-8s %-20s %-10s %s",
+                            "REQ_ID", "GROUP_ID", "GROUP_NAME", "STATUS", "MESSAGE")));
                     for (JsonNode r : requests) {
-                        System.out.printf(
-                                " %-7d %-8d %-20s %-10s %s%n",
+                        String reqStatus = r.path("status").asText();
+                        printlnCountedLocked(String.format(
+                                " %-7d %-8d %-20s %s %s",
                                 r.path("joinRequestId").asLong(),
                                 r.path("groupId").asLong(),
                                 r.path("groupName").asText(),
-                                r.path("status").asText(),
-                                r.path("message").asText(""));
+                                TuiStyle.padCell(reqStatus, 10, style.formatStatus(reqStatus)),
+                                style.dim(r.path("message").asText(""))));
                     }
                 }
-                System.out.println("----------------------------------------------------------------------------");
+                printRuleLocked();
                 System.out.flush();
             }
         }
@@ -811,26 +861,26 @@ public final class ClientTui {
         if (response != null && response.isOk() && response.payload() != null) {
             JsonNode requests = response.payload().path("requests");
             synchronized (WireLogger.CONSOLE_LOCK) {
-                System.out.println("----------------------------------------------------------------------------");
-                System.out.println(" Join Requests for Group #" + groupId + " (" + requests.size() + ")");
-                System.out.println("----------------------------------------------------------------------------");
+                printTableHeaderLocked("Join Requests for Group #" + groupId + " (" + requests.size() + ")");
                 if (requests.isEmpty()) {
-                    System.out.println(" (no matching requests)");
+                    printlnCountedLocked(style.dim(" (no matching requests)"));
                 } else {
-                    System.out.printf(" %-7s %-8s %-14s %-18s %-10s %s%n",
-                            "REQ_ID", "USER_ID", "USERNAME", "FULL_NAME", "STATUS", "MESSAGE");
+                    printlnCountedLocked(style.header(String.format(
+                            " %-7s %-8s %-14s %-18s %-10s %s",
+                            "REQ_ID", "USER_ID", "USERNAME", "FULL_NAME", "STATUS", "MESSAGE")));
                     for (JsonNode r : requests) {
-                        System.out.printf(
-                                " %-7d %-8d %-14s %-18s %-10s %s%n",
+                        String reqStatus = r.path("status").asText();
+                        printlnCountedLocked(String.format(
+                                " %-7d %-8d %-14s %-18s %s %s",
                                 r.path("joinRequestId").asLong(),
                                 r.path("userId").asLong(),
                                 r.path("username").asText(),
                                 r.path("fullName").asText(),
-                                r.path("status").asText(),
-                                r.path("message").asText(""));
+                                TuiStyle.padCell(reqStatus, 10, style.formatStatus(reqStatus)),
+                                style.dim(r.path("message").asText(""))));
                     }
                 }
-                System.out.println("----------------------------------------------------------------------------");
+                printRuleLocked();
                 System.out.flush();
             }
         }
@@ -875,19 +925,19 @@ public final class ClientTui {
         if (response != null && response.isOk() && response.payload() != null) {
             JsonNode members = response.payload().path("members");
             synchronized (WireLogger.CONSOLE_LOCK) {
-                System.out.println("----------------------------------------------------------------------------");
-                System.out.println(" Group #" + groupId + " Members (" + members.size() + ")");
-                System.out.println("----------------------------------------------------------------------------");
-                System.out.printf(" %-8s %-18s %-22s %s%n", "USER_ID", "USERNAME", "FULL_NAME", "ROLE");
+                printTableHeaderLocked("Group #" + groupId + " Members (" + members.size() + ")");
+                printlnCountedLocked(style.header(String.format(
+                        " %-8s %-18s %-22s %s", "USER_ID", "USERNAME", "FULL_NAME", "ROLE")));
                 for (JsonNode m : members) {
-                    System.out.printf(
-                            " %-8d %-18s %-22s %s%n",
+                    String role = m.path("role").asText();
+                    printlnCountedLocked(String.format(
+                            " %-8d %-18s %-22s %s",
                             m.path("userId").asLong(),
                             m.path("username").asText(),
                             m.path("fullName").asText(),
-                            m.path("role").asText());
+                            style.formatRole(role)));
                 }
-                System.out.println("----------------------------------------------------------------------------");
+                printRuleLocked();
                 System.out.flush();
             }
         }
@@ -1062,16 +1112,19 @@ public final class ClientTui {
         if (response != null && response.isOk() && response.payload() != null) {
             JsonNode p = response.payload();
             boolean isDir = p.path("isDir").asBoolean();
+            long sizeBytes = p.path("size").asLong();
+            String sizeText = style.isEnabled() && !isDir
+                    ? TuiStyle.formatBytes(sizeBytes) + style.dim(" (" + sizeBytes + " bytes)")
+                    : sizeBytes + " bytes";
             synchronized (WireLogger.CONSOLE_LOCK) {
-                System.out.println("----------------------------------------------------------------------------");
-                System.out.println(" Entry Info: " + p.path("path").asText());
-                System.out.println("   Type     : " + (isDir ? "DIR" : "FILE"));
-                System.out.println("   Size     : " + p.path("size").asLong() + " bytes");
-                System.out.println("   SHA-256  : " + p.path("sha256").asText(""));
-                System.out.println("   Author   : " + p.path("author").asText());
-                System.out.println("   Modified : "
+                printTableHeaderLocked("Entry Info: " + p.path("path").asText());
+                printlnCountedLocked("   Type     : " + (isDir ? style.dir("DIR") : style.cmd("FILE")));
+                printlnCountedLocked("   Size     : " + sizeText);
+                printlnCountedLocked("   SHA-256  : " + style.dim(p.path("sha256").asText("")));
+                printlnCountedLocked("   Author   : " + p.path("author").asText());
+                printlnCountedLocked("   Modified : "
                         + TIME_FMT.format(Instant.ofEpochMilli(p.path("modifiedAt").asLong())));
-                System.out.println("----------------------------------------------------------------------------");
+                printRuleLocked();
                 System.out.flush();
             }
         }
@@ -1176,27 +1229,30 @@ public final class ClientTui {
         if (response != null && response.isOk() && response.payload() != null) {
             JsonNode matches = response.payload().path("matches");
             synchronized (WireLogger.CONSOLE_LOCK) {
-                System.out.println("----------------------------------------------------------------------------");
-                System.out.println(" Search Matches (" + matches.size() + ")");
-                System.out.println("----------------------------------------------------------------------------");
+                printTableHeaderLocked("Search Matches (" + matches.size() + ")");
                 if (matches.isEmpty()) {
-                    System.out.println(" (no matches)");
+                    printlnCountedLocked(style.dim(" (no matches)"));
                 } else {
-                    System.out.printf(" %-5s %-16s %-6s %-10s %-12s %s%n",
-                            "GID", "GROUP", "TYPE", "SIZE", "AUTHOR", "PATH");
+                    printlnCountedLocked(style.header(String.format(
+                            " %-5s %-16s %-6s %-10s %-12s %s",
+                            "GID", "GROUP", "TYPE", "SIZE", "AUTHOR", "PATH")));
                     for (JsonNode m : matches) {
                         boolean isDir = m.path("isDir").asBoolean();
-                        System.out.printf(
-                                " %-5d %-16s %-6s %-10s %-12s %s%n",
+                        String typePlain = isDir ? "[DIR]" : "[FILE]";
+                        String typeStyled = isDir ? style.dir(typePlain) : style.cmd(typePlain);
+                        String sizePlain = isDir ? "-" : formatSizeCell(m.path("size").asLong());
+                        String pathText = m.path("path").asText();
+                        printlnCountedLocked(String.format(
+                                " %-5d %-16s %s %-10s %-12s %s",
                                 m.path("groupId").asLong(),
                                 m.path("groupName").asText(),
-                                isDir ? "[DIR]" : "[FILE]",
-                                isDir ? "-" : Long.toString(m.path("size").asLong()),
+                                TuiStyle.padCell(typePlain, 6, typeStyled),
+                                sizePlain,
                                 m.path("author").asText(),
-                                m.path("path").asText());
+                                isDir ? style.dir(pathText) : pathText));
                     }
                 }
-                System.out.println("----------------------------------------------------------------------------");
+                printRuleLocked();
                 System.out.flush();
             }
         }
@@ -1251,32 +1307,27 @@ public final class ClientTui {
                     localPath,
                     remotePath,
                     overwrite,
-                    (sent, total) -> {
-                        int pct = total <= 0 ? 100 : (int) ((sent * 100L) / total);
-                        int bucket = pct / 25;
-                        if (bucket > lastMilestone[0]) {
-                            lastMilestone[0] = bucket;
-                            printLine(String.format(
-                                    "[UPLOAD] %s %d%% (%d/%d bytes)",
-                                    renderProgressBar(pct), pct, sent, total));
-                        }
-                    });
+                    (sent, total) -> reportProgress("[UPLOAD]", sent, total, lastMilestone, false));
             if (res.ok()) {
                 printLine(String.format(
-                        "[CLIENT] UPLOAD OK (%.2f ms) path=%s size=%d chunks=%d overwritten=%s sha256=%s",
+                        "%s (%.2f ms) path=%s size=%s chunks=%d overwritten=%s %s",
+                        styleClientTag("[CLIENT] UPLOAD OK", true),
                         res.elapsedMs(),
-                        res.remotePath(),
-                        res.size(),
+                        style.info(res.remotePath()),
+                        formatSizeSummary(res.size()),
                         res.chunksSent(),
                         res.overwritten(),
-                        res.sha256()));
+                        style.dim("sha256=" + res.sha256())));
             } else {
                 printLine(String.format(
-                        "[CLIENT] UPLOAD ERROR (%.2f ms) code=%s message=%s",
-                        res.elapsedMs(), res.errorCode(), res.errorMessage()));
+                        "%s (%.2f ms) %s message=%s",
+                        styleClientTag("[CLIENT] UPLOAD ERROR", false),
+                        res.elapsedMs(),
+                        style.error("code=" + res.errorCode()),
+                        res.errorMessage()));
             }
         } catch (IOException e) {
-            printLine("[CLIENT ERROR] Upload failed: " + e.getMessage());
+            printError("Upload failed: " + e.getMessage());
         }
     }
 
@@ -1338,7 +1389,8 @@ public final class ClientTui {
         localDest = localDest.toAbsolutePath().normalize();
         Path partPath = localDest.resolveSibling(localDest.getFileName().toString() + ".part");
         if (Files.exists(partPath)) {
-            printLine("[RESUME] Found partial file (" + Files.size(partPath) + " bytes), resuming download...");
+            printLine(style.warn("[RESUME]") + " Found partial file ("
+                    + formatSizeSummary(Files.size(partPath)) + "), resuming download...");
         }
 
         long groupId = clientState.activeGroupId();
@@ -1367,16 +1419,7 @@ public final class ClientTui {
                         remotePath,
                         finalDest,
                         true,
-                        (received, total) -> {
-                            int pct = total <= 0 ? 100 : (int) ((received * 100L) / total);
-                            int bucket = pct / 25;
-                            if (bucket > lastMilestone[0]) {
-                                lastMilestone[0] = bucket;
-                                printAsyncLine(String.format(
-                                        "[DOWNLOAD] %s %d%% (%d/%d bytes)",
-                                        renderProgressBar(pct), pct, received, total));
-                            }
-                        },
+                        (received, total) -> reportProgress("[DOWNLOAD]", received, total, lastMilestone, true),
                         startedTransferId::complete);
                 if (!startedTransferId.isDone()) {
                     startedTransferId.complete(null);
@@ -1418,36 +1461,31 @@ public final class ClientTui {
                     remotePath,
                     localDest,
                     true,
-                    (received, total) -> {
-                        int pct = total <= 0 ? 100 : (int) ((received * 100L) / total);
-                        int bucket = pct / 25;
-                        if (bucket > lastMilestone[0]) {
-                            lastMilestone[0] = bucket;
-                            printLine(String.format(
-                                    "[DOWNLOAD] %s %d%% (%d/%d bytes)",
-                                    renderProgressBar(pct), pct, received, total));
-                        }
-                    });
+                    (received, total) -> reportProgress("[DOWNLOAD]", received, total, lastMilestone, false));
             printLine(formatDownloadResult(res));
         } catch (IOException e) {
-            printLine("[CLIENT ERROR] Download failed: " + e.getMessage());
+            printError("Download failed: " + e.getMessage());
         }
     }
 
-    private static String formatDownloadResult(TransferManager.DownloadResult res) {
+    private String formatDownloadResult(TransferManager.DownloadResult res) {
         if (res.ok()) {
             return String.format(
-                    "[CLIENT] DOWNLOAD VERIFIED OK (%.2f ms) saved=%s size=%d resumedFrom=%d chunks=%d sha256=%s",
+                    "%s (%.2f ms) saved=%s size=%s resumedFrom=%d chunks=%d %s",
+                    styleClientTag("[CLIENT] DOWNLOAD VERIFIED OK", true),
                     res.elapsedMs(),
-                    res.localFile(),
-                    res.size(),
+                    style.info(res.localFile().toString()),
+                    formatSizeSummary(res.size()),
                     res.resumedFromOffset(),
                     res.chunksReceived(),
-                    res.sha256());
+                    style.dim("sha256=" + res.sha256()));
         }
         return String.format(
-                "[CLIENT] DOWNLOAD ERROR (%.2f ms) code=%s message=%s",
-                res.elapsedMs(), res.errorCode(), res.errorMessage());
+                "%s (%.2f ms) %s message=%s",
+                styleClientTag("[CLIENT] DOWNLOAD ERROR", false),
+                res.elapsedMs(),
+                style.error("code=" + res.errorCode()),
+                res.errorMessage());
     }
 
     private void handleDownloadAbort(String[] parts) throws IOException {
@@ -1669,7 +1707,7 @@ public final class ClientTui {
         }
 
         if (totalApplied > 0 || printHeader) {
-            printLine("[CLIENT] EVENT_SYNC complete (synced=" + totalApplied
+            printLine(styleClientTag("[CLIENT]", true) + " EVENT_SYNC complete (synced=" + totalApplied
                     + ", lastEventId=" + clientState.lastEventId() + ")");
         }
     }
@@ -1683,24 +1721,23 @@ public final class ClientTui {
                 : clientState.cachedDirectory(activeGid, clientState.currentDirPath());
 
         synchronized (WireLogger.CONSOLE_LOCK) {
-            System.out.println("----------------------------------------------------------------------------");
-            System.out.println(" Recent Notifications (" + notes.size() + ") | lastEventId="
+            printTableHeaderLocked("Recent Notifications (" + notes.size() + ") | lastEventId="
                     + clientState.lastEventId()
                     + " | Cached Groups=" + groups.size()
                     + (activeGid != null
                     ? " | Active Dir Cache (" + clientState.currentDirPath() + ")="
                     + (cachedDir == null ? "stale" : cachedDir.size() + " items")
                     : ""));
-            System.out.println("----------------------------------------------------------------------------");
             if (notes.isEmpty()) {
-                System.out.println(" (no notifications received yet)");
+                printlnCountedLocked(style.dim(" (no notifications received yet)"));
             } else {
                 for (ClientState.NotificationEntry entry : notes) {
-                    System.out.println(" [" + TIME_FMT.format(Instant.ofEpochMilli(entry.timestampMs())) + "] "
-                            + entry.message());
+                    String ts = "[" + TIME_FMT.format(Instant.ofEpochMilli(entry.timestampMs())) + "]";
+                    printlnCountedLocked(" " + style.dim(ts) + " "
+                            + styleNotification("", entry.message()));
                 }
             }
-            System.out.println("----------------------------------------------------------------------------");
+            printRuleLocked();
             System.out.flush();
         }
     }
@@ -1737,8 +1774,11 @@ public final class ClientTui {
         clientState.updateCachedDirectory(groupId, dirPath, list);
     }
 
-    private static String renderProgressBar(int pct) {
+    private String renderProgressBar(int pct) {
         int filled = Math.max(0, Math.min(10, pct / 10));
+        if (style.isEnabled()) {
+            return "[" + style.ok("█".repeat(filled)) + style.dim("░".repeat(10 - filled)) + "]";
+        }
         return "[" + "#".repeat(filled) + "-".repeat(10 - filled) + "]";
     }
 
@@ -1753,28 +1793,29 @@ public final class ClientTui {
             String canonicalDir = response.payload().path("path").asText(dirPath);
             cacheDirectoryFromPayload(groupId, canonicalDir, entries);
             synchronized (WireLogger.CONSOLE_LOCK) {
-                System.out.println("----------------------------------------------------------------------------");
-                System.out.println(" Group #" + groupId + ":" + canonicalDir + " (" + entries.size() + " items)");
-                System.out.println("----------------------------------------------------------------------------");
+                printTableHeaderLocked("Group #" + groupId + ":" + canonicalDir + " (" + entries.size() + " items)");
                 if (entries.isEmpty()) {
-                    System.out.println(" (empty directory)");
+                    printlnCountedLocked(style.dim(" (empty directory)"));
                 } else {
-                    System.out.printf(" %-6s %-12s %-14s %-17s %s%n", "TYPE", "SIZE", "AUTHOR", "MODIFIED", "NAME");
+                    printlnCountedLocked(style.header(String.format(
+                            " %-6s %-12s %-14s %-17s %s", "TYPE", "SIZE", "AUTHOR", "MODIFIED", "NAME")));
                     for (JsonNode e : entries) {
                         boolean isDir = e.path("isDir").asBoolean();
-                        String type = isDir ? "[DIR]" : "[FILE]";
-                        String sizeStr = isDir ? "-" : Long.toString(e.path("size").asLong());
+                        String typePlain = isDir ? "[DIR]" : "[FILE]";
+                        String typeStyled = isDir ? style.dir(typePlain) : style.cmd(typePlain);
+                        String sizeStr = isDir ? "-" : formatSizeCell(e.path("size").asLong());
                         String mod = TIME_FMT.format(Instant.ofEpochMilli(e.path("modifiedAt").asLong()));
-                        System.out.printf(
-                                " %-6s %-12s %-14s %-17s %s%n",
-                                type,
+                        String name = e.path("name").asText();
+                        printlnCountedLocked(String.format(
+                                " %s %-12s %-14s %s %s",
+                                TuiStyle.padCell(typePlain, 6, typeStyled),
                                 sizeStr,
                                 e.path("author").asText(),
-                                mod,
-                                e.path("name").asText());
+                                TuiStyle.padCell(mod, 17, style.dim(mod)),
+                                isDir ? style.dir(name) : name));
                     }
                 }
-                System.out.println("----------------------------------------------------------------------------");
+                printRuleLocked();
                 System.out.flush();
             }
         }
@@ -1896,119 +1937,340 @@ public final class ClientTui {
 
     private void printResponseSummary(String cmd, Envelope response, double rttMs) {
         if (response.isOk()) {
-            printLine(String.format(
-                    "[CLIENT] %s OK (%.2f ms) payload=%s",
-                    cmd,
-                    rttMs,
-                    response.payload()));
+            if (style.isEnabled() && isTableBackedCommand(cmd)) {
+                printLine(styleClientTag("[CLIENT] " + cmd + " OK", true)
+                        + style.dim(String.format(" (%.2f ms)", rttMs)));
+                return;
+            }
+            printLine(styleClientTag("[CLIENT] " + cmd + " OK", true)
+                    + style.dim(String.format(" (%.2f ms) payload=%s", rttMs, response.payload())));
         } else {
-            printLine(String.format(
-                    "[CLIENT] %s ERROR (%.2f ms) code=%s message=%s",
-                    cmd,
-                    rttMs,
-                    response.error().code(),
-                    response.error().message()));
+            printLine(styleClientTag("[CLIENT] " + cmd + " ERROR", false)
+                    + style.dim(String.format(" (%.2f ms)", rttMs))
+                    + " " + style.error("code=" + response.error().code())
+                    + " message=" + response.error().message());
         }
+    }
+
+    private static boolean isTableBackedCommand(String cmd) {
+        return switch (cmd) {
+            case "GROUP_LIST", "GROUP_JOIN_MINE", "GROUP_JOIN_LIST",
+                 "GROUP_MEMBERS", "DIR_LIST", "ENTRY_INFO", "FILE_SEARCH" -> true;
+            default -> false;
+        };
     }
 
     private void printBanner() {
         synchronized (WireLogger.CONSOLE_LOCK) {
-            System.out.println("============================================================================");
-            System.out.println(" File Sharing Client (TUI) | Protocol: v2 LTV over pure TCP");
-            System.out.println("============================================================================");
+            printBannerLocked();
+            System.out.flush();
+        }
+    }
+
+    private void printBannerLocked() {
+        printlnCountedLocked(style.dim(BANNER_RULE));
+        printlnCountedLocked(style.info(" File Sharing Client (TUI)")
+                + style.dim(" | Protocol: v2 LTV over pure TCP"));
+        printlnCountedLocked(style.dim(BANNER_RULE));
+    }
+
+    private void clearScreenManual() {
+        synchronized (WireLogger.CONSOLE_LOCK) {
+            finishProgressLineLocked();
+            if (style.isEnabled()) {
+                System.out.print(TuiStyle.CLEAR_SCREEN);
+            }
+            printBannerLocked();
+            System.out.flush();
+        }
+    }
+
+    private void handleStatus() {
+        synchronized (WireLogger.CONSOLE_LOCK) {
+            printTableHeaderLocked("Client Session Status");
+            printlnCountedLocked("   State      : " + formatStatusLine());
+            printlnCountedLocked("   Notifications: " + clientState.recentNotifications().size()
+                    + " | lastEventId=" + clientState.lastEventId()
+                    + " | Cached Groups=" + clientState.cachedGroups().size());
+            printRuleLocked();
             System.out.flush();
         }
     }
 
     private void printMenu() {
         synchronized (WireLogger.CONSOLE_LOCK) {
-            System.out.println("Menu:");
-            System.out.println("  1  | connect [host] [port]                - Connect & HELLO v2 (default "
-                    + defaultHost + ":" + defaultPort + ")");
-            System.out.println("  2  | register [user] [pass] [fullName]    - Register a new account");
-            System.out.println("  3  | login [user] [pass]                  - Log in & sync missed events");
-            System.out.println("  4  | logout                               - Log out of current session");
-            System.out.println("  5  | passwd [oldPass] [newPass]           - Change current user password");
-            System.out.println("  6  | ping                                 - Send HEARTBEAT_PING");
-            System.out.println("  7  | disconnect                           - Close TCP connection");
-            System.out.println("  8  | groups [ALL|MY_GROUPS]               - List sharing groups");
-            System.out.println("  9  | gcreate [name] [description]         - Create a group (become Admin)");
-            System.out.println("  10 | gupdate <groupId> <name> [desc]      - Update group metadata (Admin)");
-            System.out.println("  11 | gdelete <groupId>                    - Delete group permanently (Admin)");
-            System.out.println("  12 | gjoin [groupId] [message]            - Request to join a group");
-            System.out.println("  13 | myrequests [status]                  - List my join requests");
-            System.out.println("  14 | jcancel <joinRequestId>              - Cancel my pending join request");
-            System.out.println("  15 | gpending [groupId] [status]          - View join requests (Admin)");
-            System.out.println("  16 | greview [reqId] [ACCEPT|REJECT]      - Review join request (Admin)");
-            System.out.println("  17 | gmembers [groupId]                   - List group members");
-            System.out.println("  18 | gleave [groupId]                     - Leave a group");
-            System.out.println("  19 | kick <groupId> <userId>              - Kick member from group (Admin)");
-            System.out.println("  20 | transferadmin <groupId> <userId>     - Transfer group Admin role");
-            System.out.println("  21 | use <groupId>                        - Enter group workspace & list '/'");
-            System.out.println("  22 | ls [path]                            - List directory entries");
-            System.out.println("  23 | cd <path|..|/>                       - Navigate directory");
-            System.out.println("  24 | mkdir <path> [--parents]             - Create directory");
-            System.out.println("  25 | info <path>                          - Show entry metadata & SHA-256");
-            System.out.println("  26 | search [query] [gid] [type] [author] - Search files/dirs across groups");
-            System.out.println("  27 | upload <local> [remote] [--overwrite]- Upload file via Type 0x01 chunks");
-            System.out.println("  28 | download <remote> [local] [--async]  - Download & verify (.part resume)");
-            System.out.println("  29 | dabort <transferId>                  - Abort active async download");
-            System.out.println("  30 | rename <path> <newName> [type]       - Rename file/folder (Admin only)");
-            System.out.println("  31 | mv <path> <destPath>                 - Move file/folder (Admin only)");
-            System.out.println("  32 | del <path> [true|false]              - Delete file/folder (Admin only)");
-            System.out.println("  33 | sync [afterEventId] [limit]          - Sync missed server events");
-            System.out.println("  34 | events                               - Show notifications & cache state");
-            System.out.println("  help                                      - Show this menu");
-            System.out.println("  0  | quit                                 - Exit client");
+            printlnCountedLocked(style.header("Menu:"));
+            printlnCountedLocked("  " + style.warn("[Connection & Auth]"));
+            printlnCountedLocked("    " + menuItem("1", "connect [host] [port]", "2", "register [u] [p] [name]",
+                    "3", "login [user] [pass]")
+                    + style.dim("  (default " + defaultHost + ":" + defaultPort + ")"));
+            printlnCountedLocked("    " + menuItem("4", "logout", "5", "passwd [old] [new]", "6", "ping")
+                    + "   " + style.dim("7") + " " + style.cmd("disconnect"));
+            printlnCountedLocked("  " + style.warn("[Groups & Membership]"));
+            printlnCountedLocked("    " + menuItem("8", "groups [ALL|MY_GROUPS]", "9", "gcreate [name] [desc]",
+                    "10", "gupdate <gid> <name>"));
+            printlnCountedLocked("    " + menuItem("11", "gdelete <gid>", "12", "gjoin [gid] [msg]",
+                    "13", "myrequests [status]"));
+            printlnCountedLocked("    " + menuItem("14", "jcancel <reqId>", "15", "gpending [gid] [st]",
+                    "16", "greview [reqId] [DEC]"));
+            printlnCountedLocked("    " + menuItem("17", "gmembers [gid]", "18", "gleave [gid]",
+                    "19", "kick <gid> <uid>"));
+            printlnCountedLocked("    " + menuItem("20", "transferadmin <gid> <uid>", "21", "use <groupId>", "", ""));
+            printlnCountedLocked("  " + style.warn("[Files & Transfers]"));
+            printlnCountedLocked("    " + menuItem("22", "ls [path]", "23", "cd <path|..|/>",
+                    "24", "mkdir <path> [--parents]"));
+            printlnCountedLocked("    " + menuItem("25", "info <path>", "26", "search [q] [gid] [t] [a]",
+                    "27", "upload <loc> [rem] [--overwrite]"));
+            printlnCountedLocked("    " + menuItem("28", "download <rem> [loc] [--async]", "29", "dabort <transferId>",
+                    "30", "rename <path> <newName>"));
+            printlnCountedLocked("    " + menuItem("31", "mv <path> <destPath>", "32", "del <path> [recursive]", "", ""));
+            printlnCountedLocked("  " + style.warn("[Sync & View]"));
+            printlnCountedLocked("    " + menuItem("33", "sync [afterId] [limit]", "34", "events",
+                    "0", "quit")
+                    + "   " + style.cmd("help") + " | " + style.cmd("pwd") + " | " + style.cmd("clear"));
             System.out.flush();
         }
     }
 
-    private void printStatusPrompt() {
-        ConnectionState st = connection.state();
-        final String status;
-        if (st == ConnectionState.DISCONNECTED) {
-            status = "[State: DISCONNECTED]";
-        } else if (clientState.isAuthenticated()) {
-            String workspace = clientState.activeGroupId() != null
-                    ? " | group=#" + clientState.activeGroupId() + " dir=" + clientState.currentDirPath()
-                    : "";
-            status = "[State: " + st + " " + connection.host() + ":" + connection.port()
-                    + " | user=" + clientState.username() + " (id=" + clientState.userId() + ")"
-                    + workspace + "]";
-        } else {
-            status = "[State: " + st + " " + connection.host() + ":" + connection.port() + " | guest]";
+    private String menuItem(String n1, String c1, String n2, String c2, String n3, String c3) {
+        StringBuilder sb = new StringBuilder(96);
+        sb.append(formatMenuEntry(n1, c1, 31));
+        if (!c2.isEmpty()) {
+            sb.append(formatMenuEntry(n2, c2, 27));
         }
+        if (!c3.isEmpty()) {
+            sb.append(formatMenuEntry(n3, c3, 0));
+        }
+        return sb.toString();
+    }
+
+    private String formatMenuEntry(String num, String cmdSpec, int totalWidth) {
+        int spaceIdx = cmdSpec.indexOf(' ');
+        String name = spaceIdx < 0 ? cmdSpec : cmdSpec.substring(0, spaceIdx);
+        String args = spaceIdx < 0 ? "" : cmdSpec.substring(spaceIdx);
+        String plain = String.format("%2s %s", num, cmdSpec);
+        String styled = String.format("%s %s%s",
+                style.dim(String.format("%2s", num)),
+                style.cmd(name),
+                style.dim(args));
+        return totalWidth > 0 ? TuiStyle.padCell(plain, totalWidth, styled) : styled;
+    }
+
+    private String formatStatusLine() {
+        ConnectionState st = connection.state();
+        if (st == ConnectionState.DISCONNECTED) {
+            return "[State: " + style.formatStatus("DISCONNECTED") + "]";
+        }
+        String endpoint = connection.host() + ":" + connection.port();
+        if (clientState.isAuthenticated()) {
+            StringBuilder sb = new StringBuilder();
+            sb.append("[State: ").append(style.formatStatus(st.name())).append(' ')
+                    .append(style.dim(endpoint))
+                    .append(" | user=").append(style.info(clientState.username()))
+                    .append(' ').append(style.dim("(id=" + clientState.userId() + ")"));
+            if (clientState.activeGroupId() != null) {
+                sb.append(" | group=").append(style.warn("#" + clientState.activeGroupId()))
+                        .append(" dir=").append(style.dir(clientState.currentDirPath()));
+            }
+            sb.append(']');
+            return sb.toString();
+        }
+        return "[State: " + style.formatStatus(st.name()) + " " + style.dim(endpoint)
+                + " | " + style.dim("guest") + "]";
+    }
+
+    private String formatPromptOnly() {
+        return style.info("client> ");
+    }
+
+    private void printStatusPrompt() {
+        String status = formatStatusLine();
         synchronized (WireLogger.CONSOLE_LOCK) {
-            System.out.println(status);
-            System.out.print("client> ");
+            finishProgressLineLocked();
+            printlnCountedLocked(status);
+            System.out.print(formatPromptOnly());
             System.out.flush();
         }
     }
 
     private String promptInput(String label) throws IOException {
         synchronized (WireLogger.CONSOLE_LOCK) {
-            System.out.print(label);
+            finishProgressLineLocked();
+            System.out.print(style.bold(label));
             System.out.flush();
         }
         return reader.readLine();
     }
 
+    private String promptPassword(String label) throws IOException {
+        if (passwordMaskingAllowed) {
+            Console console = System.console();
+            if (console != null) {
+                synchronized (WireLogger.CONSOLE_LOCK) {
+                    finishProgressLineLocked();
+                    System.out.print(style.bold(label));
+                    System.out.flush();
+                }
+                char[] chars = console.readPassword();
+                if (chars == null) {
+                    return null;
+                }
+                String value = new String(chars);
+                Arrays.fill(chars, '\0');
+                return value;
+            }
+        }
+        return promptInput(label);
+    }
+
+    private void reportProgress(String tag, long transferred, long total, int[] lastMilestone, boolean async) {
+        int pct = total <= 0 ? 100 : (int) Math.min(100L, (transferred * 100L) / total);
+        if (style.isEnabled() && !async) {
+            int bucket = pct / 5;
+            if (pct < 100 && bucket <= lastMilestone[0]) {
+                return;
+            }
+            if (pct == 100 && lastMilestone[0] == 20) {
+                return;
+            }
+            lastMilestone[0] = pct == 100 ? 20 : bucket;
+            String bar = renderProgressBar(pct);
+            String pctText = pct >= 100 ? style.ok(pct + "%") : style.info(pct + "%");
+            String text = String.format("%s %s %s %s",
+                    style.info(tag),
+                    bar,
+                    pctText,
+                    style.dim("(" + TuiStyle.formatBytes(transferred) + " / " + TuiStyle.formatBytes(total) + ")"));
+            synchronized (WireLogger.CONSOLE_LOCK) {
+                if (activeProgressLine) {
+                    System.out.print(TuiStyle.CLEAR_LINE + text);
+                } else {
+                    System.out.print(text);
+                    activeProgressLine = true;
+                }
+                if (pct >= 100) {
+                    System.out.println();
+                    activeProgressLine = false;
+                }
+                System.out.flush();
+            }
+            return;
+        }
+
+        int bucket = pct / 25;
+        if (bucket > lastMilestone[0]) {
+            lastMilestone[0] = bucket;
+            String line = String.format(
+                    "%s %s %d%% (%d/%d bytes)",
+                    style.info(tag), renderProgressBar(pct), pct, transferred, total);
+            if (async) {
+                printAsyncLine(line);
+            } else {
+                printLine(line);
+            }
+        }
+    }
+
+    private void printError(String message) {
+        printLine(style.error("[CLIENT ERROR]") + " " + message);
+    }
+
+    private String styleClientTag(String tag, boolean ok) {
+        return ok ? style.ok(tag) : style.error(tag);
+    }
+
+    private String styleNotification(String eventName, String plainMessage) {
+        if (!style.isEnabled()) {
+            return plainMessage;
+        }
+        String out = plainMessage;
+        if (out.startsWith("[NOTIFICATION]")) {
+            out = style.accent("[NOTIFICATION]") + out.substring("[NOTIFICATION]".length());
+        } else if (out.startsWith("[EVENT <-]")) {
+            out = style.info("[EVENT <-]") + out.substring("[EVENT <-]".length());
+        }
+        if ("JOIN_ACCEPTED".equals(eventName)) {
+            out = out.replace("ACCEPTED", style.ok("ACCEPTED"));
+        } else if ("JOIN_REJECTED".equals(eventName)) {
+            out = out.replace("REJECTED", style.error("REJECTED"));
+        } else if ("TRANSFER_FAILED".equals(eventName)) {
+            out = out.replace("Transfer failed", style.error("Transfer failed"));
+        } else if ("GROUP_DELETED".equals(eventName) || "GROUP_ENTRY_DELETED".equals(eventName)
+                || "GROUP_MEMBER_REMOVED".equals(eventName)) {
+            out = out.replace("deleted", style.warn("deleted"))
+                    .replace("removed", style.warn("removed"));
+        }
+        return out;
+    }
+
+    private String formatSizeCell(long bytes) {
+        return style.isEnabled() ? TuiStyle.formatBytes(bytes) : Long.toString(bytes);
+    }
+
+    private String formatSizeSummary(long bytes) {
+        return style.isEnabled() ? TuiStyle.formatBytes(bytes) : Long.toString(bytes);
+    }
+
+    private void printTableHeaderLocked(String title) {
+        finishProgressLineLocked();
+        printRuleLocked();
+        printlnCountedLocked(style.info(" " + title));
+        printRuleLocked();
+    }
+
+    private void printRuleLocked() {
+        printlnCountedLocked(style.dim(RULE_LINE));
+    }
+
+    private void printlnCountedLocked(String line) {
+        System.out.println(line);
+    }
+
+    private void finishProgressLineLocked() {
+        if (activeProgressLine) {
+            System.out.println();
+            activeProgressLine = false;
+        }
+    }
+
+    private String applyFallbackPrefixStyle(String msg) {
+        if (!style.isEnabled() || msg == null || msg.contains("\u001B")) {
+            return msg;
+        }
+        if (msg.startsWith("[CLIENT ERROR]")) {
+            return style.error("[CLIENT ERROR]") + msg.substring("[CLIENT ERROR]".length());
+        }
+        if (msg.startsWith("[CLIENT]")) {
+            return style.info("[CLIENT]") + msg.substring("[CLIENT]".length());
+        }
+        return msg;
+    }
+
     private void printLine(String msg) {
+        String styledMsg = applyFallbackPrefixStyle(msg);
         synchronized (WireLogger.CONSOLE_LOCK) {
-            System.out.println(msg);
+            finishProgressLineLocked();
+            printlnCountedLocked(styledMsg);
             System.out.flush();
         }
     }
 
     private void printAsyncLine(String msg) {
+        String styledMsg = applyFallbackPrefixStyle(msg);
         synchronized (WireLogger.CONSOLE_LOCK) {
+            finishProgressLineLocked();
             if (awaitingCommandPrompt) {
-                System.out.println();
-                System.out.println(msg);
-                System.out.print("client> ");
+                if (style.isEnabled()) {
+                    System.out.print(TuiStyle.CLEAR_LINE);
+                    printlnCountedLocked(styledMsg);
+                    System.out.print(formatPromptOnly());
+                } else {
+                    System.out.println();
+                    System.out.println(styledMsg);
+                    System.out.print("client> ");
+                }
             } else {
-                System.out.println(msg);
+                printlnCountedLocked(styledMsg);
             }
             System.out.flush();
         }
