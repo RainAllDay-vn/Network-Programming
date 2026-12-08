@@ -1,6 +1,10 @@
 package com.fileshare.server.storage;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fileshare.server.concurrency.GroupLockManager;
+import com.fileshare.server.concurrency.PathLockManager;
+import com.fileshare.server.net.Envelope;
+import com.fileshare.server.net.JsonCodec;
 import com.fileshare.server.net.WireLogger;
 
 import java.io.IOException;
@@ -19,6 +23,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
@@ -31,43 +36,94 @@ public final class UploadStagingManager implements AutoCloseable {
     public static final int CHUNK_SIZE = 32_768;
     public static final long DEFAULT_IDLE_TIMEOUT_MS = 30_000L;
     public static final long DEFAULT_WATCHDOG_INTERVAL_MS = 5_000L;
+    public static final long DEFAULT_MAX_UPLOAD_BYTES = 104_857_600L;
+    private static final int MAX_NAME_LEN = 128;
     private static final Pattern SHA256_HEX_PATTERN = Pattern.compile("^[0-9a-f]{64}$");
+    private static final BiConsumer<String, Envelope> NOOP_EVENT_EMITTER = (connId, event) -> {
+    };
 
     private final Path tmpDir;
     private final GroupStore groupStore;
     private final FileMetadataStore fileMetadataStore;
-    private final GroupLockManager lockManager;
+    private final PathLockManager lockManager;
+    private final long maxUploadBytes;
     private final long idleTimeoutMs;
     private final ScheduledExecutorService watchdogExecutor;
     private final int purgedStartupTempCount;
     private final ConcurrentHashMap<String, UploadSession> activeByConnId = new ConcurrentHashMap<>();
+    private volatile BiConsumer<String, Envelope> sessionEventEmitter;
 
     public UploadStagingManager(
             Path storageRoot,
             GroupStore groupStore,
             FileMetadataStore fileMetadataStore,
-            GroupLockManager lockManager) throws IOException {
+            PathLockManager lockManager) throws IOException {
         this(
                 storageRoot,
                 groupStore,
                 fileMetadataStore,
                 lockManager,
+                DEFAULT_MAX_UPLOAD_BYTES,
                 DEFAULT_IDLE_TIMEOUT_MS,
-                DEFAULT_WATCHDOG_INTERVAL_MS);
+                DEFAULT_WATCHDOG_INTERVAL_MS,
+                null);
     }
 
     public UploadStagingManager(
             Path storageRoot,
             GroupStore groupStore,
             FileMetadataStore fileMetadataStore,
-            GroupLockManager lockManager,
+            PathLockManager lockManager,
+            long maxUploadBytes) throws IOException {
+        this(
+                storageRoot,
+                groupStore,
+                fileMetadataStore,
+                lockManager,
+                maxUploadBytes,
+                DEFAULT_IDLE_TIMEOUT_MS,
+                DEFAULT_WATCHDOG_INTERVAL_MS,
+                null);
+    }
+
+    public UploadStagingManager(
+            Path storageRoot,
+            GroupStore groupStore,
+            FileMetadataStore fileMetadataStore,
+            PathLockManager lockManager,
+            long maxUploadBytes,
             long idleTimeoutMs,
             long watchdogIntervalMs) throws IOException {
+        this(
+                storageRoot,
+                groupStore,
+                fileMetadataStore,
+                lockManager,
+                maxUploadBytes,
+                idleTimeoutMs,
+                watchdogIntervalMs,
+                null);
+    }
+
+    public UploadStagingManager(
+            Path storageRoot,
+            GroupStore groupStore,
+            FileMetadataStore fileMetadataStore,
+            PathLockManager lockManager,
+            long maxUploadBytes,
+            long idleTimeoutMs,
+            long watchdogIntervalMs,
+            BiConsumer<String, Envelope> sessionEventEmitter) throws IOException {
         Objects.requireNonNull(storageRoot, "storageRoot");
         this.groupStore = Objects.requireNonNull(groupStore, "groupStore");
         this.fileMetadataStore = Objects.requireNonNull(fileMetadataStore, "fileMetadataStore");
         this.lockManager = Objects.requireNonNull(lockManager, "lockManager");
+        if (maxUploadBytes < 0) {
+            throw new IllegalArgumentException("maxUploadBytes must be >= 0, got: " + maxUploadBytes);
+        }
+        this.maxUploadBytes = maxUploadBytes;
         this.idleTimeoutMs = idleTimeoutMs;
+        this.sessionEventEmitter = sessionEventEmitter != null ? sessionEventEmitter : NOOP_EVENT_EMITTER;
 
         this.tmpDir = storageRoot.resolve(".tmp").toAbsolutePath().normalize();
         Files.createDirectories(this.tmpDir);
@@ -87,6 +143,55 @@ public final class UploadStagingManager implements AutoCloseable {
         } else {
             this.watchdogExecutor = null;
         }
+    }
+
+    /**
+     * Temporary compile bridge for pre-Task-6 callers still using {@link GroupLockManager}.
+     */
+    @Deprecated
+    public UploadStagingManager(
+            Path storageRoot,
+            GroupStore groupStore,
+            FileMetadataStore fileMetadataStore,
+            GroupLockManager lockManager) throws IOException {
+        this(
+                storageRoot,
+                groupStore,
+                fileMetadataStore,
+                lockManager,
+                DEFAULT_IDLE_TIMEOUT_MS,
+                DEFAULT_WATCHDOG_INTERVAL_MS);
+    }
+
+    /**
+     * Temporary compile bridge for pre-Task-6 callers still using {@link GroupLockManager}.
+     */
+    @Deprecated
+    public UploadStagingManager(
+            Path storageRoot,
+            GroupStore groupStore,
+            FileMetadataStore fileMetadataStore,
+            GroupLockManager lockManager,
+            long idleTimeoutMs,
+            long watchdogIntervalMs) throws IOException {
+        this(
+                storageRoot,
+                groupStore,
+                fileMetadataStore,
+                new PathLockManager(),
+                DEFAULT_MAX_UPLOAD_BYTES,
+                idleTimeoutMs,
+                watchdogIntervalMs,
+                null);
+        Objects.requireNonNull(lockManager, "lockManager");
+    }
+
+    public void setSessionEventEmitter(BiConsumer<String, Envelope> sessionEventEmitter) {
+        this.sessionEventEmitter = sessionEventEmitter != null ? sessionEventEmitter : NOOP_EVENT_EMITTER;
+    }
+
+    public long maxUploadBytes() {
+        return maxUploadBytes;
     }
 
     public Path tmpDir() {
@@ -133,7 +238,8 @@ public final class UploadStagingManager implements AutoCloseable {
     }
 
     /**
-     * Aborts and deletes staged uploads idle longer than {@code idleTimeoutMs}.
+     * Aborts and deletes staged uploads idle longer than {@code idleTimeoutMs},
+     * emitting {@code TRANSFER_FAILED} ({@code TRANSFER_TIMEOUT}) before deleting {@code .tmp}.
      */
     public int reapStalledUploads() {
         if (idleTimeoutMs <= 0) {
@@ -142,16 +248,25 @@ public final class UploadStagingManager implements AutoCloseable {
         long now = System.currentTimeMillis();
         int reaped = 0;
         for (UploadSession session : activeByConnId.values()) {
-            if (now - session.lastActivityMillis() >= idleTimeoutMs) {
-                if (activeByConnId.remove(session.connId(), session)) {
-                    session.abortAndDelete();
-                    reaped++;
-                    synchronized (WireLogger.CONSOLE_LOCK) {
-                        System.out.printf(
-                                "[WATCHDOG] Aborted stalled upload transferId=%s conn=%s path=%s%n",
-                                session.transferId(), session.connId(), session.relativePath());
-                        System.out.flush();
-                    }
+            boolean removed = false;
+            synchronized (session) {
+                if (!session.isCommitted() && now - session.lastActivityMillis() >= idleTimeoutMs) {
+                    removed = activeByConnId.remove(session.connId(), session);
+                }
+            }
+            if (removed) {
+                emitTransferFailed(
+                        session.connId(),
+                        session.transferId(),
+                        "TRANSFER_TIMEOUT",
+                        "Upload timed out due to inactivity on " + session.relativePath() + ".");
+                session.abortAndDelete();
+                reaped++;
+                synchronized (WireLogger.CONSOLE_LOCK) {
+                    System.out.printf(
+                            "[WATCHDOG] Aborted stalled upload transferId=%s conn=%s path=%s%n",
+                            session.transferId(), session.connId(), session.relativePath());
+                    System.out.flush();
                 }
             }
         }
@@ -197,8 +312,50 @@ public final class UploadStagingManager implements AutoCloseable {
             long idleMs) {
     }
 
+    public record FinishResult(FileEntryRecord record, boolean overwritten) {
+    }
+
     public boolean hasActiveUpload(String connId) {
         return connId != null && activeByConnId.containsKey(connId);
+    }
+
+    public boolean hasActiveUploadInGroup(long groupId) {
+        for (UploadSession session : activeByConnId.values()) {
+            if (session.groupId() == groupId) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public int abortGroupUserUploads(long groupId, long userId, String reasonCode, String message) {
+        int aborted = 0;
+        for (UploadSession session : activeByConnId.values()) {
+            if (session.groupId() == groupId && session.userId() == userId) {
+                if (activeByConnId.remove(session.connId(), session)) {
+                    if (reasonCode != null && !reasonCode.isBlank()) {
+                        emitTransferFailed(session.connId(), session.transferId(), reasonCode, message);
+                    }
+                    session.abortAndDelete();
+                    aborted++;
+                }
+            }
+        }
+        return aborted;
+    }
+
+    /**
+     * Temporary compile bridge for pre-Task-6 callers invoking the 6-arg overload.
+     */
+    @Deprecated
+    public UploadSession initUpload(
+            String connId,
+            long userId,
+            String username,
+            long groupId,
+            String rawPath,
+            long fileSize) throws FileMetadataStore.FileStoreException {
+        return initUpload(connId, userId, username, groupId, rawPath, fileSize, false);
     }
 
     public UploadSession initUpload(
@@ -207,24 +364,37 @@ public final class UploadStagingManager implements AutoCloseable {
             String username,
             long groupId,
             String rawPath,
-            long fileSize) throws FileMetadataStore.FileStoreException {
+            long fileSize,
+            boolean overwrite) throws FileMetadataStore.FileStoreException {
         if (fileSize < 0) {
             throw new FileMetadataStore.FileStoreException("BAD_REQUEST", "fileSize must be >= 0.");
+        }
+        if (fileSize > maxUploadBytes) {
+            throw new FileMetadataStore.FileStoreException(
+                    "FILE_TOO_LARGE",
+                    "fileSize " + fileSize + " exceeds maxUploadBytes (" + maxUploadBytes + ").");
         }
 
         FileMetadataStore.ResolvedPath resolved = fileMetadataStore.resolveSafePath(groupId, rawPath);
         if ("/".equals(resolved.virtualPath())) {
             throw new FileMetadataStore.FileStoreException("INVALID_PATH", "Upload path must include a file name.");
         }
+        validateVirtualPathSegments(resolved.virtualPath());
+
         Path destPath = resolved.diskPath();
         Path parentDir = destPath.getParent();
         if (parentDir == null || !Files.exists(parentDir)) {
             throw new FileMetadataStore.FileStoreException("NOT_FOUND", "Target parent directory does not exist.");
         }
         if (!Files.isDirectory(parentDir)) {
-            throw new FileMetadataStore.FileStoreException("BAD_REQUEST", "Target parent path is not a directory.");
+            throw new FileMetadataStore.FileStoreException("TYPE_MISMATCH", "Target parent path is not a directory.");
         }
-        if (Files.exists(destPath)) {
+        if (Files.isDirectory(destPath)) {
+            throw new FileMetadataStore.FileStoreException(
+                    "TYPE_MISMATCH",
+                    "Target path is a directory, not a file: " + resolved.virtualPath());
+        }
+        if (!overwrite && Files.exists(destPath)) {
             throw new FileMetadataStore.FileStoreException(
                     "ALREADY_EXISTS",
                     "Target path already exists (overwrite not allowed): " + resolved.virtualPath());
@@ -233,7 +403,7 @@ public final class UploadStagingManager implements AutoCloseable {
         if (activeByConnId.containsKey(connId)) {
             throw new FileMetadataStore.FileStoreException(
                     "TRANSFER_IN_PROGRESS",
-                    "Only one active upload transfer per connection is allowed in v1.");
+                    "Only one active upload transfer per connection is allowed.");
         }
 
         UUID transferId = UUID.randomUUID();
@@ -248,13 +418,14 @@ public final class UploadStagingManager implements AutoCloseable {
                     resolved.virtualPath(),
                     destPath,
                     stagingPath,
-                    fileSize);
+                    fileSize,
+                    overwrite);
             UploadSession existing = activeByConnId.putIfAbsent(connId, session);
             if (existing != null) {
                 session.abortAndDelete();
                 throw new FileMetadataStore.FileStoreException(
                         "TRANSFER_IN_PROGRESS",
-                        "Only one active upload transfer per connection is allowed in v1.");
+                        "Only one active upload transfer per connection is allowed.");
             }
             return session;
         } catch (IOException e) {
@@ -269,6 +440,9 @@ public final class UploadStagingManager implements AutoCloseable {
 
     public void ingestChunk(String connId, UUID transferId, long offset, byte[] data)
             throws FileMetadataStore.FileStoreException {
+        if (data == null) {
+            throw new FileMetadataStore.FileStoreException("BAD_REQUEST", "Chunk data must not be null.");
+        }
         UploadSession session = requireOwnedTransfer(connId, transferId);
         try {
             session.appendChunk(offset, data);
@@ -280,7 +454,7 @@ public final class UploadStagingManager implements AutoCloseable {
         }
     }
 
-    public FileEntryRecord finishUpload(String connId, UUID transferId, String rawClientSha256)
+    public FinishResult finishUpload(String connId, UUID transferId, String rawClientSha256)
             throws FileMetadataStore.FileStoreException {
         if (rawClientSha256 == null) {
             throw new FileMetadataStore.FileStoreException(
@@ -293,72 +467,110 @@ public final class UploadStagingManager implements AutoCloseable {
         }
 
         UploadSession session = requireOwnedTransfer(connId, transferId);
-        activeByConnId.remove(connId, session);
-
-        try {
-            long received = session.nextOffset();
-            if (received != session.declaredFileSize()) {
+        synchronized (session) {
+            if (session.isCommitted() || activeByConnId.get(connId) != session) {
                 throw new FileMetadataStore.FileStoreException(
-                        "SIZE_MISMATCH",
-                        "Expected " + session.declaredFileSize() + " bytes, received " + received + ".");
+                        "INVALID_TRANSFER",
+                        "No active upload transfer found for transferId=" + transferId);
             }
 
-            String actualSha256 = session.finalizeAndCloseStream();
-            if (!actualSha256.equals(clientSha256)) {
-                throw new FileMetadataStore.FileStoreException(
-                        "HASH_MISMATCH",
-                        "SHA-256 verification failed (expected " + clientSha256 + ", got " + actualSha256 + ").");
-            }
-
-            // Recheck group role, destination, and publish under exclusive group WriteLock
-            Optional<GroupLockManager.LockLease> writeLock = lockManager.tryWriteLock(session.groupId());
-            if (writeLock.isEmpty()) {
-                throw new FileMetadataStore.FileStoreException(
-                        "LOCK_CONFLICT",
-                        "Group is busy with another active operation during commit.");
-            }
-
-            try (GroupLockManager.LockLease ignored = writeLock.get()) {
-                Optional<GroupRole> role = groupStore.getRole(session.groupId(), session.userId());
-                if (role.isEmpty()) {
+            boolean keepSessionForRetry = false;
+            try {
+                long received = session.nextOffset();
+                if (received != session.declaredFileSize()) {
                     throw new FileMetadataStore.FileStoreException(
-                            "FORBIDDEN_NOT_MEMBER",
-                            "Membership revoked before upload commit.");
-                }
-                Path dest = session.destDiskPath();
-                if (Files.exists(dest)) {
-                    throw new FileMetadataStore.FileStoreException(
-                            "ALREADY_EXISTS",
-                            "Target path already exists: " + session.relativePath());
+                            "SIZE_MISMATCH",
+                            "Expected " + session.declaredFileSize() + " bytes, received " + received + ".");
                 }
 
-                moveAtomically(session.stagingPath(), dest);
-                FileEntryRecord record = new FileEntryRecord(
-                        session.groupId(),
-                        session.relativePath(),
-                        false,
-                        session.declaredFileSize(),
-                        actualSha256,
-                        session.username(),
-                        System.currentTimeMillis());
-                try {
-                    fileMetadataStore.putEntry(record);
-                } catch (IOException metaErr) {
-                    try {
-                        Files.deleteIfExists(dest);
-                    } catch (IOException ignoredDel) {
+                String actualSha256 = session.finalizeAndCloseStream();
+                if (!actualSha256.equals(clientSha256)) {
+                    throw new FileMetadataStore.FileStoreException(
+                            "HASH_MISMATCH",
+                            "SHA-256 verification failed (expected " + clientSha256 + ", got " + actualSha256 + ").");
+                }
+
+                Optional<PathLockManager.LockLease> writeLock =
+                        lockManager.tryWriteLock(session.groupId(), session.relativePath(), false);
+                if (writeLock.isEmpty()) {
+                    keepSessionForRetry = true;
+                    session.touchActivity();
+                    throw new FileMetadataStore.FileStoreException(
+                            "LOCK_CONFLICT",
+                            "Target path is busy with another active operation during commit.");
+                }
+
+                try (PathLockManager.LockLease ignored = writeLock.get()) {
+                    Optional<GroupRole> role = groupStore.getRole(session.groupId(), session.userId());
+                    if (role.isEmpty()) {
+                        throw new FileMetadataStore.FileStoreException(
+                                "FORBIDDEN_NOT_MEMBER",
+                                "Membership revoked before upload commit.");
                     }
-                    throw new FileMetadataStore.FileStoreException(
-                            "INTERNAL_ERROR",
-                            "Failed to persist uploaded file metadata: " + metaErr.getMessage());
+                    if (session.overwrite() && role.get() != GroupRole.ADMIN) {
+                        throw new FileMetadataStore.FileStoreException(
+                                "FORBIDDEN_NOT_ADMIN",
+                                "Overwrite requires Group Admin role.");
+                    }
+
+                    Path dest = session.destDiskPath();
+                    Path parentDir = dest.getParent();
+                    if (parentDir == null || !Files.exists(parentDir)) {
+                        throw new FileMetadataStore.FileStoreException(
+                                "NOT_FOUND", "Target parent directory does not exist.");
+                    }
+                    if (!Files.isDirectory(parentDir)) {
+                        throw new FileMetadataStore.FileStoreException(
+                                "TYPE_MISMATCH", "Target parent path is not a directory.");
+                    }
+                    if (Files.isDirectory(dest)) {
+                        throw new FileMetadataStore.FileStoreException(
+                                "TYPE_MISMATCH",
+                                "Target path is a directory, not a file: " + session.relativePath());
+                    }
+
+                    boolean targetExists = Files.exists(dest);
+                    if (!session.overwrite() && targetExists) {
+                        throw new FileMetadataStore.FileStoreException(
+                                "ALREADY_EXISTS",
+                                "Target path already exists: " + session.relativePath());
+                    }
+
+                    boolean overwritten = session.overwrite() && targetExists;
+                    moveAtomically(session.stagingPath(), dest, overwritten);
+                    FileEntryRecord record = new FileEntryRecord(
+                            session.groupId(),
+                            session.relativePath(),
+                            false,
+                            session.declaredFileSize(),
+                            actualSha256,
+                            session.username(),
+                            System.currentTimeMillis());
+                    try {
+                        fileMetadataStore.putEntry(record);
+                    } catch (IOException metaErr) {
+                        if (!overwritten) {
+                            try {
+                                Files.deleteIfExists(dest);
+                            } catch (IOException ignoredDel) {
+                            }
+                        }
+                        throw new FileMetadataStore.FileStoreException(
+                                "INTERNAL_ERROR",
+                                "Failed to persist uploaded file metadata: " + metaErr.getMessage());
+                    }
+                    session.markCommitted();
+                    return new FinishResult(record, overwritten);
                 }
-                return record;
+            } catch (IOException e) {
+                throw new FileMetadataStore.FileStoreException(
+                        "INTERNAL_ERROR", "Upload commit failed: " + e.getMessage());
+            } finally {
+                if (!keepSessionForRetry) {
+                    activeByConnId.remove(connId, session);
+                    session.abortAndDelete();
+                }
             }
-        } catch (IOException e) {
-            throw new FileMetadataStore.FileStoreException(
-                    "INTERNAL_ERROR", "Upload commit failed: " + e.getMessage());
-        } finally {
-            session.abortAndDelete();
         }
     }
 
@@ -392,11 +604,43 @@ public final class UploadStagingManager implements AutoCloseable {
         return session;
     }
 
-    private static void moveAtomically(Path src, Path dest) throws IOException {
+    private void emitTransferFailed(String connId, UUID transferId, String code, String message) {
+        ObjectNode payload = JsonCodec.newObject();
+        payload.put("transferId", transferId.toString());
+        payload.put("direction", "UPLOAD");
+        payload.put("code", code);
+        payload.put("message", message != null ? message : "Upload transfer failed.");
+        Envelope event = Envelope.event("TRANSFER_FAILED", payload);
         try {
-            Files.move(src, dest, StandardCopyOption.ATOMIC_MOVE);
-        } catch (AtomicMoveNotSupportedException e) {
-            Files.move(src, dest);
+            sessionEventEmitter.accept(connId, event);
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private static void validateVirtualPathSegments(String virtualPath)
+            throws FileMetadataStore.FileStoreException {
+        String[] segments = virtualPath.substring(1).split("/");
+        for (String seg : segments) {
+            if (seg.trim().isEmpty() || seg.length() > MAX_NAME_LEN) {
+                throw new FileMetadataStore.FileStoreException(
+                        "INVALID_PATH", "path segment must be 1-" + MAX_NAME_LEN + " characters.");
+            }
+        }
+    }
+
+    private static void moveAtomically(Path src, Path dest, boolean replaceExisting) throws IOException {
+        if (replaceExisting) {
+            try {
+                Files.move(src, dest, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(src, dest, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } else {
+            try {
+                Files.move(src, dest, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(src, dest);
+            }
         }
     }
 }

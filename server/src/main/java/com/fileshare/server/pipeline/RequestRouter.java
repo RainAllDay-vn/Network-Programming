@@ -616,7 +616,7 @@ public final class RequestRouter {
 
         try {
             FileEntryRecord committed =
-                    uploadStagingManager.finishUpload(session.connId(), transferId, sha256);
+                    uploadStagingManager.finishUpload(session.connId(), transferId, sha256).record();
 
             ObjectNode resp = JsonCodec.newObject();
             resp.put("groupId", committed.groupId());

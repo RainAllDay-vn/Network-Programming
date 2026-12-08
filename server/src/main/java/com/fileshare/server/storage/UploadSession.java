@@ -25,11 +25,14 @@ public final class UploadSession {
     private final Path destDiskPath;
     private final Path stagingPath;
     private final long declaredFileSize;
+    private final boolean overwrite;
     private final MessageDigest sha256;
 
     private OutputStream stagingOut;
     private long nextOffset;
     private boolean closed;
+    private boolean committed;
+    private String finalizedSha256;
     private volatile long lastActivityMillis;
 
     UploadSession(
@@ -41,7 +44,8 @@ public final class UploadSession {
             String relativePath,
             Path destDiskPath,
             Path stagingPath,
-            long declaredFileSize) throws IOException {
+            long declaredFileSize,
+            boolean overwrite) throws IOException {
         this.transferId = Objects.requireNonNull(transferId, "transferId");
         this.connId = Objects.requireNonNull(connId, "connId");
         this.userId = userId;
@@ -51,10 +55,12 @@ public final class UploadSession {
         this.destDiskPath = Objects.requireNonNull(destDiskPath, "destDiskPath");
         this.stagingPath = Objects.requireNonNull(stagingPath, "stagingPath");
         this.declaredFileSize = declaredFileSize;
+        this.overwrite = overwrite;
         this.sha256 = newSha256();
         this.stagingOut = new BufferedOutputStream(Files.newOutputStream(stagingPath));
         this.nextOffset = 0L;
         this.closed = false;
+        this.committed = false;
         this.lastActivityMillis = System.currentTimeMillis();
     }
 
@@ -94,12 +100,28 @@ public final class UploadSession {
         return declaredFileSize;
     }
 
+    public boolean overwrite() {
+        return overwrite;
+    }
+
     public synchronized long nextOffset() {
         return nextOffset;
     }
 
     public long lastActivityMillis() {
         return lastActivityMillis;
+    }
+
+    synchronized boolean isCommitted() {
+        return committed;
+    }
+
+    synchronized void markCommitted() {
+        this.committed = true;
+    }
+
+    void touchActivity() {
+        this.lastActivityMillis = System.currentTimeMillis();
     }
 
     synchronized void appendChunk(long offset, byte[] data)
@@ -112,7 +134,7 @@ public final class UploadSession {
                     "INVALID_OFFSET",
                     "Expected offset " + nextOffset + ", got " + offset + ".");
         }
-        if (nextOffset + data.length > declaredFileSize) {
+        if (data.length > declaredFileSize - nextOffset) {
             throw new FileMetadataStore.FileStoreException(
                     "SIZE_MISMATCH",
                     "Chunk exceeds declared fileSize (" + declaredFileSize + " bytes).");
@@ -123,14 +145,22 @@ public final class UploadSession {
         lastActivityMillis = System.currentTimeMillis();
     }
 
+    /**
+     * Flushes and closes the staging stream once and caches the resulting SHA-256 hex digest so
+     * subsequent {@code finishUpload} retries after {@code LOCK_CONFLICT} remain idempotent.
+     */
     synchronized String finalizeAndCloseStream() throws IOException {
+        if (finalizedSha256 != null) {
+            return finalizedSha256;
+        }
         if (!closed && stagingOut != null) {
             stagingOut.flush();
             stagingOut.close();
             stagingOut = null;
         }
         closed = true;
-        return HexFormat.of().formatHex(sha256.digest());
+        finalizedSha256 = HexFormat.of().formatHex(sha256.digest());
+        return finalizedSha256;
     }
 
     synchronized void abortAndDelete() {
