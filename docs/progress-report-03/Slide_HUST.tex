@@ -70,6 +70,11 @@ Tran Le Minh}
   \end{columns}%
 }
 
+% Screenshot of real terminals from a live run (screenshots/transfer-*.png).
+\newcommand{\terminalshot}[2]{%
+  \par\smallskip{\centering\includegraphics[width=\linewidth,height=#2,keepaspectratio]{screenshots/#1}\par}\smallskip
+}
+
 \begin{document}
 
 \husttitlepage
@@ -290,12 +295,9 @@ The server checks transfer ownership and the next byte offset. Accepted chunks h
 \end{frame}
 
 \begin{frame}{Upload evidence ties the three phases to one UUID}
-\small Bob runs \texttt{upload demo.txt /demo.txt} in the selected group.
-\demowalkthrough{02-upload.png}{Upload handshake, chunk, and commit}{%
-  The server allocates a transfer for the destination and size. It accepts chunks for that connection and publishes the file after FINISH passes size and SHA-256 checks.
-}{%
-  Match the UUID in the INIT reply, binary TX and RX, and FINISH request. Check the expected byte offset and the client's \texttt{UPLOAD OK}.
-}
+\small Bob runs \texttt{upload demo.txt /demo.txt}. Top: Bob's terminal. Bottom: the server's terminal.
+\terminalshot{transfer-upload.png}{5.2cm}
+\footnotesize The \texttt{transferId} from the INIT reply appears again in the \texttt{0x01} chunk (\texttt{offset=0}, \texttt{chunkLen=14}) and in FINISH. Both ends report the same SHA-256, and Alice receives \texttt{GROUP\_FILE\_ADDED}.
 \end{frame}
 
 \begin{frame}{The server stages an upload and publishes it in one step}
@@ -333,12 +335,9 @@ An offset outside the file range returns \texttt{INVALID\_OFFSET}. If the group 
 \end{frame}
 
 \begin{frame}{Download evidence shows the same bytes at both ends}
-\small Bob runs \texttt{download /demo.txt received.txt}.
-\demowalkthrough{03-download.png}{Download reply, matching binary frame, and saved file}{%
-  The server checks membership and the requested offset. It returns the total size and digest, then streams bytes from the confirmed offset.
-}{%
-  Match the UUID and offset in the server's binary TX and Bob's RX. The client compares the downloaded file's digest with the INIT reply and prints \texttt{DOWNLOAD VERIFIED OK}.
-}
+\small Bob runs \texttt{download /demo.txt received.txt}, then \texttt{shasum}. Top: Bob. Bottom: server.
+\terminalshot{transfer-download.png}{5.0cm}
+\footnotesize The server's \texttt{0x01} TX and Bob's RX carry the same UUID and \texttt{offset=0}. The digest in the INIT reply, the client's \texttt{DOWNLOAD VERIFIED OK}, and \texttt{shasum} of both files are identical.
 \end{frame}
 
 \begin{frame}{The client verifies a download before giving it its final name}
@@ -355,10 +354,16 @@ If the server answers \texttt{INVALID\_OFFSET}, or a resumed file fails the dige
 \end{block}
 \end{frame}
 
-\begin{frame}[fragile]{The group read lock keeps a file stable while it streams}
+\begin{frame}{Resume evidence: the second download starts where the first stopped}
+\small Bob stops a 160\,000-byte download with Ctrl-C, restarts the client, and repeats the command.
+\terminalshot{transfer-resume.png}{5.35cm}
+\footnotesize The \texttt{.part} holds 98\,304 bytes. The new request sends \texttt{"offset":98304}, the first chunk has \texttt{offset=98304}, and the client prints \texttt{resumedFrom=98304 chunks=2} with the full file's SHA-256.
+\end{frame}
+
+\begin{frame}{The group read lock keeps a file stable while it streams}
 \small
 \begin{columns}[T,onlytextwidth]
-\begin{column}{0.44\textwidth}
+\begin{column}{0.48\textwidth}
 \footnotesize
 \begin{block}{One read-write lock per group}
 \textbf{Shared:} \texttt{DIR\_LIST}, \texttt{FILE\_INFO}, and each download, from INIT until its last chunk is sent.\\[0.12cm]
@@ -369,23 +374,24 @@ If the server answers \texttt{INVALID\_OFFSET}, or a resumed file fails the dige
 \texttt{tryLock} either succeeds or returns \texttt{LOCK\_CONFLICT} at once, so no request waits and no deadlock can form. The lock is released after the stream, even if the socket fails.
 \end{block}
 \end{column}
-\begin{column}{0.53\textwidth}
+\begin{column}{0.48\textwidth}
 \footnotesize
-\begin{block}{Bob downloads 100\,KB while Alice deletes it}
-\scriptsize
-\begin{verbatim}
-52.619 TX bob    0x01 offset=0     chunkLen=32768
-52.620 TX alice  r30 FILE_DELETE ok=false
-                 code=LOCK_CONFLICT
-52.925 TX bob    0x01 offset=32768 chunkLen=32768
-53.229 TX bob    0x01 offset=65536 chunkLen=32768
-53.533 TX bob    0x01 offset=98304 chunkLen=1696
-53.539 TX alice  r31 FILE_DELETE ok=true
-\end{verbatim}
+\begin{block}{Reproduce it live}
+\begin{enumerate}
+  \item Start the server with \texttt{-{}-download-chunk-delay-ms 800}, so each 32\,KiB chunk waits 0.8\,s.
+  \item Bob runs \texttt{download /big.bin} on a 160\,KB file.
+  \item During the transfer, the server operator runs \texttt{locks} and Alice runs \texttt{fdelete /big.bin}.
+  \item After Bob's download finishes, Alice runs \texttt{fdelete /big.bin} again.
+\end{enumerate}
 \end{block}
-\scriptsize Server TX lines, shortened, from a local run on \texttt{dev} with \texttt{-{}-download-chunk-delay-ms 300}. Other members can download the same file in parallel.
+Other members can download the same file in parallel, since readers share the lock.
 \end{column}
 \end{columns}
+\end{frame}
+
+\begin{frame}{Lock evidence: Alice's delete is refused while Bob downloads}
+\terminalshot{transfer-lock.png}{5.75cm}
+\footnotesize \texttt{locks} shows \texttt{readers=1} while Bob's chunks stream. Alice's \texttt{r8} gets \texttt{LOCK\_CONFLICT}, and Bob's chunks continue to \texttt{offset=131072}. After the last chunk, Alice's \texttt{r9} succeeds and \texttt{locks} shows no lock held.
 \end{frame}
 
 \begin{frame}{What happens when a transfer stops halfway}
