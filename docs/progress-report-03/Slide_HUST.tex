@@ -100,6 +100,11 @@ Tran Le Minh}
   \end{columns}%
 }
 
+% Screenshot of real terminals from a live run (screenshots/transfer-*.png).
+\newcommand{\terminalshot}[2]{%
+  \par\smallskip{\centering\includegraphics[width=\linewidth,height=#2,keepaspectratio]{screenshots/#1}\par}\smallskip
+}
+
 \begin{document}
 
 \husttitlepage
@@ -186,6 +191,35 @@ A decoded request with an unknown command gets \texttt{UNKNOWN\_COMMAND}. A fram
 \end{verbatim}
 \end{block}
 Run \texttt{ping} and match \texttt{reqId} across client TX, server RX, server TX, and client RX.
+\end{frame}
+
+\begin{frame}{The decoder handles split and combined TCP writes}
+\small The Slice 0 runner exercises both cases on the same LTV reader.
+\begin{center}
+  % End the excerpt at the Test 3 result.
+  \includegraphics[width=\linewidth,trim=0 36.5bp 0 0,clip]{rehearsal/layer1-test2+3.png}
+\end{center}
+\begin{block}{Test 2. One frame across many writes}
+The runner sends the bytes one at a time. The server waits for a complete frame before processing the heartbeat. The excerpt shows the test result.
+\end{block}
+\begin{block}{Test 3. Two frames in one write}
+The server consumes one declared frame length at a time. The trace shows separate RX and TX pairs for \texttt{r-cat-1} and \texttt{r-cat-2} on \texttt{conn\#3}.
+\end{block}
+\end{frame}
+
+\begin{frame}{An oversized frame closes the affected connection}
+\small The receiver checks the LTV length before reading the payload.
+\begin{center}
+  % Show the complete Test 5 result line. The next line belongs to Test 6.
+  \includegraphics[width=\linewidth,trim=0 10.5bp 0 0,clip]{rehearsal/layer1-test5.png}
+\end{center}
+\begin{block}{Input}
+The runner declares a length of \texttt{1,048,577}, one byte above the maximum of \texttt{1,048,576}.
+\end{block}
+\begin{block}{Expected and observed result}
+The decoder rejects the length and the server closes the affected connection before command handling. The test checks that the connection closes.
+\end{block}
+\footnotesize Overall rehearsal result: \texttt{ALL 8 SLICE 0 TESTS PASSED}.
 \end{frame}
 
 \section{Accounts and group workspace}
@@ -442,12 +476,28 @@ The server checks transfer ownership and the next byte offset. Accepted chunks h
 \end{frame}
 
 \begin{frame}{Upload evidence ties the three phases to one UUID}
-\small Bob runs \texttt{upload demo.txt /demo.txt} in the selected group.
-\demowalkthrough{02-upload.png}{Upload handshake, chunk, and commit}{%
-  The server allocates a transfer for the destination and size. It accepts chunks for that connection and publishes the file after FINISH passes size and SHA-256 checks.
-}{%
-  Match the UUID in the INIT reply, binary TX and RX, and FINISH request. Check the expected byte offset and the client's \texttt{UPLOAD OK}.
-}
+\small Bob runs \texttt{upload demo.txt /demo.txt}. Top: Bob's terminal. Bottom: the server's terminal.
+\terminalshot{transfer-upload.png}{5.2cm}
+\footnotesize The \texttt{transferId} from the INIT reply appears again in the \texttt{0x01} chunk (\texttt{offset=0}, \texttt{chunkLen=14}) and in FINISH. Both ends report the same SHA-256, and Alice receives \texttt{GROUP\_FILE\_ADDED}.
+\end{frame}
+
+\begin{frame}{The server stages an upload and publishes it in one step}
+\small
+\begingroup\footnotesize\renewcommand{\arraystretch}{1.38}%
+\begin{tabularx}{\linewidth}{@{}p{3.15cm}Y@{}}
+\toprule
+\textbf{Phase} & \textbf{What the server does} \\
+\midrule
+\texttt{FILE\_UPLOAD\_INIT} & Checks the path, its parent folder, that the target is free, and one upload per connection. Opens \texttt{.tmp/.upload\_<transferId>.tmp}, outside every group folder. \\
+Type \texttt{0x01} chunks & Each offset must equal the bytes received so far, within \texttt{fileSize}. Appends the bytes and updates a running SHA-256. \\
+\texttt{FILE\_UPLOAD\_FINISH} & Checks the byte count, then compares its own digest with the client's. \\
+Commit & Under the group's exclusive lock, checks membership and the target again, moves the file into the group with one atomic rename, and records it in \texttt{entries.csv}. If recording fails, it deletes the moved file. \\
+\bottomrule
+\end{tabularx}\endgroup
+\medskip
+\begin{block}{Why stage first}
+Members never see a partial or unverified file. The exclusive lock covers only the commit, not the transfer. Any failure just deletes one staging file.
+\end{block}
 \end{frame}
 
 \begin{frame}{Download reply and resume schema}
@@ -466,24 +516,81 @@ An offset outside the file range returns \texttt{INVALID\_OFFSET}. If the group 
 \end{frame}
 
 \begin{frame}{Download evidence shows the same bytes at both ends}
-\small Bob runs \texttt{download /demo.txt received.txt}.
-\demowalkthrough{03-download.png}{Download reply, matching binary frame, and saved file}{%
-  The server checks membership and the requested offset. It returns the total size and digest, then streams bytes from the confirmed offset.
-}{%
-  Match the UUID and offset in the server's binary TX and Bob's RX. The client compares the downloaded file's digest with the INIT reply and prints \texttt{DOWNLOAD VERIFIED OK}.
-}
+\small Bob runs \texttt{download /demo.txt received.txt}, then \texttt{shasum}. Top: Bob. Bottom: server.
+\terminalshot{transfer-download.png}{5.0cm}
+\footnotesize The server's \texttt{0x01} TX and Bob's RX carry the same UUID and \texttt{offset=0}. The digest in the INIT reply, the client's \texttt{DOWNLOAD VERIFIED OK}, and \texttt{shasum} of both files are identical.
 \end{frame}
 
-\begin{frame}{How the server handles busy groups and interrupted transfers}
+\begin{frame}{The client verifies a download before giving it its final name}
 \small
-\begin{block}{Concurrent access}
-Downloads hold a shared lock for their group. A rename, delete, or upload commit needs an exclusive lock for that same group. If the lock is busy, the server replies with \texttt{LOCK\_CONFLICT}.
+\begin{enumerate}
+  \setlength{\itemsep}{0.14cm}
+  \item \textbf{Ready before asking.} The client opens a chunk queue before it sends \texttt{FILE\_DOWNLOAD\_INIT}, because chunks follow the reply immediately.
+  \item \textbf{One stream, in order.} It skips chunks with another UUID, rejects an offset other than the bytes already written, and stops after 15\,s without a chunk.
+  \item \textbf{Hash while writing.} Bytes go to \texttt{<name>.part} and into a running SHA-256. On resume, it hashes the existing \texttt{.part} first, so the digest covers the whole file.
+  \item \textbf{Save only when proven.} If the size and digest match the INIT reply, it renames \texttt{.part} to the final name in one atomic move.
+\end{enumerate}
+\begin{block}{Recovery from a stale \texttt{.part}}
+If the server answers \texttt{INVALID\_OFFSET}, or a resumed file fails the digest check, the client deletes the \texttt{.part} and downloads once more from offset 0.
 \end{block}
-\begin{block}{Interrupted upload}
-The server discards the staged file on disconnect or timeout. Failed size and digest checks also prevent publication. The client can start a fresh upload.
+\end{frame}
+
+\begin{frame}{Resume evidence: the second download starts where the first stopped}
+\small Bob stops a 160\,000-byte download with Ctrl-C, restarts the client, and repeats the command.
+\terminalshot{transfer-resume.png}{5.35cm}
+\footnotesize The \texttt{.part} holds 98\,304 bytes. The new request sends \texttt{"offset":98304}, the first chunk has \texttt{offset=98304}, and the client prints \texttt{resumedFrom=98304 chunks=2} with the full file's SHA-256.
+\end{frame}
+
+\begin{frame}{The group read lock keeps a file stable while it streams}
+\small
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.48\textwidth}
+\footnotesize
+\begin{block}{One read-write lock per group}
+\textbf{Shared:} \texttt{DIR\_LIST}, \texttt{FILE\_INFO}, and each download, from INIT until its last chunk is sent.\\[0.12cm]
+\textbf{Exclusive:} folder create, rename, delete, and upload commit.\\[0.12cm]
+\textbf{None:} upload INIT and chunks.
 \end{block}
-\begin{block}{Interrupted download}
-The client can request a new stream starting at the size of its local \texttt{.part} file. It verifies the full file before saving it under the final name.
+\begin{block}{No waiting}
+\texttt{tryLock} either succeeds or returns \texttt{LOCK\_CONFLICT} at once, so no request waits and no deadlock can form. The lock is released after the stream, even if the socket fails.
+\end{block}
+\end{column}
+\begin{column}{0.48\textwidth}
+\footnotesize
+\begin{block}{Reproduce it live}
+\begin{enumerate}
+  \item Start the server with \texttt{-{}-download-chunk-delay-ms 800}, so each 32\,KiB chunk waits 0.8\,s.
+  \item Bob runs \texttt{download /big.bin} on a 160\,KB file.
+  \item During the transfer, the server operator runs \texttt{locks} and Alice runs \texttt{fdelete /big.bin}.
+  \item After Bob's download finishes, Alice runs \texttt{fdelete /big.bin} again.
+\end{enumerate}
+\end{block}
+Other members can download the same file in parallel, since readers share the lock.
+\end{column}
+\end{columns}
+\end{frame}
+
+\begin{frame}{Lock evidence: Alice's delete is refused while Bob downloads}
+\terminalshot{transfer-lock.png}{5.75cm}
+\footnotesize \texttt{locks} shows \texttt{readers=1} while Bob's chunks stream. Alice's \texttt{r8} gets \texttt{LOCK\_CONFLICT}, and Bob's chunks continue to \texttt{offset=131072}. After the last chunk, Alice's \texttt{r9} succeeds and \texttt{locks} shows no lock held.
+\end{frame}
+
+\begin{frame}{What happens when a transfer stops halfway}
+\small
+\begingroup\footnotesize\renewcommand{\arraystretch}{1.2}%
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{2.9cm}YY@{}}
+\toprule
+\textbf{Interruption} & \textbf{Upload} & \textbf{Download} \\
+\midrule
+Client disconnects & Closing the session deletes the staging file. Uploads do not resume; the client uploads again. & Sending fails, streaming stops, and the read lock is released. The client keeps its \texttt{.part}. \\
+Client stops sending & A watchdog removes uploads idle for 30\,s. A later FINISH gets \texttt{INVALID\_TRANSFER}. & The client gives up after 15\,s without a chunk and can resume later. \\
+Wrong size or digest & FINISH fails. Nothing is published. & The client reports the mismatch. No final file appears. \\
+Server stops & On restart the server empties \texttt{.tmp/} and reconciles \texttt{entries.csv} with the group folders. & The client resumes from its \texttt{.part} once the server is back. \\
+\bottomrule
+\end{tabularx}\endgroup
+\medskip
+\begin{block}{Invariant}
+Group files, and downloads without \texttt{.part}, are always complete and verified.
 \end{block}
 \end{frame}
 
