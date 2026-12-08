@@ -532,7 +532,7 @@ The server checks transfer ownership and the next byte offset. Accepted chunks h
 \textbf{Phase} & \textbf{What the server does} \\
 \midrule
 \texttt{FILE\_UPLOAD\_INIT} & Checks the path, its parent folder, that the target is free, and one upload per connection. Opens \texttt{.tmp/.upload\_<transferId>.tmp}, outside every group folder. \\
-Type \texttt{0x01} chunks & Each offset must equal the bytes received so far, within \texttt{fileSize}. Appends the bytes and updates a running SHA-256. \\
+Type \texttt{0x01} chunks & Each offset must equal the bytes received so far, within \texttt{fileSize}. Appends the bytes to the staging file and adds them to one SHA-256 of the whole file. Chunks carry no hash. \\
 \texttt{FILE\_UPLOAD\_FINISH} & Checks the byte count, then compares its own digest with the client's. \\
 Commit & Under the group's exclusive lock, checks membership and the target again, moves the file into the group with one atomic rename, and records it in \texttt{entries.csv}. If recording fails, it deletes the moved file. \\
 \bottomrule
@@ -570,7 +570,7 @@ An offset outside the file range returns \texttt{INVALID\_OFFSET}. If the group 
   \setlength{\itemsep}{0.14cm}
   \item \textbf{Ready before asking.} The client opens a chunk queue before it sends \texttt{FILE\_DOWNLOAD\_INIT}, because chunks follow the reply immediately.
   \item \textbf{One stream, in order.} It skips chunks with another UUID, rejects an offset other than the bytes already written, and stops after 15\,s without a chunk.
-  \item \textbf{Hash while writing.} Bytes go to \texttt{<name>.part} and into a running SHA-256. On resume, it hashes the existing \texttt{.part} first, so the digest covers the whole file.
+  \item \textbf{Hash while writing.} Bytes go to \texttt{<name>.part} and into one SHA-256 of the whole file. On resume, it hashes the existing \texttt{.part} first, so the digest still covers the whole file.
   \item \textbf{Save only when proven.} If the size and digest match the INIT reply, it renames \texttt{.part} to the final name in one atomic move.
 \end{enumerate}
 \begin{block}{Recovery from a stale \texttt{.part}}
