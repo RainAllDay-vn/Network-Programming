@@ -1,0 +1,324 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[margin=2cm]{geometry}
+\usepackage[dvipsnames]{xcolor}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage[hidelinks]{hyperref}
+\usepackage{microtype}
+
+\definecolor{husblue}{HTML}{005A8C}
+\definecolor{huslight}{HTML}{EAF2F8}
+\definecolor{husdark}{HTML}{003B5C}
+
+\titleformat{\section}{\normalfont\large\bfseries\color{husblue}}{\thesection}{0.6em}{}
+\titleformat{\subsection}{\normalfont\normalsize\bfseries\color{husdark}}{\thesubsection}{0.6em}{}
+\titlespacing*{\section}{0pt}{2.2ex plus .4ex}{1.1ex}
+\titlespacing*{\subsection}{0pt}{1.6ex plus .3ex}{0.8ex}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\footnotesize\color{husblue}\textit{IT4062E -- Network Programming \,\textperiodcentered\, Group File Sharing System (Protocol v2)}}
+\fancyhead[R]{\footnotesize\color{husblue}December 2026}
+\fancyfoot[C]{\footnotesize\thepage}
+\renewcommand{\headrulewidth}{0.6pt}
+\renewcommand{\headrule}{\color{husblue}\hrule width\headwidth height\headrulewidth}
+
+\setlist[itemize]{nosep,leftmargin=1.3em,topsep=1.5pt}
+\setlist[itemize,1]{label=\textcolor{husblue}{\textbullet}}
+\setlist[enumerate]{nosep,leftmargin=1.5em,topsep=1.5pt}
+\emergencystretch=1.5em
+
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+
+\graphicspath{{../progress-report-03/rehearsal/}}
+
+\begin{document}
+
+%----------------------------- TITLE -----------------------------
+\begin{center}
+{\color{husblue}\rule{\linewidth}{1.6pt}}\\[6pt]
+{\LARGE\bfseries\color{husblue} Group File Sharing System}\\[3pt]
+{\large\bfseries Final Report -- Protocol v2 Design, Implementation \& Verification}\\[8pt]
+{\normalsize IT4062E -- Network Programming \quad\textperiodcentered\quad Hanoi University of Science and Technology}\\[3pt]
+{\normalsize\textbf{Cao Van Dong} \quad \textbf{Luong Ngoc Vu Long} \quad \textbf{Tran Le Minh}}\\[3pt]
+{\small December 2026}\\[4pt]
+{\color{husblue}\rule{\linewidth}{1.6pt}}
+\end{center}
+\vspace{-2ex}
+
+%============================= 1 =============================
+\section{Introduction \& Requirements}
+
+\textbf{Problem statement.} Study teams need a shared, permission-controlled file space in which members collaborate asynchronously over an untrusted LAN/Internet. A centralized server mediates all access so that authorization, concurrency, and durability are enforced in one place, and every mutation is observable by interested clients through push notifications.
+
+\textbf{Functional requirements} (per the project assignment):
+\begin{itemize}
+  \item Account registration and login for usage; per-user identity on every operation.
+  \item Users may create a sharing group or request to join one; \emph{the group creator is the group Admin}.
+  \item Each group owns a dedicated folder holding that group's shared files.
+  \item \emph{Any} member can upload files and create subfolders inside the group folder.
+  \item \emph{Only} the group Admin may delete files/subfolders, rename files and folders (v2 additionally restricts overwrite and adds move).
+  \item File upload and download are first-class, resumable, integrity-checked operations.
+\end{itemize}
+This maps to a four-level RBAC model: \emph{unauthenticated} $\to$ \emph{authenticated} $\to$ \emph{group member} $\to$ \emph{group Admin}, enforced server-side as gate~3 of the request pipeline (\S3.3). Protocol v2 extends the required core with search, join-request lifecycle, kick/ownership transfer/group deletion, entry move, atomic overwrite, password change, download abort, and offline event replay.
+
+\textbf{Why TCP client/server.} (i)~File transfer needs ordered, exactly-once byte delivery with congestion control --- rebuilding this over UDP would duplicate TCP; (ii)~RBAC, locking, and a single audit/event log require one trusted mediator, ruling out P2P; (iii)~long-lived connections allow the server to \emph{push} events and negotiate capabilities once per connection instead of per message. The stream-oriented nature of TCP motivated an explicit length-prefixed framing layer (\S3.1).
+
+%============================= 2 =============================
+\section{System Architecture}
+
+The system is a Maven multi-module project (\texttt{com.fileshare:file-sharing-system}) with two modules, \texttt{server/} and \texttt{client/}, built on \textbf{Java 21} and \textbf{Jackson 2.18.2} for JSON encoding, with JUnit~5.11.4 and Surefire 3.5.4 for the test tier. Both ends share a symmetric wire stack: \texttt{LtvCodec} (frame boundaries, bounds checking) and \texttt{JsonCodec} (envelope schema validation). Figure~\ref{fig:arch} shows the layering.
+
+\begin{figure}[ht]
+\centering
+\resizebox{0.985\linewidth}{!}{%
+\begin{tikzpicture}[
+  font=\scriptsize,
+  box/.style={draw=husblue, semithick, rounded corners=1.5pt, fill=husblue!7, minimum height=5.8mm, align=center, inner sep=2.5pt},
+  comp/.style={box, fill=gray!10, draw=gray!65},
+  arr/.style={-{Stealth[length=2.2mm]}, semithick, gray!75},
+  fl/.style={font=\tiny\itshape, text=husdark},
+  node distance=2.4mm and 5mm
+]
+% client column
+\node[comp, minimum width=50mm] (tui) {\textbf{ClientTui} (interactive menu loop)};
+\node[comp, below=of tui, minimum width=50mm] (conn) {\textbf{ServerConnection} \,/\, \textbf{TransferManager}};
+\node[comp, below=of conn, minimum width=50mm] (codec) {\textbf{LtvCodec} \,/\, \textbf{JsonCodec}};
+% server column
+\node[comp, minimum width=62mm, anchor=west] (tcp) at ($(codec.east)+(38mm,0)$) {\textbf{TcpServer} (accept loop) \,/\, \textbf{ClientSession} (FSM)};
+\node[box, below=of tcp, minimum width=62mm] (router) {\textbf{RequestRouter} -- 4-gate guard pipeline};
+\node[box, below=of router, minimum width=62mm] (locks) {\textbf{PathLockManager} (hierarchical path leases)};
+\node[comp, below=of locks, minimum width=62mm] (stores) {\textbf{Stores}: UserStore, GroupStore, FileMetadataStore, EventStore,\\ UploadStagingManager, DownloadStreamer (6 CSV files)};
+% arrows
+\draw[arr] (tui) -- (conn);
+\draw[arr] (conn) -- (codec);
+\draw[arr, <->] (codec.east) -- node[fl, above, pos=0.5]{TCP socket, LTV frames} node[fl, below, pos=0.5]{REQ / RESP / EVENT / 0x01} (tcp.west);
+\draw[arr] (tcp) -- (router);
+\draw[arr] (router) -- node[fl, right]{tryRead/WriteLock} (locks);
+\draw[arr] (locks) -- node[fl, right]{commit} (stores);
+\draw[arr, dashed, gray] (router.north east) to[out=30,in=-35] node[fl, above right=-2pt]{push EVENTs} (tcp.east);
+\end{tikzpicture}%
+}
+\caption{Component layering. Client: TUI $\to$ connection/transfer $\to$ codecs. Server: session $\to$ 4-gate router $\to$ path locks $\to$ storage.}
+\label{fig:arch}
+\end{figure}
+
+\textbf{Client.} \texttt{ClientTui} renders menus and formats command output; \texttt{ServerConnection} owns the single TCP socket (one reader thread; all writes serialized on a send lock, so chunks, replies, and events interleave safely at frame boundaries) and performs \texttt{HELLO} automatically inside \texttt{connect()}; \texttt{TransferManager} chunked-streams uploads/downloads and implements \texttt{.part} resume (\S4). \texttt{ClientState} caches group/workspace views and tracks \texttt{lastEventId} for replay.
+
+\textbf{Server.} \texttt{TcpServer} accepts and hands each socket to a \texttt{ClientSession}, which holds the connection FSM state and any active download. \texttt{RequestRouter} applies the four guard gates and dispatches to storage components; \texttt{PathLockManager} serializes conflicting operations (\S4.1). Persistent state lives in six RFC-4180 CSV stores (\texttt{users.csv}, \texttt{groups.csv}, \texttt{memberships.csv}, \texttt{join\_requests.csv}, \texttt{entries.csv}, \texttt{events.csv}), each rewritten atomically and reconciled at startup.
+
+%============================= 3 =============================
+\section{Application Protocol v2 Design}
+
+\subsection{Framing: hybrid LTV + binary subheader}
+Every message on the wire is one LTV frame with a fixed \textbf{5-byte big-endian header}:
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}L{3.1cm} L{1.9cm} Y@{}}
+\toprule
+\textbf{Field} & \textbf{Size} & \textbf{Meaning} \\
+\midrule
+\texttt{Length} $N$ & 4\,B BE & Total frame length incl.\ header, $1 \le N \le 1{,}048{,}576$ (1\,MiB) \\
+\texttt{Type} & 1\,B & \texttt{0x00} JSON envelope \,| \texttt{0x01} binary chunk (any other value $\to$ immediate close) \\
+\texttt{Payload} & $N-1$\,B & See below \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{itemize}
+  \item \textbf{Type \texttt{0x00} (control plane):} a UTF-8 JSON envelope (request, response, or event) --- human-readable, easily diffed, validated by \texttt{JsonCodec}.
+  \item \textbf{Type \texttt{0x01} (data plane):} raw bytes with a \textbf{24-byte binary subheader}:
+\end{itemize}
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{@{}L{3.1cm} L{1.9cm} Y@{}}
+\toprule
+\textbf{Field} & \textbf{Size} & \textbf{Meaning} \\
+\midrule
+\texttt{transferId} & 16\,B & UUIDv4 of the owning transfer \\
+\texttt{offset} & 8\,B BE & Byte offset in the file; upload chunks must be sequential \\
+\texttt{data} & $N-25$\,B & Raw file bytes; chunk length $= N-25 \in [1, 32{,}768]$, so $N \le 32{,}793$; minimum frame $N=26$ \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\textbf{Rationale.} (1)~Encoding file chunks as JSON strings would inflate payloads by $\approx$\,33\% (Base64) and pay JSON parse cost per chunk; the hybrid keeps the control plane inspectable while the data plane stays raw and zero-copy-friendly. (2)~v1 repeated a 4-byte \texttt{ChunkLen} inside \texttt{0x01}, redundant with the outer LTV length: $chunkLen = N-25$ is derivable, so v2 removes it --- every field has exactly one role (\S3.5). (3)~Framing is deliberately independent of JSON parsing, so a malformed length or unknown type fails fast at the \texttt{LtvCodec} boundary by closing the socket, never corrupting the JSON stream.
+
+\subsection{Connection lifecycle \& handshake}
+Connections follow a strict finite-state machine:
+
+\begin{center}\small
+\texttt{DISCONNECTED} $\to$ \textbf{\texttt{CONNECTED}} $\to$ \textbf{\texttt{NEGOTIATED}} $\to$ \textbf{\texttt{AUTHENTICATED}}
+\end{center}
+Only \texttt{HELLO} and \texttt{HEARTBEAT\_PING} are legal in \texttt{CONNECTED}; \texttt{AUTH\_REGISTER}/\texttt{AUTH\_LOGIN} require \texttt{NEGOTIATED}; all user/group/file commands require \texttt{AUTHENTICATED}; \texttt{AUTH\_LOGOUT} returns to \texttt{NEGOTIATED}. \texttt{HELLO} negotiates the protocol version and server limits exactly once:
+
+\begin{center}\small
+\begin{tabular}{@{}l@{}}
+\toprule
+\texttt{\{"kind":"REQUEST","reqId":"r1","cmd":"HELLO","payload":\{"protocolVersion":2\}}\,\texttt{\}} \\
+\texttt{\{"kind":"RESPONSE","reqId":"r1","payload":\{"protocolVersion":2,"maxFrameBytes":1048576,}\\
+\texttt{\phantom{"\{"kind:"RESPONSE,"}"maxChunkBytes":32768,"maxUploadBytes":104857600\}\}} \\
+\bottomrule
+\end{tabular}
+\end{center}
+A client requesting any $\mathit{protocolVersion} \ne 2$ gets \texttt{UNSUPPORTED\_VERSION}; any protected command before \texttt{HELLO} gets \texttt{HANDSHAKE\_REQUIRED}. \texttt{HEARTBEAT\_PING} $\to$ \texttt{pong:true} + \texttt{serverTime} works in all three states, keeping NAT translations and idle sessions alive without touching the FSM. Envelopes are minimal: a \texttt{RESPONSE} carries \texttt{reqId} plus \emph{exactly one} of \texttt{payload}/\texttt{error}; \texttt{EVENT}s carry \texttt{event}, an optional monotone \texttt{eventId} ($\ge 1$ on persisted events), and \texttt{payload}.
+
+\subsection{Message processing: 4-gate guard pipeline}
+Every \texttt{REQUEST} traverses \texttt{RequestRouter} in a fixed order --- authorization is \emph{always} checked before argument validation or locking:
+
+\begin{center}\small
+\begin{tikzpicture}[
+  font=\scriptsize, node distance=1.6mm,
+  g/.style={draw=husblue, semithick, rounded corners=1.5pt, fill=husblue!8, minimum height=6.5mm, inner sep=3pt, align=center},
+  a/.style={-{Stealth[length=1.8mm]}, semithick, gray!75}
+]
+\node[g] (g0) {\textbf{0. Envelope}\\ known \texttt{cmd}};
+\node[g, right=of g0] (g1) {\textbf{1. Handshake}\\ FSM state};
+\node[g, right=of g1] (g2) {\textbf{2. Auth}\\ logged in};
+\node[g, right=of g2] (g3) {\textbf{3. RBAC}\\ member / admin};
+\node[g, right=of g3] (g4) {\textbf{4. Validation}\\ path, offset,\ldots};
+\node[g, right=of g4, fill=huslight] (g5) {\textbf{5. PathLock}\\ execute};
+\draw[a] (g0) -- (g1); \draw[a] (g1) -- (g2); \draw[a] (g2) -- (g3); \draw[a] (g3) -- (g4); \draw[a] (g4) -- (g5);
+\end{tikzpicture}
+\end{center}
+Gate~1 (\texttt{RbacGuard.authorize}) rejects commands sent in the wrong connection state; gate~2 rejects unauthenticated callers (\texttt{UNAUTHENTICATED}, \texttt{ALREADY\_AUTHENTICATED}); gate~3 resolves \texttt{groupId} (or \texttt{joinRequestId}) and verifies group existence and role \emph{before} any path parsing (returning \texttt{NOT\_FOUND}, \texttt{FORBIDDEN\_NOT\_MEMBER}, or \texttt{FORBIDDEN\_NOT\_ADMIN}); gate~4 validates payload fields (\texttt{BAD\_REQUEST}, \texttt{INVALID\_PATH}, \texttt{INVALID\_OFFSET}, \texttt{FILE\_TOO\_LARGE}); finally the router acquires the path lock and executes, releasing a \texttt{LOCK\_CONFLICT} if the lease is busy. Binary \texttt{0x01} chunks bypass the JSON envelope path but obey the same session/auth gates, and any chunk error surfaces as \texttt{EVENT: TRANSFER\_FAILED} to that connection --- never as a synthetic \texttt{reqId="n/a"} response the client would silently drop.
+
+\subsection{Commands, events, and errors}
+The full catalog is \textbf{32 commands} in four groups, \textbf{16 push events}, and a closed \textbf{31-code} error catalog used identically by every layer.
+
+\begin{center}\footnotesize
+\begin{tabularx}{\linewidth}{@{}L{2.35cm} Y L{3.3cm}@{}}
+\toprule
+\textbf{Group} & \textbf{Commands} & \textbf{Gate highlights} \\
+\midrule
+System \& auth (7) & \texttt{HELLO}, \texttt{HEARTBEAT\_PING}, \texttt{AUTH\_REGISTER}, \texttt{AUTH\_LOGIN}, \texttt{AUTH\_LOGOUT}, \texttt{AUTH\_CHANGE\_PASSWORD}, \texttt{EVENT\_SYNC} & FSM state per command; \texttt{EVENT\_SYNC} paginates by cursor (\texttt{afterEventId}, limit $\le 500$) \\
+\addlinespace[2pt]
+Groups \& membership (13) & \texttt{GROUP\_CREATE}, \texttt{GROUP\_UPDATE}, \texttt{GROUP\_DELETE}, \texttt{GROUP\_LIST}, \texttt{GROUP\_MEMBERS}, \texttt{GROUP\_JOIN\_REQ}, \texttt{GROUP\_JOIN\_MINE}, \texttt{GROUP\_JOIN\_CANCEL}, \texttt{GROUP\_JOIN\_LIST}, \texttt{GROUP\_JOIN\_REVIEW}, \texttt{GROUP\_LEAVE}, \texttt{GROUP\_KICK}, \texttt{GROUP\_TRANSFER\_ADMIN} & update, delete, list, review, kick, transfer (Admin-only); join and cancel (owner-only); Admin cannot leave own group \\
+\addlinespace[2pt]
+Workspace \& entries (7) & \texttt{DIR\_LIST}, \texttt{DIR\_CREATE}, \texttt{ENTRY\_INFO}, \texttt{FILE\_SEARCH}, \texttt{ENTRY\_RENAME}, \texttt{ENTRY\_MOVE}, \texttt{ENTRY\_DELETE} & member reads/creates; rename, move, delete Admin-only; unified entry model (\texttt{isDir}, optional \texttt{expectedType}, \texttt{recursive}) \\
+\addlinespace[2pt]
+File transfer (5 $+$ \texttt{0x01}) & \texttt{FILE\_UPLOAD\_INIT/FINISH/ABORT}, \texttt{FILE\_DOWNLOAD\_INIT/ABORT}, binary chunks & member; \texttt{overwrite} is Admin-only; one active transfer per connection \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\textbf{Push events.} The 16 events partition into three families:
+
+\begin{center}\footnotesize
+\begin{tabularx}{\linewidth}{@{}L{2.6cm} Y@{}}
+\toprule
+\textbf{Family} & \textbf{Events} \\
+\midrule
+Membership lifecycle (8) & \texttt{JOIN\_REQUESTED}, \texttt{JOIN\_CANCELLED}, \texttt{JOIN\_ACCEPTED}, \texttt{JOIN\_REJECTED}, \texttt{GROUP\_MEMBER\_JOINED}, \texttt{GROUP\_MEMBER\_LEFT}, \texttt{GROUP\_MEMBER\_REMOVED}, \texttt{GROUP\_ADMIN\_TRANSFERRED} \\
+\addlinespace[2pt]
+Group \& workspace (7) & \texttt{GROUP\_UPDATED}, \texttt{GROUP\_DELETED}, \texttt{GROUP\_DIR\_CREATED}, \texttt{GROUP\_FILE\_ADDED}, \texttt{GROUP\_ENTRY\_RENAMED}, \texttt{GROUP\_ENTRY\_MOVED}, \texttt{GROUP\_ENTRY\_DELETED} \\
+\addlinespace[2pt]
+Transfer (1) & \texttt{TRANSFER\_FAILED} --- ephemeral: delivered only to the transfer's own connection, never stored \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The 15 persisted events are stored \emph{per recipient} in \texttt{events.csv} with a monotone \texttt{eventId}, so reconnecting clients replay exactly what they missed via \texttt{EVENT\_SYNC} (cursor pagination: default limit 100, max 500, \texttt{hasMore}/\texttt{latestEventId}); \texttt{TRANSFER\_FAILED} carries \texttt{direction}, \texttt{code}, and \texttt{message} so transfers fail fast with the server's precise reason.
+
+\textbf{Error catalog} (31 codes, 5 categories --- identical strings from router, storage, and watchdog):
+\begin{center}\footnotesize
+\begin{tabularx}{\linewidth}{@{}L{2.6cm} Y@{}}
+\toprule
+\textbf{Category} & \textbf{Codes} \\
+\midrule
+Protocol (4) & \texttt{BAD\_REQUEST}, \texttt{UNKNOWN\_COMMAND}, \texttt{HANDSHAKE\_REQUIRED}, \texttt{UNSUPPORTED\_VERSION} \\
+Auth (4) & \texttt{UNAUTHENTICATED}, \texttt{ALREADY\_AUTHENTICATED}, \texttt{INVALID\_CREDENTIALS}, \texttt{USERNAME\_TAKEN} \\
+RBAC / group (9) & \texttt{NOT\_FOUND}, \texttt{FORBIDDEN\_NOT\_MEMBER}, \texttt{FORBIDDEN\_NOT\_ADMIN}, \texttt{FORBIDDEN\_NOT\_OWNER}, \texttt{ALREADY\_MEMBER}, \texttt{JOIN\_REQUEST\_EXISTS}, \texttt{JOIN\_REQUEST\_ALREADY\_REVIEWED}, \texttt{ADMIN\_CANNOT\_LEAVE}, \texttt{CANNOT\_KICK\_ADMIN} \\
+Files / paths (5) & \texttt{INVALID\_PATH}, \texttt{ALREADY\_EXISTS}, \texttt{DIR\_NOT\_EMPTY}, \texttt{TYPE\_MISMATCH}, \texttt{FILE\_TOO\_LARGE} \\
+Transfer / lock (9) & \texttt{TRANSFER\_IN\_PROGRESS}, \texttt{INVALID\_TRANSFER}, \texttt{INVALID\_OFFSET}, \texttt{SIZE\_MISMATCH}, \texttt{HASH\_MISMATCH}, \texttt{LOCK\_CONFLICT}, \texttt{TRANSFER\_TIMEOUT}, \texttt{TRANSFER\_ABORTED}, \texttt{INTERNAL\_ERROR} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{v1 \texorpdfstring{$\to$}{->} v2 evolution \& rationale}
+A review of v1 found (a) missing workflows, (b) flawed/inconsistent behavior, and (c) redundant protocol elements. v2 is a clean break (\texttt{HELLO} version negotiation makes compatibility explicit). Every field and command now has exactly one role:
+
+\begin{center}\footnotesize
+\begin{tabularx}{\linewidth}{@{}L{4.6cm} Y@{}}
+\toprule
+\textbf{v1 issue} & \textbf{v2 resolution \& why} \\
+\midrule
+\texttt{0x01} repeats \texttt{ChunkLen} & Removed; derivable as $N-25$ from the outer header. One length, one authority; 4 fewer bytes per chunk. \\
+\texttt{RESPONSE} repeats \texttt{v}, \texttt{cmd}, \texttt{ok} & Dropped: \texttt{reqId} correlates, and \texttt{payload}/\texttt{error} XOR encodes success; \texttt{JsonCodec.validate} rejects any other shape. Version is negotiated once in \texttt{HELLO}, not per frame. \\
+Inconsistent names (\texttt{path} / \texttt{filePath} / \texttt{dirPath} / \texttt{parentPath}, \texttt{name} / \texttt{groupName}, \texttt{modified} / \texttt{timestamp}) & Standardized: \texttt{path} / \texttt{destPath}, \texttt{groupId}, \texttt{sha256}, \texttt{modifiedAt} (epoch\,ms); join review uses \texttt{decision} only. One concept, one field name. \\
+\texttt{BAD\_REQUEST} reused for domain errors; some handlers validated args before RBAC & Closed 31-code catalog (\S3.4) and fixed gate order: identity/role checks precede any path or offset parsing, so unauthorized callers learn nothing about namespaced state. \\
+\texttt{FILE\_RENAME}/\texttt{DIR\_RENAME}, \texttt{FILE\_DELETE}/\texttt{DIR\_DELETE} duplicated & Merged into \texttt{ENTRY\_RENAME}/\texttt{ENTRY\_DELETE} (plus new \texttt{ENTRY\_MOVE}) with optional \texttt{expectedType}/\texttt{recursive}; dead \texttt{nextOffset:0} in \texttt{FILE\_UPLOAD\_INIT} removed; test-only \texttt{unknown} TUI command removed. \\
+\texttt{finishUpload} deleted the whole \texttt{.tmp} on \texttt{LOCK\_CONFLICT} & Session is kept active (digest already verified, activity refreshed) and \texttt{LOCK\_CONFLICT} is returned so the client retries \texttt{FINISH} --- a transient lock must never destroy a fully uploaded file. \\
+Group-wide lock: one slow download blocks unrelated folders & \texttt{PathLockManager} locks per canonical path with ancestor/subtree conflict rules (\S4.1); \texttt{FILE\_SEARCH} reads a snapshot lock-free. \\
+Synchronous download streaming blocked the server reader; chunk errors returned \texttt{reqId="n/a"} responses the client silently dropped & Downloads stream asynchronously on an executor; \texttt{FILE\_DOWNLOAD\_ABORT} cancels mid-stream; all transfer failures arrive as \texttt{EVENT: TRANSFER\_FAILED} --- no silent drops by design (stated anti-goal). \\
+Missing workflows & Added 11 commands: \texttt{FILE\_SEARCH}, \texttt{GROUP\_JOIN\_MINE/CANCEL}, \texttt{GROUP\_KICK}, \texttt{GROUP\_TRANSFER\_ADMIN}, \texttt{GROUP\_UPDATE/DELETE}, \texttt{ENTRY\_MOVE}, \texttt{AUTH\_CHANGE\_PASSWORD}, \texttt{FILE\_DOWNLOAD\_ABORT}, \texttt{EVENT\_SYNC} (plus Admin \texttt{overwrite}); watchdog timeouts surface as \texttt{TRANSFER\_TIMEOUT}. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+%============================= 4 =============================
+\section{Concurrency, Reliability \& Security}
+
+\subsection{Hierarchical path locking}
+\texttt{PathLockManager} replaces v1's single group-wide \texttt{ReentrantReadWriteLock} with non-blocking read/write leases keyed by \texttt{(groupId, canonicalPath)} under one internal mutex: a \emph{read} on $p$ succeeds unless a write lock exists on $p$, an ancestor of $p$, or (for directory reads) a descendant; a \emph{write} on $p$ conflicts with any lock on $p$ or on ancestors; \texttt{ENTRY\_RENAME}/\texttt{ENTRY\_DELETE} additionally declare \emph{subtree} scope so deleting \texttt{/reports} while \texttt{/reports/q1.pdf} is downloading returns \texttt{LOCK\_CONFLICT}. \texttt{ENTRY\_MOVE} takes both subtree locks atomically in one critical section (all-or-nothing, zero deadlock). Concurrent downloads of different files in one group never conflict --- the v1 defect is gone. \texttt{GROUP\_KICK} and \texttt{AUTH\_LOGOUT} abort the affected user's uploads and downloads immediately, releasing leases.
+
+\subsection{Transfer reliability}
+\textbf{Uploads} stage into \texttt{<storageRoot>/.tmp/} as \texttt{.upload\_<uuid>.tmp} while a rolling SHA-256 accumulates; \texttt{FILE\_UPLOAD\_FINISH} verifies \texttt{SIZE\_MISMATCH}/\texttt{HASH\_MISMATCH} (staging deleted) and only then takes the write lock and commits via \texttt{Files.move(..., ATOMIC\_MOVE)} (+\texttt{REPLACE\_EXISTING} for Admin \texttt{overwrite}). A watchdog reaps idle transfers (\texttt{TRANSFER\_TIMEOUT}) and pushes \texttt{EVENT: TRANSFER\_FAILED} before deleting the \texttt{.tmp}; orphaned staging files are swept at startup. \textbf{Downloads} stream asynchronously; the client writes to \texttt{<file>.part} and on reconnect resumes from the verified partial length, then hashes the completed file end-to-end. Mid-stream I/O errors emit \texttt{TRANSFER\_FAILED(INTERNAL\_ERROR)} instead of tearing down the connection.
+
+\subsection{Persistence \& security}
+Each of the six CSV stores is rewritten to a temporary file and atomically renamed (RFC-4180 quoting via \texttt{CsvCodec}), and invariants (IDs, admin existence, event cursor) are reconciled at startup, so crashes never leave half-written catalogs. Passwords are stored as \textbf{salted SHA-256} hashes with a fresh 16-byte random salt per user and constant-time verification (\texttt{PasswordHasher}); plaintext never persists or logs. Every path argument passes a traversal guard --- \texttt{..}, backslashes, NUL, invalid segments, root misuse, and moves into its own descendant all yield \texttt{INVALID\_PATH} --- confining operations to the group's virtual namespace. RBAC gates (\S3.3) and per-connection session state bound what any principal can reach.
+
+%============================= 5 =============================
+\section{Testing \& Verification}
+
+Verification follows a three-tier pyramid, all numbers below from the final run on this codebase:
+
+\begin{center}\footnotesize
+\begin{tabularx}{\linewidth}{@{}L{1.1cm} L{4.6cm} L{3.6cm} Y@{}}
+\toprule
+\textbf{Tier} & \textbf{Scope} & \textbf{Command} & \textbf{Verified result} \\
+\midrule
+1 & Unit/integration (in-process) JUnit~5 & \texttt{mvn -o test} & \textbf{108 tests} (71 server + 37 client), 0 failures, 0 errors --- \texttt{BUILD SUCCESS} \\
+2 & Black-box raw-socket protocol tests (Python, real TCP) & \texttt{pytest tests/protocol} & \textbf{76 passed} \\
+3 & End-to-end TUI workflows (spawns real server + client) & \texttt{pytest tests/e2e} & \textbf{5 passed}, 2 failed (format drift, below) \\
+\midrule
+\multicolumn{3}{@{}l}{\texttt{pytest tests} combined} & \textbf{81 passed, 2 failed} of 83 collected \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The two Tier-3 failures are \emph{stdout-format drift} in \texttt{tests/e2e/test\_e2e\_files\_and\_resume.py}: the assertions expect the old text \texttt{[RESUME] Found partial file (40000 bytes)} while the client now prints \texttt{[RESUME] Found partial file (40000), resuming download...}. The underlying behavior both assertions protect --- \texttt{.part} offset resume and full-file SHA-256 verification after download --- succeeds in the same runs. Updating the two string assertions is pending cleanup.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=0.97\linewidth]{02-upload.png}\\[3pt]
+\includegraphics[width=0.97\linewidth]{04-membership.png}
+\caption{Rehearsal run (two panels): top --- 14-byte chunked upload (\texttt{FILE\_UPLOAD\_INIT}, binary \texttt{0x01} frame, \texttt{FILE\_UPLOAD\_FINISH} SHA-256 commit); bottom --- join review response to Alice (\texttt{GROUP\_JOIN\_REVIEW}) and pushed \texttt{JOIN\_ACCEPTED} event to Bob.}
+\label{fig:rehearsal}
+\end{figure}
+
+%============================= 6 =============================
+\section{Limitations \& Future Work}
+\begin{itemize}
+  \item \textbf{Plain TCP, no TLS:} credentials and file bytes are not encrypted on the wire; the design deliberately keeps framing transport-agnostic, so a TLS wrapper is a drop-in transport change.
+  \item \textbf{Single active transfer per connection} and \textbf{no upload resume across reconnects}: a disconnect aborts the upload and cleans its \texttt{.tmp}; only downloads support \texttt{.part} resume. A resumable-upload token is a natural v3 extension.
+  \item \textbf{TUI-only client:} no graphical interface; commands map 1:1 onto protocol operations, so a GUI would sit on the same \texttt{ServerConnection}/\texttt{TransferManager} stack.
+  \item \textbf{CSV persistence:} adequate at course scale (atomic rewrite + startup reconciliation), but a real deployment would move stores to an embedded database.
+\end{itemize}
+
+\vspace{1ex}
+\noindent\textbf{Summary.} Protocol v2 delivers the required group-sharing feature set over TCP with a redundant-free wire format, a strict 4-gate guard pipeline, hierarchical locking, atomic staging, and per-recipient event replay --- verified by 108 JUnit tests and 81 passing black-box/E2E checks.
+
+\end{document}
