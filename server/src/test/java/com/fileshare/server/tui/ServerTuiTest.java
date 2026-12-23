@@ -90,9 +90,12 @@ class ServerTuiTest {
         assertTrue(port > 0);
         assertTrue(server.isRunning());
 
+        new com.fileshare.server.storage.AuditLogger(tempDir)
+                .record(42L, "seeduser", "SEED_ACTION", "seed-target", 7L, "OK", "", "");
+
         CountDownLatch stopLatch = new CountDownLatch(1);
         BufferedReader reader = new BufferedReader(
-                new StringReader("help\nsessions\nlocks\ntransfers\nunknown\nquit\n"));
+                new StringReader("help\nsessions\nlocks\ntransfers\nlogs\nunknown\nquit\n"));
         ServerTui tui = new ServerTui(
                 server, tempDir, lockManager, uploadStagingManager, reader, stopLatch);
 
@@ -115,8 +118,36 @@ class ServerTuiTest {
         assertTrue(output.contains("Active Sessions (0)"));
         assertTrue(output.contains("Active Path Locks (0)"));
         assertTrue(output.contains("Active Staged Uploads (0)"));
+        assertTrue(output.contains("Audit Log"), "'logs' must print the audit table header");
+        assertTrue(output.contains("SEED_ACTION"), "Seeded action must appear in the audit table");
+        assertTrue(output.contains("seeduser"), "Seeded actor must appear in the audit table");
+        assertTrue(output.contains("logs (audit)"), "'help' must list the logs command");
+        assertTrue(output.contains("Show last n activity log entries"));
         assertTrue(output.contains("[SERVER TUI] Unknown command 'unknown'."));
         assertTrue(output.contains("[SERVER TUI] Shutting down server..."));
+    }
+
+    @Test
+    void logsCommandRejectsNonPositiveCountsAndEmptyLogPrintsMessage() throws Exception {
+        CountDownLatch stopLatch = new CountDownLatch(1);
+        BufferedReader reader = new BufferedReader(
+                new StringReader("logs 0\nlogs -5\nlogs notanumber\naudit\nquit\n"));
+        ServerTui tui = new ServerTui(
+                server, tempDir, lockManager, uploadStagingManager, reader, stopLatch);
+
+        PrintStream origOut = System.out;
+        ByteArrayOutputStream captured = new ByteArrayOutputStream();
+        try {
+            System.setOut(new PrintStream(captured, true, StandardCharsets.UTF_8));
+            tui.run();
+        } finally {
+            System.setOut(origOut);
+        }
+
+        String output = captured.toString(StandardCharsets.UTF_8);
+        assertTrue(output.contains("Count must be a positive integer"));
+        assertTrue(output.contains("Invalid count 'notanumber'"));
+        assertTrue(output.contains("no audit entries"), "Empty audit log must print a clear message");
     }
 
     @Test

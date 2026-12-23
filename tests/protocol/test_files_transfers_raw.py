@@ -1209,3 +1209,164 @@ def test_group_kick_aborts_active_download_and_upload_and_emits_transfer_failed(
             ),
             "INVALID_TRANSFER",
         )
+
+
+def test_entry_copy_files_folders_and_guards(server_factory) -> None:
+    server = server_factory()
+    with (
+        RawWireClient(server.host, server.port).connect() as admin,
+        RawWireClient(server.host, server.port).connect() as member,
+    ):
+        _register_and_login(admin, "cp_admin")
+        _register_and_login(member, "cp_member")
+        gid = _create_group_and_admit(admin, "copy-group", [member])
+
+        _assert_ok(admin.request("DIR_CREATE", {"groupId": gid, "path": "/docs"}))
+        _recv_event(member, "GROUP_DIR_CREATED")
+        _assert_ok(member.request("DIR_CREATE", {"groupId": gid, "path": "/docs/sub"}))
+        _recv_event(admin, "GROUP_DIR_CREATED")
+        _assert_ok(admin.request("DIR_CREATE", {"groupId": gid, "path": "/dest"}))
+        _recv_event(member, "GROUP_DIR_CREATED")
+
+        plan_bytes = _make_pattern_bytes(5_000)
+        plan_sha = hashlib.sha256(plan_bytes).hexdigest()
+        _upload_raw(member, gid, "/docs/sub/plan.bin", plan_bytes)
+        _recv_event(admin, "GROUP_FILE_ADDED")
+        notes_bytes = b"admin-notes-body"
+        notes_sha = hashlib.sha256(notes_bytes).hexdigest()
+        _upload_raw(admin, gid, "/docs/notes.txt", notes_bytes)
+        _recv_event(member, "GROUP_FILE_ADDED")
+
+        # RBAC: member copies are denied.
+        _assert_err(
+            member.request(
+                "ENTRY_COPY",
+                {"groupId": gid, "path": "/docs/sub/plan.bin", "destPath": "/dest/plan.bin"},
+            ),
+            "FORBIDDEN_NOT_ADMIN",
+        )
+
+        # Path guards: root src/dst, traversal, backslash, and descendant destinations.
+        _assert_err(admin.request("ENTRY_COPY", {"groupId": gid, "path": "/", "destPath": "/dest/root"}), "INVALID_PATH")
+        _assert_err(admin.request("ENTRY_COPY", {"groupId": gid, "path": "/docs", "destPath": "/"}), "INVALID_PATH")
+        _assert_err(
+            admin.request("ENTRY_COPY", {"groupId": gid, "path": "../etc/passwd", "destPath": "/dest/x"}),
+            "INVALID_PATH",
+        )
+        _assert_err(
+            admin.request("ENTRY_COPY", {"groupId": gid, "path": "/docs", "destPath": "/a\\b"}),
+            "INVALID_PATH",
+        )
+        _assert_err(
+            admin.request(
+                "ENTRY_COPY",
+                {"groupId": gid, "path": "/docs", "destPath": "/docs/sub/copy"},
+            ),
+            "INVALID_PATH",
+        )
+
+        # Existence/type guards: missing src, missing dest parent, file parent, dest exists, self-copy.
+        _assert_err(
+            admin.request("ENTRY_COPY", {"groupId": gid, "path": "/missing.bin", "destPath": "/dest/x.bin"}),
+            "NOT_FOUND",
+        )
+        _assert_err(
+            admin.request("ENTRY_COPY", {"groupId": gid, "path": "/docs/notes.txt", "destPath": "/no-parent/x.txt"}),
+            "NOT_FOUND",
+        )
+        _assert_err(
+            admin.request("ENTRY_COPY", {"groupId": gid, "path": "/dest", "destPath": "/docs/notes.txt/sub"}),
+            "TYPE_MISMATCH",
+        )
+        _assert_err(
+            admin.request("ENTRY_COPY", {"groupId": gid, "path": "/docs/notes.txt", "destPath": "/dest"}),
+            "ALREADY_EXISTS",
+        )
+        _assert_err(
+            admin.request(
+                "ENTRY_COPY",
+                {"groupId": gid, "path": "/docs/notes.txt", "destPath": "/docs/notes.txt"},
+            ),
+            "ALREADY_EXISTS",
+        )
+
+        # Missing fields -> BAD_REQUEST.
+        _assert_err(admin.request("ENTRY_COPY", {"groupId": gid, "path": "/docs/notes.txt"}), "BAD_REQUEST")
+        _assert_err(
+            admin.request("ENTRY_COPY", {"path": "/docs/notes.txt", "destPath": "/dest/x.txt"}),
+            "BAD_REQUEST",
+        )
+
+        # File copy OK: exact OK payload, GROUP_ENTRY_COPIED to member only, identical download bytes.
+        file_copy = _assert_ok(
+            admin.request(
+                "ENTRY_COPY",
+                {"groupId": gid, "path": "/docs/sub/plan.bin", "destPath": "/dest/plan-copy.bin"},
+            ),
+        )
+        assert set(file_copy.keys()) == {"groupId", "srcPath", "destPath", "isDir", "size", "sha256", "modifiedAt"}
+        assert file_copy["groupId"] == gid
+        assert file_copy["srcPath"] == "/docs/sub/plan.bin"
+        assert file_copy["destPath"] == "/dest/plan-copy.bin"
+        assert file_copy["isDir"] is False
+        assert file_copy["size"] == len(plan_bytes)
+        assert file_copy["sha256"] == plan_sha
+        assert isinstance(file_copy["modifiedAt"], int)
+
+        assert _recv_event(member, "GROUP_ENTRY_COPIED") == {
+            "groupId": gid,
+            "srcPath": "/docs/sub/plan.bin",
+            "destPath": "/dest/plan-copy.bin",
+            "isDir": False,
+            "size": len(plan_bytes),
+            "sha256": plan_sha,
+            "byUser": "cp_admin",
+        }
+
+        copied_info = _assert_ok(member.request("ENTRY_INFO", {"groupId": gid, "path": "/dest/plan-copy.bin"}))
+        assert copied_info["author"] == "cp_admin"
+        assert copied_info["size"] == len(plan_bytes)
+        assert copied_info["sha256"] == plan_sha
+
+        dl_copy = _assert_ok(member.request("FILE_DOWNLOAD_INIT", {"groupId": gid, "path": "/dest/plan-copy.bin"}))
+        downloaded = _drain_download_chunks(member, uuid.UUID(dl_copy["transferId"]), 0, len(plan_bytes))
+        assert downloaded == plan_bytes
+        _sync_barrier(member, "after-copy-dl")
+
+        source_info = _assert_ok(member.request("ENTRY_INFO", {"groupId": gid, "path": "/docs/sub/plan.bin"}))
+        assert source_info["author"] == "cp_member"
+        assert source_info["sha256"] == plan_sha
+
+        # Directory copy OK: folder event, copied root authored by copier, descendants preserved.
+        dir_copy = _assert_ok(
+            admin.request(
+                "ENTRY_COPY",
+                {"groupId": gid, "path": "/docs", "destPath": "/dest/docs-backup"},
+            ),
+        )
+        assert dir_copy["isDir"] is True
+        assert dir_copy["size"] == 0
+        assert dir_copy["sha256"] == ""
+        assert dir_copy["srcPath"] == "/docs"
+        assert dir_copy["destPath"] == "/dest/docs-backup"
+
+        assert _recv_event(member, "GROUP_ENTRY_COPIED") == {
+            "groupId": gid,
+            "srcPath": "/docs",
+            "destPath": "/dest/docs-backup",
+            "isDir": True,
+            "size": 0,
+            "sha256": "",
+            "byUser": "cp_admin",
+        }
+
+        copied_root_info = _assert_ok(member.request("ENTRY_INFO", {"groupId": gid, "path": "/dest/docs-backup"}))
+        assert copied_root_info["isDir"] is True
+        assert copied_root_info["author"] == "cp_admin"
+
+        copied_descendant = _assert_ok(
+            member.request("ENTRY_INFO", {"groupId": gid, "path": "/dest/docs-backup/sub/plan.bin"}),
+        )
+        assert copied_descendant["author"] == "cp_member"
+        assert copied_descendant["size"] == len(plan_bytes)
+        assert copied_descendant["sha256"] == plan_sha

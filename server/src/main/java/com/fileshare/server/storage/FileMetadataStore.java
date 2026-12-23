@@ -410,6 +410,43 @@ public final class FileMetadataStore {
         }
     }
 
+    public CopyResult copyEntry(long groupId, String rawSrcPath, String rawDestPath, String copierUsername)
+            throws FileStoreException {
+        ResolvedPath source = resolveSafePath(groupId, rawSrcPath);
+        ResolvedPath dest = resolveSafePath(groupId, rawDestPath);
+        if ("/".equals(source.virtualPath()) || "/".equals(dest.virtualPath())) {
+            throw new FileStoreException("INVALID_PATH", "Cannot copy group root '/'.");
+        }
+        validateVirtualPathSegments(dest.virtualPath());
+        if (dest.virtualPath().startsWith(source.virtualPath() + "/")) {
+            throw new FileStoreException(
+                    "INVALID_PATH", "Cannot copy an entry into its own descendant: " + dest.virtualPath());
+        }
+
+        String destParentVirtual = parentVirtualPath(dest.virtualPath());
+        ResolvedPath destParent = resolveSafePath(groupId, destParentVirtual);
+
+        synchronized (lock) {
+            if (!Files.exists(source.diskPath())) {
+                throw new FileStoreException("NOT_FOUND", "Entry not found: " + source.virtualPath());
+            }
+            if (!Files.exists(destParent.diskPath())) {
+                throw new FileStoreException(
+                        "NOT_FOUND", "Destination parent directory not found: " + destParentVirtual);
+            }
+            if (!Files.isDirectory(destParent.diskPath())) {
+                throw new FileStoreException(
+                        "TYPE_MISMATCH", "Destination parent is a file, not a directory: " + destParentVirtual);
+            }
+            if (Files.exists(dest.diskPath())) {
+                throw new FileStoreException("ALREADY_EXISTS", "Destination already exists: " + dest.virtualPath());
+            }
+
+            boolean isDir = Files.isDirectory(source.diskPath());
+            return executeCopyLocked(groupId, source, dest, isDir, copierUsername);
+        }
+    }
+
     /**
      * Searches indexed entries across {@code allowedGroups} using a synchronized in-memory snapshot
      * without acquiring path locks.
@@ -646,6 +683,121 @@ public final class FileMetadataStore {
             throw new FileStoreException("INTERNAL_ERROR", "Failed to persist move metadata: " + e.getMessage());
         }
         return new MoveResult(source.virtualPath(), dest.virtualPath(), isDir, now);
+    }
+
+    private CopyResult executeCopyLocked(
+            long groupId, ResolvedPath source, ResolvedPath dest, boolean isDir, String copierUsername)
+            throws FileStoreException {
+        long now = System.currentTimeMillis();
+        Map<String, FileEntryRecord> groupMap =
+                entriesByGroup.computeIfAbsent(groupId, id -> new HashMap<>());
+        Map<String, FileEntryRecord> previousSnapshot = new HashMap<>(groupMap);
+        List<Path> createdOnDisk = new ArrayList<>();
+        List<CopiedEntry> copiedDescendants = new ArrayList<>();
+
+        try {
+            if (isDir) {
+                Files.createDirectory(dest.diskPath());
+                createdOnDisk.add(dest.diskPath());
+                try (Stream<Path> walk = Files.walk(source.diskPath())) {
+                    List<Path> children = walk
+                            .filter(p -> !p.equals(source.diskPath()))
+                            .sorted()
+                            .toList();
+                    for (Path child : children) {
+                        Path relative = source.diskPath().relativize(child);
+                        StringBuilder destVirtual = new StringBuilder(dest.virtualPath());
+                        for (int i = 0; i < relative.getNameCount(); i++) {
+                            destVirtual.append('/').append(relative.getName(i));
+                        }
+                        String destChildVirtual = destVirtual.toString();
+                        String sourceChildVirtual =
+                                source.virtualPath() + destChildVirtual.substring(dest.virtualPath().length());
+                        Path newDisk = dest.diskPath().resolve(relative);
+                        boolean childIsDir = Files.isDirectory(child);
+                        if (childIsDir) {
+                            Files.createDirectory(newDisk);
+                        } else {
+                            Files.copy(child, newDisk);
+                        }
+                        createdOnDisk.add(newDisk);
+                        copiedDescendants.add(new CopiedEntry(
+                                sourceChildVirtual, destChildVirtual, child, newDisk, childIsDir));
+                    }
+                }
+            } else {
+                Files.copy(source.diskPath(), dest.diskPath());
+                createdOnDisk.add(dest.diskPath());
+            }
+        } catch (IOException e) {
+            deletePathsReverseQuietly(createdOnDisk);
+            throw new FileStoreException("INTERNAL_ERROR", "Failed to copy entry: " + e.getMessage());
+        }
+
+        Map<String, FileEntryRecord> newRecords = new java.util.LinkedHashMap<>();
+        try {
+            if (isDir) {
+                newRecords.put(dest.virtualPath(), new FileEntryRecord(
+                        groupId, dest.virtualPath(), true, 0L, "", copierUsername, now));
+                for (CopiedEntry copied : copiedDescendants) {
+                    FileEntryRecord sourceRecord = groupMap.get(copied.sourceVirtual());
+                    if (copied.isDir()) {
+                        long modifiedAt = sourceRecord != null
+                                ? sourceRecord.modifiedAt()
+                                : Files.getLastModifiedTime(copied.sourceDisk()).toMillis();
+                        String author = sourceRecord != null ? sourceRecord.author() : "unknown";
+                        newRecords.put(copied.destVirtual(), new FileEntryRecord(
+                                groupId, copied.destVirtual(), true, 0L, "", author, modifiedAt));
+                    } else {
+                        FileEntryRecord base = sourceRecord != null && !sourceRecord.isDir()
+                                ? sourceRecord
+                                : buildDiskFileRecord(
+                                        groupId,
+                                        copied.destVirtual(),
+                                        copied.newDisk(),
+                                        Files.getLastModifiedTime(copied.sourceDisk()).toMillis());
+                        newRecords.put(copied.destVirtual(), new FileEntryRecord(
+                                groupId,
+                                copied.destVirtual(),
+                                false,
+                                base.size(),
+                                base.sha256(),
+                                base.author(),
+                                base.modifiedAt()));
+                    }
+                }
+            } else {
+                FileEntryRecord sourceRecord = groupMap.get(source.virtualPath());
+                FileEntryRecord base = sourceRecord != null && !sourceRecord.isDir()
+                        ? sourceRecord
+                        : buildDiskFileRecord(groupId, dest.virtualPath(), dest.diskPath(), now);
+                newRecords.put(dest.virtualPath(), new FileEntryRecord(
+                        groupId, dest.virtualPath(), false, base.size(), base.sha256(), copierUsername, now));
+            }
+        } catch (IOException e) {
+            deletePathsReverseQuietly(createdOnDisk);
+            throw new FileStoreException("INTERNAL_ERROR", "Failed to inspect copied entry: " + e.getMessage());
+        } catch (FileStoreException e) {
+            deletePathsReverseQuietly(createdOnDisk);
+            throw e;
+        }
+
+        groupMap.putAll(newRecords);
+        try {
+            persistLocked();
+        } catch (IOException e) {
+            groupMap.clear();
+            groupMap.putAll(previousSnapshot);
+            deletePathsReverseQuietly(createdOnDisk);
+            throw new FileStoreException("INTERNAL_ERROR", "Failed to persist copy metadata: " + e.getMessage());
+        }
+
+        FileEntryRecord rootRecord = newRecords.get(dest.virtualPath());
+        return new CopyResult(source.virtualPath(), dest.virtualPath(), isDir, rootRecord.size(), rootRecord.sha256(), now);
+    }
+
+    private record CopiedEntry(
+            String sourceVirtual, String destVirtual, Path sourceDisk, Path newDisk, boolean isDir) {
     }
 
     private ResolvedPath resolveNonRootTarget(long groupId, String rawPath, boolean expectDir)
@@ -911,6 +1063,9 @@ public final class FileMetadataStore {
     }
 
     public record MoveResult(String oldPath, String newPath, boolean isDir, long modifiedAt) {
+    }
+
+    public record CopyResult(String srcPath, String destPath, boolean isDir, long size, String sha256, long modifiedAt) {
     }
 
     public record DeleteResult(String deletedPath, boolean isDir, int removedEntries) {

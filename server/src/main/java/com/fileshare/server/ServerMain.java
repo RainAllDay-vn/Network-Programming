@@ -4,6 +4,8 @@ import com.fileshare.server.concurrency.PathLockManager;
 import com.fileshare.server.net.SessionRegistry;
 import com.fileshare.server.net.TcpServer;
 import com.fileshare.server.pipeline.RequestRouter;
+import com.fileshare.server.pipeline.RbacGuard;
+import com.fileshare.server.storage.AuditLogger;
 import com.fileshare.server.storage.DownloadStreamer;
 import com.fileshare.server.storage.EventStore;
 import com.fileshare.server.storage.FileMetadataStore;
@@ -70,6 +72,7 @@ public final class ServerMain {
         }
         DownloadStreamer downloadStreamer = new DownloadStreamer(
                 fileMetadataStore, lockManager, uploadStagingManager, downloadChunkDelayMs);
+        AuditLogger auditLogger = new AuditLogger(storageRoot);
         RequestRouter router = new RequestRouter(
                 userStore,
                 groupStore,
@@ -78,7 +81,9 @@ public final class ServerMain {
                 uploadStagingManager,
                 downloadStreamer,
                 eventStore,
-                registry);
+                registry,
+                new RbacGuard(),
+                auditLogger);
         TcpServer server = new TcpServer(port, registry, router);
         server.start();
 

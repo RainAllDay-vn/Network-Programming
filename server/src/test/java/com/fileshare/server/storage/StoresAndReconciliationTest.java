@@ -13,6 +13,7 @@ import java.util.Optional;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -374,6 +375,65 @@ class StoresAndReconciliationTest {
     }
 
     @Test
+    void kickAndLeaveCancelPendingInvitesSoAcceptCannotRejoin() throws Exception {
+        UserStore users = new UserStore(tempDir);
+        UserRecord alice = users.register("alice", "pass1234", "Alice Admin");
+        UserRecord bob = users.register("bob", "pass1234", "Bob Kicked");
+        UserRecord carl = users.register("carl", "pass1234", "Carl Leaver");
+
+        GroupStore groups = new GroupStore(tempDir, users);
+        GroupRecord group = groups.createGroup(alice.userId(), "Team Alpha", "Stale invite guard");
+
+        // Bob holds a PENDING invite but joins via join request + admin accept instead.
+        GroupStore.CreateInviteResult bobInvite =
+                groups.createInvite(group.groupId(), alice.userId(), "bob", "Invited");
+        GroupStore.CreateJoinRequestResult bobReq =
+                groups.createJoinRequest(bob.userId(), group.groupId(), "Please let me in");
+        groups.reviewJoinRequest(alice.userId(), bobReq.request().joinRequestId(), "ACCEPT");
+        assertEquals(Optional.of(GroupRole.MEMBER), groups.getRole(group.groupId(), bob.userId()));
+
+        // Admin kicks bob: the stale PENDING invite must be cancelled so it cannot re-admit him.
+        groups.kickMember(alice.userId(), group.groupId(), bob.userId());
+        assertTrue(groups.getRole(group.groupId(), bob.userId()).isEmpty());
+
+        GroupStore.GroupStoreException kickedAccept = assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.respondToInvite(bobInvite.invite().inviteId(), bob.userId(), "ACCEPT"));
+        assertEquals("INVITE_ALREADY_RESPONDED", kickedAccept.errorCode());
+        assertTrue(groups.getRole(group.groupId(), bob.userId()).isEmpty());
+
+        List<GroupStore.InviteSummary> bobCancelled = groups.listMyInvites(bob.userId(), "CANCELLED");
+        assertEquals(1, bobCancelled.size());
+        assertEquals(InviteStatus.CANCELLED, bobCancelled.get(0).status());
+        assertTrue(groups.listMyInvites(bob.userId(), "PENDING").isEmpty());
+
+        // Carl follows the same path but leaves the group on his own.
+        GroupStore.CreateInviteResult carlInvite =
+                groups.createInvite(group.groupId(), alice.userId(), "carl", "Invited too");
+        GroupStore.CreateJoinRequestResult carlReq =
+                groups.createJoinRequest(carl.userId(), group.groupId(), "Me too");
+        groups.reviewJoinRequest(alice.userId(), carlReq.request().joinRequestId(), "ACCEPT");
+        groups.leaveGroup(carl.userId(), group.groupId());
+        assertTrue(groups.getRole(group.groupId(), carl.userId()).isEmpty());
+
+        GroupStore.GroupStoreException leaverAccept = assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.respondToInvite(carlInvite.invite().inviteId(), carl.userId(), "ACCEPT"));
+        assertEquals("INVITE_ALREADY_RESPONDED", leaverAccept.errorCode());
+        assertTrue(groups.getRole(group.groupId(), carl.userId()).isEmpty());
+        assertEquals(1, groups.listMyInvites(carl.userId(), "CANCELLED").size());
+
+        // Cancellations survive a store reload.
+        GroupStore reloaded = new GroupStore(tempDir, users);
+        assertEquals(InviteStatus.CANCELLED, reloaded.listMyInvites(bob.userId(), "CANCELLED").get(0).status());
+        assertEquals(InviteStatus.CANCELLED, reloaded.listMyInvites(carl.userId(), "CANCELLED").get(0).status());
+        GroupStore.GroupStoreException reloadedAccept = assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> reloaded.respondToInvite(bobInvite.invite().inviteId(), bob.userId(), "ACCEPT"));
+        assertEquals("INVITE_ALREADY_RESPONDED", reloadedAccept.errorCode());
+    }
+
+    @Test
     void eventStorePersistsIsolatesPaginatesAndPrunesRingBufferAcrossReload() throws Exception {
         EventStore store = new EventStore(tempDir, 4);
         EventRecord e1 = store.recordEvent(1L, "JOIN_ACCEPTED", "{\"groupId\":1}");
@@ -634,6 +694,108 @@ class StoresAndReconciliationTest {
     }
 
     @Test
+    void fileMetadataStoreCopyEntryCopiesFilesSubtreesAndEnforcesGuards() throws Exception {
+        UserStore users = new UserStore(tempDir);
+        UserRecord alice = users.register("alice", "pass1234", "Alice Admin");
+        UserRecord bob = users.register("bob", "pass1234", "Bob Copier");
+        GroupStore groups = new GroupStore(tempDir, users);
+        GroupRecord group = groups.createGroup(alice.userId(), "CopyGroup", "Files");
+        long gid = group.groupId();
+        FileMetadataStore fileStore = new FileMetadataStore(tempDir, groups);
+
+        fileStore.createDirectory(gid, "/src/nested", true, "alice");
+        fileStore.createDirectory(gid, "/dest", false, "alice");
+
+        Path srcFile = groups.groupDirectory(gid).resolve("src/nested/report.txt");
+        byte[] reportBytes = "quarterly-report".getBytes(StandardCharsets.UTF_8);
+        Files.write(srcFile, reportBytes);
+        String reportSha = FileMetadataStore.computeSha256Hex(srcFile);
+        fileStore.putEntry(new FileEntryRecord(
+                gid, "/src/nested/report.txt", false, reportBytes.length, reportSha, "alice", 1000L));
+
+        Path blockerFile = groups.groupDirectory(gid).resolve("blocker.txt");
+        Files.writeString(blockerFile, "occupied", StandardCharsets.UTF_8);
+        fileStore.putEntry(new FileEntryRecord(
+                gid, "/blocker.txt", false, 8L, FileMetadataStore.computeSha256Hex(blockerFile), "alice", 1000L));
+
+        // Invalid roots and descendant copies
+        assertEquals("INVALID_PATH", assertThrows(
+                FileMetadataStore.FileStoreException.class,
+                () -> fileStore.copyEntry(gid, "/", "/dest/root", "bob")).errorCode());
+        assertEquals("INVALID_PATH", assertThrows(
+                FileMetadataStore.FileStoreException.class,
+                () -> fileStore.copyEntry(gid, "/src", "/", "bob")).errorCode());
+        assertEquals("INVALID_PATH", assertThrows(
+                FileMetadataStore.FileStoreException.class,
+                () -> fileStore.copyEntry(gid, "/src", "/src/nested/copy", "bob")).errorCode());
+
+        // Missing source or destination parent
+        assertEquals("NOT_FOUND", assertThrows(
+                FileMetadataStore.FileStoreException.class,
+                () -> fileStore.copyEntry(gid, "/no-such", "/dest/x", "bob")).errorCode());
+        assertEquals("NOT_FOUND", assertThrows(
+                FileMetadataStore.FileStoreException.class,
+                () -> fileStore.copyEntry(gid, "/src/nested/report.txt", "/no-parent/x.txt", "bob")).errorCode());
+
+        // File as destination parent -> TYPE_MISMATCH
+        assertEquals("TYPE_MISMATCH", assertThrows(
+                FileMetadataStore.FileStoreException.class,
+                () -> fileStore.copyEntry(gid, "/src", "/blocker.txt/sub", "bob")).errorCode());
+
+        // Occupied destination and self-copy -> ALREADY_EXISTS
+        assertEquals("ALREADY_EXISTS", assertThrows(
+                FileMetadataStore.FileStoreException.class,
+                () -> fileStore.copyEntry(gid, "/src", "/blocker.txt", "bob")).errorCode());
+        assertEquals("ALREADY_EXISTS", assertThrows(
+                FileMetadataStore.FileStoreException.class,
+                () -> fileStore.copyEntry(gid, "/src/nested/report.txt", "/src/nested/report.txt", "bob")).errorCode());
+
+        // Copy a file: intact source, fresh metadata, copier becomes author
+        long before = System.currentTimeMillis();
+        FileMetadataStore.CopyResult fileCopy =
+                fileStore.copyEntry(gid, "/src/nested/report.txt", "/dest/copy.txt", "bob");
+        assertTrue(fileCopy.modifiedAt() >= before);
+        assertEquals("/src/nested/report.txt", fileCopy.srcPath());
+        assertEquals("/dest/copy.txt", fileCopy.destPath());
+        assertFalse(fileCopy.isDir());
+        assertEquals(reportBytes.length, fileCopy.size());
+        assertEquals(reportSha, fileCopy.sha256());
+        assertTrue(Files.exists(srcFile));
+        FileEntryRecord copiedInfo = fileStore.getEntryInfo(gid, "/dest/copy.txt");
+        assertEquals("bob", copiedInfo.author());
+        assertEquals(reportSha, copiedInfo.sha256());
+        assertEquals(fileCopy.modifiedAt(), copiedInfo.modifiedAt());
+
+        // Copy a directory subtree recursively, preserving descendant authors
+        FileMetadataStore.CopyResult dirCopy =
+                fileStore.copyEntry(gid, "/src", "/dest/copy-of-src", "bob");
+        assertEquals("/src", dirCopy.srcPath());
+        assertEquals("/dest/copy-of-src", dirCopy.destPath());
+        assertTrue(dirCopy.isDir());
+        assertEquals(0L, dirCopy.size());
+        assertEquals("", dirCopy.sha256());
+        Path copiedDescendant = groups.groupDirectory(gid).resolve("dest/copy-of-src/nested/report.txt");
+        assertTrue(Files.exists(copiedDescendant));
+        assertEquals(reportSha, FileMetadataStore.computeSha256Hex(copiedDescendant));
+
+        FileEntryRecord copiedRootInfo = fileStore.getEntryInfo(gid, "/dest/copy-of-src");
+        assertEquals("bob", copiedRootInfo.author());
+        assertTrue(copiedRootInfo.isDir());
+
+        FileEntryRecord copiedDescendantInfo = fileStore.getEntryInfo(gid, "/dest/copy-of-src/nested/report.txt");
+        assertEquals("alice", copiedDescendantInfo.author());
+        assertEquals(reportSha, copiedDescendantInfo.sha256());
+        assertEquals(reportBytes.length, copiedDescendantInfo.size());
+        assertEquals(1000L, copiedDescendantInfo.modifiedAt());
+
+        // Persistence across reload with zero reconciliation drift
+        FileMetadataStore reloaded = new FileMetadataStore(tempDir, groups);
+        assertFalse(reloaded.lastReconciliationReport().hasChanges());
+        assertEquals(reportSha, reloaded.getEntryInfo(gid, "/dest/copy-of-src/nested/report.txt").sha256());
+        assertEquals("bob", reloaded.getEntryInfo(gid, "/dest/copy.txt").author());
+    }
+
+    @Test
     void fileMetadataStoreSearchEntriesFiltersByQueryTypeAuthorAcrossGroups() throws Exception {
         UserStore users = new UserStore(tempDir);
         UserRecord alice = users.register("alice", "pass1234", "Alice Admin");
@@ -719,5 +881,226 @@ class StoresAndReconciliationTest {
                 GroupStore.GroupStoreException.class,
                 () -> groups.reviewJoinRequest(alice.userId(), charlieReq.request().joinRequestId(), "MAYBE"));
         assertEquals("BAD_REQUEST", adminInvalidDecision.errorCode());
+    }
+
+    @Test
+    void groupStoreInviteLifecycleAdminInviteRespondCancelAndFilters() throws Exception {
+        UserStore users = new UserStore(tempDir);
+        UserRecord alice = users.register("alice", "pass1234", "Alice Admin");
+        UserRecord bob = users.register("bob", "pass1234", "Bob Member");
+        UserRecord charlie = users.register("charlie", "pass1234", "Charlie Invitee");
+        UserRecord dave = users.register("dave", "pass1234", "Dave Outsider");
+        UserRecord erin = users.register("erin", "pass1234", "Erin Invitee");
+
+        GroupStore groups = new GroupStore(tempDir, users);
+        GroupRecord alpha = groups.createGroup(alice.userId(), "Alpha", "Invites");
+        long gid = alpha.groupId();
+
+        // invites.csv is created next to join_requests.csv by the constructor
+        Path invitesCsv = tempDir.resolve("db").resolve("invites.csv");
+        assertTrue(Files.exists(invitesCsv));
+
+        // Admin invites a non-member -> PENDING persisted, inviteId starts at 1
+        GroupStore.CreateInviteResult inviteCharlie =
+                groups.createInvite(gid, alice.userId(), "charlie", "Welcome to Alpha");
+        assertEquals(1L, inviteCharlie.invite().inviteId());
+        assertEquals(gid, inviteCharlie.invite().groupId());
+        assertEquals(charlie.userId(), inviteCharlie.invite().inviteeUserId());
+        assertEquals("Welcome to Alpha", inviteCharlie.invite().message());
+        assertEquals(InviteStatus.PENDING, inviteCharlie.invite().status());
+        assertNull(inviteCharlie.invite().respondedAt());
+        assertNull(inviteCharlie.invite().respondedByUserId());
+        List<String> csvLines = Files.readAllLines(invitesCsv, StandardCharsets.UTF_8);
+        assertEquals(
+                "inviteId,groupId,inviteeUserId,message,status,createdAt,respondedAt,respondedByUserId",
+                csvLines.get(0));
+        assertEquals(2, csvLines.size());
+        assertTrue(csvLines.get(1).startsWith("1," + gid + "," + charlie.userId() + ",Welcome to Alpha,PENDING,"));
+        assertTrue(csvLines.get(1).endsWith(",,"));
+        long charlieInviteId = inviteCharlie.invite().inviteId();
+
+        // Missing group is reported before anything else
+        assertEquals("NOT_FOUND", assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.createInvite(9999L, alice.userId(), "charlie", "hi")).errorCode());
+
+        // Non-admin & non-member -> FORBIDDEN_NOT_ADMIN, checked BEFORE username resolution
+        assertEquals("FORBIDDEN_NOT_ADMIN", assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.createInvite(gid, dave.userId(), "ghost", "hi")).errorCode());
+        assertEquals("FORBIDDEN_NOT_ADMIN", assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.createInvite(gid, dave.userId(), "charlie", "hi")).errorCode());
+
+        // Admin but unknown username -> NOT_FOUND
+        assertEquals("NOT_FOUND", assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.createInvite(gid, alice.userId(), "ghost", "hi")).errorCode());
+
+        // Self invite (admin is a member) -> ALREADY_MEMBER
+        assertEquals("ALREADY_MEMBER", assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.createInvite(gid, alice.userId(), "alice", "hi")).errorCode());
+
+        // Duplicate PENDING invite -> INVITE_EXISTS
+        assertEquals("INVITE_EXISTS", assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.createInvite(gid, alice.userId(), "charlie", "again")).errorCode());
+
+        // Message > 256 characters -> BAD_REQUEST
+        String longMessage = "m".repeat(257);
+        assertEquals("BAD_REQUEST", assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.createInvite(gid, alice.userId(), "dave", longMessage)).errorCode());
+
+        // Non-invitee respond is FORBIDDEN_NOT_INVITEE even with an invalid decision
+        assertEquals("FORBIDDEN_NOT_INVITEE", assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.respondToInvite(charlieInviteId, dave.userId(), "MAYBE")).errorCode());
+
+        // Invitee with invalid decision -> BAD_REQUEST
+        assertEquals("BAD_REQUEST", assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.respondToInvite(charlieInviteId, charlie.userId(), "MAYBE")).errorCode());
+
+        // Accept -> ACCEPTED with response metadata and MEMBER membership
+        GroupStore.RespondInviteResult accepted =
+                groups.respondToInvite(charlieInviteId, charlie.userId(), "ACCEPT");
+        assertEquals(InviteStatus.ACCEPTED, accepted.invite().status());
+        assertNotNull(accepted.invite().respondedAt());
+        assertEquals(charlie.userId(), accepted.invite().respondedByUserId());
+        assertEquals(Optional.of(GroupRole.MEMBER), groups.getRole(gid, charlie.userId()));
+
+        // Admin invites bob, but bob first becomes a member via join request; accepting afterwards
+        // must not create a duplicate membership.
+        GroupStore.CreateInviteResult inviteBob = groups.createInvite(gid, alice.userId(), "bob", "Skip the queue");
+        GroupStore.CreateJoinRequestResult bobJoin = groups.createJoinRequest(bob.userId(), gid, "Normal path");
+        groups.reviewJoinRequest(alice.userId(), bobJoin.request().joinRequestId(), "ACCEPT");
+        GroupStore.RespondInviteResult bobAccepts =
+                groups.respondToInvite(inviteBob.invite().inviteId(), bob.userId(), "ACCEPT");
+        assertEquals(InviteStatus.ACCEPTED, bobAccepts.invite().status());
+        assertEquals(Optional.of(GroupRole.MEMBER), groups.getRole(gid, bob.userId()));
+        assertEquals(3, groups.listMembers(alice.userId(), gid).size());
+
+        // Reject -> REJECTED with response metadata and no membership
+        GroupStore.CreateInviteResult inviteDave = groups.createInvite(gid, alice.userId(), "dave", "Join us");
+        GroupStore.RespondInviteResult rejected =
+                groups.respondToInvite(inviteDave.invite().inviteId(), dave.userId(), "REJECT");
+        assertEquals(InviteStatus.REJECTED, rejected.invite().status());
+        assertNotNull(rejected.invite().respondedAt());
+        assertEquals(dave.userId(), rejected.invite().respondedByUserId());
+        assertTrue(groups.getRole(gid, dave.userId()).isEmpty());
+
+        // Double respond -> INVITE_ALREADY_RESPONDED
+        assertEquals("INVITE_ALREADY_RESPONDED", assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.respondToInvite(inviteDave.invite().inviteId(), dave.userId(), "ACCEPT")).errorCode());
+
+        // Admin cancels a pending invite -> CANCELLED with respondedAt but no responder id
+        GroupStore.CreateInviteResult inviteErin = groups.createInvite(gid, alice.userId(), "erin", "Erin join");
+        long erinInviteId = inviteErin.invite().inviteId();
+        GroupStore.CancelInviteResult cancelled = groups.cancelInvite(erinInviteId, alice.userId());
+        assertEquals(InviteStatus.CANCELLED, cancelled.invite().status());
+        assertNotNull(cancelled.invite().respondedAt());
+        assertNull(cancelled.invite().respondedByUserId());
+        assertEquals("INVITE_ALREADY_RESPONDED", assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.respondToInvite(erinInviteId, erin.userId(), "ACCEPT")).errorCode());
+
+        // Re-invite allowed after CANCELLED
+        GroupStore.CreateInviteResult reinviteErin =
+                groups.createInvite(gid, alice.userId(), "erin", "Second chance");
+
+        // Non-admin cancel -> FORBIDDEN_NOT_ADMIN
+        GroupStore.CreateInviteResult reinviteDave =
+                groups.createInvite(gid, alice.userId(), "dave", "Try again dave");
+        assertEquals("FORBIDDEN_NOT_ADMIN", assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.cancelInvite(reinviteDave.invite().inviteId(), dave.userId())).errorCode());
+
+        // Cancel after respond -> INVITE_ALREADY_RESPONDED
+        groups.respondToInvite(reinviteDave.invite().inviteId(), dave.userId(), "ACCEPT");
+        assertEquals("INVITE_ALREADY_RESPONDED", assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.cancelInvite(reinviteDave.invite().inviteId(), alice.userId())).errorCode());
+
+        // listMyInvites: default ALL, explicit filters, and invalid filter
+        List<GroupStore.InviteSummary> erinMineAll = groups.listMyInvites(erin.userId(), null);
+        assertEquals(2, erinMineAll.size());
+        assertEquals(InviteStatus.CANCELLED, erinMineAll.get(0).status());
+        assertEquals(InviteStatus.PENDING, erinMineAll.get(1).status());
+        assertEquals(1, groups.listMyInvites(erin.userId(), "PENDING").size());
+        assertEquals(1, groups.listMyInvites(erin.userId(), "CANCELLED").size());
+        assertEquals("BAD_REQUEST", assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.listMyInvites(erin.userId(), "BOGUS")).errorCode());
+
+        // listInvites: admin-only, default PENDING, filters, and invalid filter
+        List<GroupStore.InviteSummary> pendingOnly = groups.listInvites(gid, alice.userId(), null);
+        assertEquals(1, pendingOnly.size());
+        assertEquals(reinviteErin.invite().inviteId(), pendingOnly.get(0).inviteId());
+        assertEquals(erin.userId(), pendingOnly.get(0).inviteeUserId());
+        assertEquals("erin", pendingOnly.get(0).username());
+        assertEquals("Erin Invitee", pendingOnly.get(0).fullName());
+        assertEquals("Alpha", pendingOnly.get(0).groupName());
+        assertEquals(6, groups.listInvites(gid, alice.userId(), "ALL").size());
+        assertEquals("FORBIDDEN_NOT_ADMIN", assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.listInvites(gid, dave.userId(), "ALL")).errorCode());
+        assertEquals("BAD_REQUEST", assertThrows(
+                GroupStore.GroupStoreException.class,
+                () -> groups.listInvites(gid, alice.userId(), "BOGUS")).errorCode());
+    }
+
+    @Test
+    void groupStoreInvitesPersistAcrossReloadAndDeleteGroupPurgesThem() throws Exception {
+        UserStore users = new UserStore(tempDir);
+        UserRecord alice = users.register("alice", "pass1234", "Alice Admin");
+        UserRecord bob = users.register("bob", "pass1234", "Bob Invitee");
+        UserRecord charlie = users.register("charlie", "pass1234", "Charlie Invitee");
+
+        GroupStore groups = new GroupStore(tempDir, users);
+        GroupRecord alpha = groups.createGroup(alice.userId(), "Alpha", "One");
+        GroupRecord beta = groups.createGroup(alice.userId(), "Beta", "Two");
+
+        long bobInviteAlpha =
+                groups.createInvite(alpha.groupId(), alice.userId(), "bob", "join alpha").invite().inviteId();
+        long charlieInviteAlpha =
+                groups.createInvite(alpha.groupId(), alice.userId(), "charlie", "join alpha").invite().inviteId();
+        groups.respondToInvite(charlieInviteAlpha, charlie.userId(), "ACCEPT");
+        long bobInviteBeta =
+                groups.createInvite(beta.groupId(), alice.userId(), "bob", "join beta").invite().inviteId();
+        assertEquals(3L, bobInviteBeta);
+
+        // Reload restores invites and the nextInviteId counter (maxId + 1)
+        GroupStore reloaded = new GroupStore(tempDir, users);
+        List<GroupStore.InviteSummary> bobMine = reloaded.listMyInvites(bob.userId(), "ALL");
+        assertEquals(2, bobMine.size());
+        assertEquals(bobInviteAlpha, bobMine.get(0).inviteId());
+        assertEquals(alpha.groupId(), bobMine.get(0).groupId());
+        assertEquals(InviteStatus.PENDING, bobMine.get(0).status());
+        assertEquals(bobInviteBeta, bobMine.get(1).inviteId());
+        assertEquals(InviteStatus.PENDING, bobMine.get(1).status());
+        List<GroupStore.InviteSummary> charlieAccepted =
+                reloaded.listMyInvites(charlie.userId(), "ACCEPTED");
+        assertEquals(1, charlieAccepted.size());
+        assertEquals(charlieInviteAlpha, charlieAccepted.get(0).inviteId());
+        assertEquals(4L, reloaded.createInvite(beta.groupId(), alice.userId(), "charlie", "again")
+                .invite()
+                .inviteId());
+
+        // deleteGroup purges only that group's invites
+        reloaded.deleteGroup(alpha.groupId(), alice.userId());
+        List<GroupStore.InviteSummary> bobAfterDelete = reloaded.listMyInvites(bob.userId(), "ALL");
+        assertEquals(1, bobAfterDelete.size());
+        assertEquals(beta.groupId(), bobAfterDelete.get(0).groupId());
+        assertTrue(reloaded.listMyInvites(charlie.userId(), "ALL").stream()
+                .allMatch(invite -> invite.groupId() == beta.groupId()));
+
+        // Purge is persisted: a fresh reload still shows only beta invites
+        GroupStore reloadedAgain = new GroupStore(tempDir, users);
+        assertTrue(reloadedAgain.listMyInvites(bob.userId(), "ALL").stream()
+                .allMatch(invite -> invite.groupId() == beta.groupId()));
+        assertEquals(1, reloadedAgain.listMyInvites(charlie.userId(), "ALL").size());
     }
 }

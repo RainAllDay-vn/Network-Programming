@@ -827,6 +827,237 @@ def test_group_update_transfer_admin_kick_and_delete(server_factory) -> None:
         assert [g["groupName"] for g in alice_groups["groups"]] == ["team-two"]
 
 
+def test_group_invite_full_lifecycle_over_wire(server_factory) -> None:
+    server = server_factory()
+    with (
+        RawWireClient(server.host, server.port).connect() as alice,
+        RawWireClient(server.host, server.port).connect() as bob,
+        RawWireClient(server.host, server.port).connect() as carol,
+        RawWireClient(server.host, server.port).connect() as dave,
+    ):
+        _register_and_login(alice, "inv_admin", full_name="Inv Admin")
+        bob_user = _register_and_login(bob, "inv_bob", full_name="Inv Bob")
+        carol_user = _register_and_login(carol, "inv_carol", full_name="Inv Carol")
+        dave_user = _register_and_login(dave, "inv_dave", full_name="Inv Dave")
+
+        gid = _assert_ok(alice.request("GROUP_CREATE", {"groupName": "inv-grp", "description": "Invites"}))["groupId"]
+
+        # Admit bob as a regular member so invite events fan out to him too.
+        bob_req = _assert_ok(bob.request("GROUP_JOIN_REQ", {"groupId": gid, "message": "member"}))
+        _recv_event(alice, "JOIN_REQUESTED")
+        _assert_ok(
+            alice.request("GROUP_JOIN_REVIEW", {"joinRequestId": bob_req["joinRequestId"], "decision": "ACCEPT"}),
+        )
+        _recv_event(bob, "JOIN_ACCEPTED")
+        _recv_event(alice, "GROUP_MEMBER_JOINED")
+
+        # Alice invites Carol -> INVITE_RECEIVED targeted to Carol only.
+        invite = _assert_ok(
+            alice.request("GROUP_INVITE", {"groupId": gid, "username": "inv_carol", "message": "Welcome aboard"}),
+        )
+        assert invite == {
+            "inviteId": invite["inviteId"],
+            "groupId": gid,
+            "inviteeUserId": carol_user["userId"],
+            "inviteeUsername": "inv_carol",
+            "status": "PENDING",
+        }
+        invite_id = invite["inviteId"]
+        received = _recv_event(carol, "INVITE_RECEIVED")
+        assert received == {
+            "inviteId": invite_id,
+            "groupId": gid,
+            "groupName": "inv-grp",
+            "inviterUsername": "inv_admin",
+            "message": "Welcome aboard",
+        }
+
+        # Duplicate pending -> INVITE_EXISTS; unknown username -> NOT_FOUND; non-admin -> FORBIDDEN_NOT_ADMIN.
+        _assert_err(
+            alice.request("GROUP_INVITE", {"groupId": gid, "username": "inv_carol", "message": "dup"}),
+            "INVITE_EXISTS",
+        )
+        _assert_err(
+            alice.request("GROUP_INVITE", {"groupId": gid, "username": "ghost_user", "message": "x"}),
+            "NOT_FOUND",
+        )
+        _assert_err(
+            bob.request("GROUP_INVITE", {"groupId": gid, "username": "inv_dave", "message": "member invite"}),
+            "FORBIDDEN_NOT_ADMIN",
+        )
+
+        # Carol responds ACCEPT -> INVITE_ACCEPTED to admin, GROUP_MEMBER_JOINED to other members.
+        accepted = _assert_ok(
+            carol.request(
+                "GROUP_INVITE_RESPOND",
+                {"inviteId": invite_id, "decision": "ACCEPT"},
+            ),
+        )
+        assert accepted == {
+            "inviteId": invite_id,
+            "groupId": gid,
+            "userId": carol_user["userId"],
+            "status": "ACCEPTED",
+        }
+        admin_accepted = _recv_event(alice, "INVITE_ACCEPTED")
+        assert admin_accepted == {
+            "inviteId": invite_id,
+            "groupId": gid,
+            "groupName": "inv-grp",
+            "inviteeUserId": carol_user["userId"],
+            "inviteeUsername": "inv_carol",
+        }
+        admin_joined = _recv_event(alice, "GROUP_MEMBER_JOINED")
+        assert admin_joined == {
+            "groupId": gid,
+            "groupName": "inv-grp",
+            "userId": carol_user["userId"],
+            "username": "inv_carol",
+            "byUser": "inv_carol",
+        }
+        bob_joined = _recv_event(bob, "GROUP_MEMBER_JOINED")
+        assert bob_joined["username"] == "inv_carol"
+
+        # GROUP_MEMBERS shows the new member.
+        members = _assert_ok(bob.request("GROUP_MEMBERS", {"groupId": gid}))
+        usernames = [m["username"] for m in members["members"]]
+        assert usernames == ["inv_admin", "inv_bob", "inv_carol"]
+
+        # Double respond -> INVITE_ALREADY_RESPONDED.
+        _assert_err(
+            carol.request("GROUP_INVITE_RESPOND", {"inviteId": invite_id, "decision": "ACCEPT"}),
+            "INVITE_ALREADY_RESPONDED",
+        )
+
+        # Reject flow: invite Dave, Dave rejects -> INVITE_REJECTED to admin only, no membership.
+        dave_invite = _assert_ok(
+            alice.request("GROUP_INVITE", {"groupId": gid, "username": "inv_dave", "message": "Join us"}),
+        )["inviteId"]
+        _recv_event(dave, "INVITE_RECEIVED")
+        rejected = _assert_ok(
+            dave.request("GROUP_INVITE_RESPOND", {"inviteId": dave_invite, "decision": "REJECT"}),
+        )
+        assert rejected["status"] == "REJECTED"
+        admin_rejected = _recv_event(alice, "INVITE_REJECTED")
+        assert admin_rejected == {
+            "inviteId": dave_invite,
+            "groupId": gid,
+            "groupName": "inv-grp",
+            "inviteeUserId": dave_user["userId"],
+            "inviteeUsername": "inv_dave",
+        }
+        members_after_reject = _assert_ok(bob.request("GROUP_MEMBERS", {"groupId": gid}))
+        assert "inv_dave" not in [m["username"] for m in members_after_reject["members"]]
+
+        # RBAC/error matrix: non-invitee respond (even with bad decision), bad decision, respond after cancel.
+        cancel_invite = _assert_ok(
+            alice.request("GROUP_INVITE", {"groupId": gid, "username": "inv_dave", "message": "again"}),
+        )["inviteId"]
+        _recv_event(dave, "INVITE_RECEIVED")
+        _assert_err(
+            carol.request(
+                "GROUP_INVITE_RESPOND", {"inviteId": cancel_invite, "decision": "MAYBE"},
+            ),
+            "FORBIDDEN_NOT_INVITEE",
+        )
+        _assert_err(
+            dave.request("GROUP_INVITE_RESPOND", {"inviteId": cancel_invite, "decision": "MAYBE"}),
+            "BAD_REQUEST",
+        )
+        cancelled = _assert_ok(alice.request("GROUP_INVITE_CANCEL", {"inviteId": cancel_invite}))
+        assert cancelled == {
+            "inviteId": cancel_invite,
+            "groupId": gid,
+            "inviteeUserId": dave_user["userId"],
+            "status": "CANCELLED",
+        }
+        dave_cancelled = _recv_event(dave, "INVITE_CANCELLED")
+        assert dave_cancelled == {
+            "inviteId": cancel_invite,
+            "groupId": gid,
+            "groupName": "inv-grp",
+        }
+        _assert_err(
+            dave.request("GROUP_INVITE_RESPOND", {"inviteId": cancel_invite, "decision": "ACCEPT"}),
+            "INVITE_ALREADY_RESPONDED",
+        )
+
+        # Re-invite after cancel is allowed; Dave accepts this time.
+        reinvite = _assert_ok(
+            alice.request("GROUP_INVITE", {"groupId": gid, "username": "inv_dave", "message": "last chance"}),
+        )
+        assert reinvite["inviteId"] != cancel_invite
+        assert reinvite["status"] == "PENDING"
+        _recv_event(dave, "INVITE_RECEIVED")
+        final_accept = _assert_ok(
+            dave.request("GROUP_INVITE_RESPOND", {"inviteId": reinvite["inviteId"], "decision": "ACCEPT"}),
+        )
+        assert final_accept["status"] == "ACCEPTED"
+        _recv_event(alice, "INVITE_ACCEPTED")
+        _recv_event(alice, "GROUP_MEMBER_JOINED")
+        _recv_event(bob, "GROUP_MEMBER_JOINED")
+        _recv_event(carol, "GROUP_MEMBER_JOINED")
+
+        # GROUP_INVITE_MINE (default ALL) and GROUP_INVITE_LIST (default PENDING, admin-only).
+        mine = _assert_ok(dave.request("GROUP_INVITE_MINE", {}))
+        assert [(i["inviteId"], i["status"]) for i in mine["invites"]] == [
+            (dave_invite, "REJECTED"),
+            (cancel_invite, "CANCELLED"),
+            (reinvite["inviteId"], "ACCEPTED"),
+        ]
+        assert mine["invites"][0]["respondedAt"] is not None
+        assert mine["invites"][0]["groupName"] == "inv-grp"
+
+        admin_list_pending = _assert_ok(alice.request("GROUP_INVITE_LIST", {"groupId": gid}))
+        assert admin_list_pending["groupId"] == gid
+        assert admin_list_pending["invites"] == []
+
+        admin_list_all = _assert_ok(alice.request("GROUP_INVITE_LIST", {"groupId": gid, "status": "ALL"}))
+        assert [i["inviteId"] for i in admin_list_all["invites"]] == [
+            invite_id,
+            dave_invite,
+            cancel_invite,
+            reinvite["inviteId"],
+        ]
+        listed = admin_list_all["invites"][0]
+        assert listed == {
+            "inviteId": invite_id,
+            "inviteeUserId": carol_user["userId"],
+            "username": "inv_carol",
+            "fullName": "Inv Carol",
+            "message": "Welcome aboard",
+            "status": "ACCEPTED",
+            "createdAt": listed["createdAt"],
+            "respondedAt": listed["respondedAt"],
+        }
+        _assert_err(
+            bob.request("GROUP_INVITE_LIST", {"groupId": gid, "status": "ALL"}),
+            "FORBIDDEN_NOT_ADMIN",
+        )
+        _assert_err(
+            alice.request("GROUP_INVITE_LIST", {"groupId": gid, "status": "BOGUS"}),
+            "BAD_REQUEST",
+        )
+        _assert_err(
+            dave.request("GROUP_INVITE_MINE", {"status": "BOGUS"}),
+            "BAD_REQUEST",
+        )
+
+
+def test_group_invite_unauthenticated_over_wire(server_factory) -> None:
+    server = server_factory()
+    with RawWireClient(server.host, server.port).connect() as guest:
+        _assert_ok(guest.hello(req_id="guest-hello"), "guest-hello")
+        for cmd, payload in [
+            ("GROUP_INVITE", {"groupId": 1, "username": "x", "message": ""}),
+            ("GROUP_INVITE_MINE", {}),
+            ("GROUP_INVITE_LIST", {"groupId": 1}),
+            ("GROUP_INVITE_RESPOND", {"inviteId": 1, "decision": "ACCEPT"}),
+            ("GROUP_INVITE_CANCEL", {"inviteId": 1}),
+        ]:
+            _assert_err(guest.request(cmd, payload), "UNAUTHENTICATED")
+
+
 def test_paginated_event_sync_after_offline_changes(server_factory) -> None:
     server = server_factory()
     with RawWireClient(server.host, server.port).connect() as admin:

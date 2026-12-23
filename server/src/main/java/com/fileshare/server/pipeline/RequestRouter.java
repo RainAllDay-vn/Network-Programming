@@ -10,6 +10,7 @@ import com.fileshare.server.net.Envelope;
 import com.fileshare.server.net.JsonCodec;
 import com.fileshare.server.net.LtvFrame;
 import com.fileshare.server.net.SessionRegistry;
+import com.fileshare.server.storage.AuditLogger;
 import com.fileshare.server.storage.DownloadStreamer;
 import com.fileshare.server.storage.EventRecord;
 import com.fileshare.server.storage.EventStore;
@@ -17,6 +18,7 @@ import com.fileshare.server.storage.FileEntryRecord;
 import com.fileshare.server.storage.FileMetadataStore;
 import com.fileshare.server.storage.GroupRecord;
 import com.fileshare.server.storage.GroupStore;
+import com.fileshare.server.storage.InviteStatus;
 import com.fileshare.server.storage.JoinRequestStatus;
 import com.fileshare.server.storage.UploadSession;
 import com.fileshare.server.storage.UploadStagingManager;
@@ -60,6 +62,11 @@ public final class RequestRouter {
             "GROUP_JOIN_CANCEL",
             "GROUP_JOIN_LIST",
             "GROUP_JOIN_REVIEW",
+            "GROUP_INVITE",
+            "GROUP_INVITE_MINE",
+            "GROUP_INVITE_LIST",
+            "GROUP_INVITE_RESPOND",
+            "GROUP_INVITE_CANCEL",
             "GROUP_LEAVE",
             "GROUP_KICK",
             "GROUP_TRANSFER_ADMIN",
@@ -69,6 +76,7 @@ public final class RequestRouter {
             "FILE_SEARCH",
             "ENTRY_RENAME",
             "ENTRY_MOVE",
+            "ENTRY_COPY",
             "ENTRY_DELETE",
             "FILE_UPLOAD_INIT",
             "FILE_UPLOAD_FINISH",
@@ -85,6 +93,7 @@ public final class RequestRouter {
     private final EventStore eventStore;
     private final SessionRegistry sessionRegistry;
     private final RbacGuard rbacGuard;
+    private final AuditLogger auditLogger;
 
     public RequestRouter(
             UserStore userStore,
@@ -137,6 +146,30 @@ public final class RequestRouter {
             EventStore eventStore,
             SessionRegistry sessionRegistry,
             RbacGuard rbacGuard) {
+        this(
+                userStore,
+                groupStore,
+                fileMetadataStore,
+                lockManager,
+                uploadStagingManager,
+                downloadStreamer,
+                eventStore,
+                sessionRegistry,
+                rbacGuard,
+                AuditLogger.DISABLED);
+    }
+
+    public RequestRouter(
+            UserStore userStore,
+            GroupStore groupStore,
+            FileMetadataStore fileMetadataStore,
+            PathLockManager lockManager,
+            UploadStagingManager uploadStagingManager,
+            DownloadStreamer downloadStreamer,
+            EventStore eventStore,
+            SessionRegistry sessionRegistry,
+            RbacGuard rbacGuard,
+            AuditLogger auditLogger) {
         this.userStore = Objects.requireNonNull(userStore, "userStore");
         this.groupStore = Objects.requireNonNull(groupStore, "groupStore");
         this.fileMetadataStore = Objects.requireNonNull(fileMetadataStore, "fileMetadataStore");
@@ -146,6 +179,7 @@ public final class RequestRouter {
         this.eventStore = Objects.requireNonNull(eventStore, "eventStore");
         this.sessionRegistry = sessionRegistry;
         this.rbacGuard = Objects.requireNonNull(rbacGuard, "rbacGuard");
+        this.auditLogger = auditLogger == null ? AuditLogger.DISABLED : auditLogger;
     }
 
     public RouteResult route(ClientSession session, Envelope request) {
@@ -159,17 +193,29 @@ public final class RequestRouter {
         String reqId = request.reqId();
         String cmd = request.cmd();
 
+        // Actor identity is captured BEFORE dispatch: login binds a user and logout clears one,
+        // so post-dispatch session state cannot be trusted to identify the actor.
+        boolean wasAuthenticated = session.isAuthenticated();
+        long preActorId = wasAuthenticated && session.userId() != null ? session.userId() : 0L;
+        boolean selfNamedAuth = !wasAuthenticated
+                && ("AUTH_REGISTER".equals(cmd) || "AUTH_LOGIN".equals(cmd));
+        String actorName = wasAuthenticated
+                ? session.username()
+                : (selfNamedAuth ? readTextField(request.payload(), "username") : null);
+
         if (!KNOWN_COMMANDS.contains(cmd)) {
-            return RouteResult.replyOnly(
-                    Envelope.error(reqId, "UNKNOWN_COMMAND", "Unsupported command: " + cmd));
+            Envelope error = Envelope.error(reqId, "UNKNOWN_COMMAND", "Unsupported command: " + cmd);
+            auditRequest(preActorId, actorName, cmd, request.payload(), error);
+            return RouteResult.replyOnly(error);
         }
 
         Optional<Envelope> denied = rbacGuard.authorize(session, reqId, cmd);
         if (denied.isPresent()) {
+            auditRequest(preActorId, actorName, cmd, request.payload(), denied.get());
             return RouteResult.replyOnly(denied.get());
         }
 
-        return switch (cmd) {
+        RouteResult result = switch (cmd) {
             case "HELLO" -> RouteResult.replyOnly(handleHello(session, reqId, request.payload()));
             case "HEARTBEAT_PING" -> RouteResult.replyOnly(handleHeartbeatPing(reqId, request.payload()));
             case "AUTH_REGISTER" -> RouteResult.replyOnly(handleAuthRegister(reqId, request.payload()));
@@ -187,6 +233,11 @@ public final class RequestRouter {
             case "GROUP_JOIN_CANCEL" -> handleGroupJoinCancel(session, reqId, request.payload());
             case "GROUP_JOIN_LIST" -> RouteResult.replyOnly(handleGroupJoinList(session, reqId, request.payload()));
             case "GROUP_JOIN_REVIEW" -> handleGroupJoinReview(session, reqId, request.payload());
+            case "GROUP_INVITE" -> handleGroupInvite(session, reqId, request.payload());
+            case "GROUP_INVITE_MINE" -> RouteResult.replyOnly(handleGroupInviteMine(session, reqId, request.payload()));
+            case "GROUP_INVITE_LIST" -> RouteResult.replyOnly(handleGroupInviteList(session, reqId, request.payload()));
+            case "GROUP_INVITE_RESPOND" -> handleGroupInviteRespond(session, reqId, request.payload());
+            case "GROUP_INVITE_CANCEL" -> handleGroupInviteCancel(session, reqId, request.payload());
             case "GROUP_LEAVE" -> handleGroupLeave(session, reqId, request.payload());
             case "GROUP_KICK" -> handleGroupKick(session, reqId, request.payload());
             case "GROUP_TRANSFER_ADMIN" -> handleGroupTransferAdmin(session, reqId, request.payload());
@@ -196,6 +247,7 @@ public final class RequestRouter {
             case "FILE_SEARCH" -> RouteResult.replyOnly(handleFileSearch(session, reqId, request.payload()));
             case "ENTRY_RENAME" -> handleEntryRename(session, reqId, request.payload());
             case "ENTRY_MOVE" -> handleEntryMove(session, reqId, request.payload());
+            case "ENTRY_COPY" -> handleEntryCopy(session, reqId, request.payload());
             case "ENTRY_DELETE" -> handleEntryDelete(session, reqId, request.payload());
             case "FILE_UPLOAD_INIT" -> RouteResult.replyOnly(handleUploadInit(session, reqId, request.payload()));
             case "FILE_UPLOAD_FINISH" -> handleUploadFinish(session, reqId, request.payload());
@@ -205,6 +257,17 @@ public final class RequestRouter {
             default -> RouteResult.replyOnly(
                     Envelope.error(reqId, "UNKNOWN_COMMAND", "Unsupported command: " + cmd));
         };
+
+        // HELLO/HEARTBEAT_PING are protocol noise; everything else gets exactly one audit row.
+        if (!"HELLO".equals(cmd) && !"HEARTBEAT_PING".equals(cmd)) {
+            long actorId = preActorId;
+            if (selfNamedAuth && result.response().isOk()
+                    && session.isAuthenticated() && session.userId() != null) {
+                actorId = session.userId();
+            }
+            auditRequest(actorId, actorName, cmd, request.payload(), result.response());
+        }
+        return result;
     }
 
     /**
@@ -216,6 +279,15 @@ public final class RequestRouter {
         UUID transferId = frame.transferId();
         if (!session.isAuthenticated()) {
             uploadStagingManager.abortConnectionTransfers(session.connId());
+            auditLogger.record(
+                    session.userId() != null ? session.userId() : 0L,
+                    session.username(),
+                    "UPLOAD_CHUNK",
+                    transferId.toString(),
+                    0L,
+                    "DENIED",
+                    "UNAUTHENTICATED",
+                    "Binary chunk received without authentication.");
             return Optional.of(transferFailedEvent(
                     transferId,
                     "UNAUTHENTICATED",
@@ -232,8 +304,98 @@ public final class RequestRouter {
             if ("INVALID_OFFSET".equals(e.errorCode()) || "SIZE_MISMATCH".equals(e.errorCode())) {
                 uploadStagingManager.abortConnectionTransfers(session.connId());
             }
+            auditLogger.record(
+                    session.userId(),
+                    session.username(),
+                    "UPLOAD_CHUNK",
+                    transferId.toString(),
+                    activeUploadGroupId(session.connId()),
+                    "ERROR",
+                    e.errorCode(),
+                    e.getMessage());
             return Optional.of(transferFailedEvent(transferId, e.errorCode(), e.getMessage()));
         }
+    }
+
+    private void auditRequest(
+            long actorUserId, String actorUsername, String cmd, JsonNode payload, Envelope response) {
+        String errorCode = response.error() != null ? response.error().code() : "";
+        String outcome = resolveOutcome(response.isOk(), errorCode);
+        String detail = response.error() != null && response.error().message() != null
+                ? response.error().message()
+                : "";
+        auditLogger.record(
+                actorUserId,
+                actorUsername,
+                cmd,
+                extractTarget(payload),
+                extractGroupId(payload),
+                outcome,
+                errorCode,
+                detail);
+    }
+
+    private static String resolveOutcome(boolean ok, String errorCode) {
+        if (ok) {
+            return "OK";
+        }
+        return switch (errorCode == null ? "" : errorCode) {
+            case "HANDSHAKE_REQUIRED",
+                 "UNAUTHENTICATED",
+                 "FORBIDDEN_NOT_MEMBER",
+                 "FORBIDDEN_NOT_ADMIN",
+                 "UNKNOWN_COMMAND" -> "DENIED";
+            default -> "ERROR";
+        };
+    }
+
+    /**
+     * Concise, secret-free target descriptor. Password, hash, and token fields are never read.
+     */
+    private static String extractTarget(JsonNode payload) {
+        String path = readTextField(payload, "path");
+        if (path != null) {
+            return path;
+        }
+        Long targetUserId = readPositiveLongField(payload, "targetUserId");
+        if (targetUserId != null) {
+            return "user:" + targetUserId;
+        }
+        String username = readTextField(payload, "username");
+        if (username != null) {
+            return username;
+        }
+        String groupName = readTextField(payload, "groupName");
+        if (groupName != null) {
+            return groupName;
+        }
+        Long joinRequestId = readPositiveLongField(payload, "joinRequestId");
+        if (joinRequestId != null) {
+            return "joinRequest:" + joinRequestId;
+        }
+        UUID transferId = readUuidField(payload, "transferId");
+        if (transferId != null) {
+            return transferId.toString();
+        }
+        Long groupId = readPositiveLongField(payload, "groupId");
+        if (groupId != null) {
+            return "group:" + groupId;
+        }
+        return "";
+    }
+
+    private static long extractGroupId(JsonNode payload) {
+        Long groupId = readPositiveLongField(payload, "groupId");
+        return groupId != null ? groupId : 0L;
+    }
+
+    private long activeUploadGroupId(String connId) {
+        for (UploadStagingManager.ActiveUploadSummary upload : uploadStagingManager.activeUploads()) {
+            if (upload.connId().equals(connId)) {
+                return upload.groupId();
+            }
+        }
+        return 0L;
     }
 
     public void onSessionClosed(ClientSession session) {
@@ -735,6 +897,195 @@ public final class RequestRouter {
         }
     }
 
+    private RouteResult handleGroupInvite(ClientSession session, String reqId, JsonNode payload) {
+        Long groupId = readPositiveLongField(payload, "groupId");
+        if (groupId == null) {
+            return RouteResult.replyOnly(Envelope.error(
+                    reqId, "BAD_REQUEST", "GROUP_INVITE requires positive numeric 'groupId'."));
+        }
+        String username = readTextField(payload, "username");
+        if (username == null) {
+            return RouteResult.replyOnly(Envelope.error(
+                    reqId, "BAD_REQUEST", "GROUP_INVITE requires string 'username'."));
+        }
+        if (hasNonNullField(payload, "message") && readTextField(payload, "message") == null) {
+            return RouteResult.replyOnly(Envelope.error(reqId, "BAD_REQUEST", "'message' must be a string."));
+        }
+        String message = readTextField(payload, "message");
+
+        try {
+            GroupStore.CreateInviteResult res = groupStore.createInvite(groupId, session.userId(), username, message);
+
+            ObjectNode resp = JsonCodec.newObject();
+            resp.put("inviteId", res.invite().inviteId());
+            resp.put("groupId", res.group().groupId());
+            resp.put("inviteeUserId", res.invitee().userId());
+            resp.put("inviteeUsername", res.invitee().username());
+            resp.put("status", res.invite().status().name());
+
+            ObjectNode eventPayload = JsonCodec.newObject();
+            eventPayload.put("inviteId", res.invite().inviteId());
+            eventPayload.put("groupId", res.group().groupId());
+            eventPayload.put("groupName", res.group().groupName());
+            eventPayload.put("inviterUsername", session.username());
+            eventPayload.put("message", res.invite().message());
+
+            List<OutboundEvent> events = persistForUsers(
+                    List.of(res.invitee().userId()), "INVITE_RECEIVED", eventPayload);
+            return new RouteResult(Envelope.ok(reqId, resp), events);
+        } catch (GroupStore.GroupStoreException e) {
+            return RouteResult.replyOnly(Envelope.error(reqId, e.errorCode(), e.getMessage()));
+        }
+    }
+
+    private Envelope handleGroupInviteMine(ClientSession session, String reqId, JsonNode payload) {
+        String status = null;
+        if (hasNonNullField(payload, "status")) {
+            status = readTextField(payload, "status");
+            if (status == null) {
+                return Envelope.error(reqId, "BAD_REQUEST", "'status' must be a string.");
+            }
+        }
+        try {
+            List<GroupStore.InviteSummary> list = groupStore.listMyInvites(session.userId(), status);
+            ObjectNode resp = JsonCodec.newObject();
+            ArrayNode arr = resp.putArray("invites");
+            for (GroupStore.InviteSummary invite : list) {
+                ObjectNode item = arr.addObject();
+                item.put("inviteId", invite.inviteId());
+                item.put("groupId", invite.groupId());
+                item.put("groupName", invite.groupName());
+                item.put("message", invite.message());
+                item.put("status", invite.status().name());
+                item.put("createdAt", invite.createdAt());
+                if (invite.respondedAt() != null) {
+                    item.put("respondedAt", invite.respondedAt());
+                } else {
+                    item.putNull("respondedAt");
+                }
+            }
+            return Envelope.ok(reqId, resp);
+        } catch (GroupStore.GroupStoreException e) {
+            return Envelope.error(reqId, e.errorCode(), e.getMessage());
+        }
+    }
+
+    private Envelope handleGroupInviteList(ClientSession session, String reqId, JsonNode payload) {
+        GroupGuardResult guard = requireGroupAdmin(session, reqId, "GROUP_INVITE_LIST", payload);
+        if (guard.error() != null) {
+            return guard.error();
+        }
+        long groupId = guard.groupId();
+
+        String status = null;
+        if (hasNonNullField(payload, "status")) {
+            status = readTextField(payload, "status");
+            if (status == null) {
+                return Envelope.error(reqId, "BAD_REQUEST", "'status' must be a string.");
+            }
+        }
+
+        try {
+            List<GroupStore.InviteSummary> list = groupStore.listInvites(groupId, session.userId(), status);
+            ObjectNode resp = JsonCodec.newObject();
+            resp.put("groupId", groupId);
+            ArrayNode arr = resp.putArray("invites");
+            for (GroupStore.InviteSummary invite : list) {
+                ObjectNode item = arr.addObject();
+                item.put("inviteId", invite.inviteId());
+                item.put("inviteeUserId", invite.inviteeUserId());
+                item.put("username", invite.username());
+                item.put("fullName", invite.fullName());
+                item.put("message", invite.message());
+                item.put("status", invite.status().name());
+                item.put("createdAt", invite.createdAt());
+                if (invite.respondedAt() != null) {
+                    item.put("respondedAt", invite.respondedAt());
+                } else {
+                    item.putNull("respondedAt");
+                }
+            }
+            return Envelope.ok(reqId, resp);
+        } catch (GroupStore.GroupStoreException e) {
+            return Envelope.error(reqId, e.errorCode(), e.getMessage());
+        }
+    }
+
+    private RouteResult handleGroupInviteRespond(ClientSession session, String reqId, JsonNode payload) {
+        Long inviteId = readPositiveLongField(payload, "inviteId");
+        if (inviteId == null) {
+            return RouteResult.replyOnly(Envelope.error(
+                    reqId, "BAD_REQUEST", "GROUP_INVITE_RESPOND requires positive numeric 'inviteId'."));
+        }
+        String decision = readTextField(payload, "decision");
+
+        try {
+            GroupStore.RespondInviteResult res = groupStore.respondToInvite(inviteId, session.userId(), decision);
+
+            ObjectNode resp = JsonCodec.newObject();
+            resp.put("inviteId", res.invite().inviteId());
+            resp.put("groupId", res.group().groupId());
+            resp.put("userId", res.invite().inviteeUserId());
+            resp.put("status", res.invite().status().name());
+
+            ObjectNode adminEventPayload = JsonCodec.newObject();
+            adminEventPayload.put("inviteId", res.invite().inviteId());
+            adminEventPayload.put("groupId", res.group().groupId());
+            adminEventPayload.put("groupName", res.group().groupName());
+            adminEventPayload.put("inviteeUserId", res.invitee().userId());
+            adminEventPayload.put("inviteeUsername", res.invitee().username());
+
+            String eventName = res.invite().status() == InviteStatus.ACCEPTED
+                    ? "INVITE_ACCEPTED"
+                    : "INVITE_REJECTED";
+            List<OutboundEvent> events = new ArrayList<>(
+                    persistForUsers(List.of(res.group().adminUserId()), eventName, adminEventPayload));
+
+            if (res.invite().status() == InviteStatus.ACCEPTED) {
+                ObjectNode joinedPayload = JsonCodec.newObject();
+                joinedPayload.put("groupId", res.group().groupId());
+                joinedPayload.put("groupName", res.group().groupName());
+                joinedPayload.put("userId", res.invitee().userId());
+                joinedPayload.put("username", res.invitee().username());
+                joinedPayload.put("byUser", res.invitee().username());
+
+                events.addAll(persistForOtherMembers(
+                        res.group().groupId(), res.invitee().userId(), "GROUP_MEMBER_JOINED", joinedPayload));
+            }
+            return new RouteResult(Envelope.ok(reqId, resp), events);
+        } catch (GroupStore.GroupStoreException e) {
+            return RouteResult.replyOnly(Envelope.error(reqId, e.errorCode(), e.getMessage()));
+        }
+    }
+
+    private RouteResult handleGroupInviteCancel(ClientSession session, String reqId, JsonNode payload) {
+        Long inviteId = readPositiveLongField(payload, "inviteId");
+        if (inviteId == null) {
+            return RouteResult.replyOnly(Envelope.error(
+                    reqId, "BAD_REQUEST", "GROUP_INVITE_CANCEL requires positive numeric 'inviteId'."));
+        }
+
+        try {
+            GroupStore.CancelInviteResult res = groupStore.cancelInvite(inviteId, session.userId());
+            ObjectNode resp = JsonCodec.newObject();
+            resp.put("inviteId", res.invite().inviteId());
+            resp.put("groupId", res.group().groupId());
+            resp.put("inviteeUserId", res.invitee().userId());
+            resp.put("status", res.invite().status().name());
+
+            ObjectNode eventPayload = JsonCodec.newObject();
+            eventPayload.put("inviteId", res.invite().inviteId());
+            eventPayload.put("groupId", res.group().groupId());
+            eventPayload.put("groupName", res.group().groupName());
+
+            List<OutboundEvent> events = persistForUsers(
+                    List.of(res.invitee().userId()), "INVITE_CANCELLED", eventPayload);
+            return new RouteResult(Envelope.ok(reqId, resp), events);
+        } catch (GroupStore.GroupStoreException e) {
+            return RouteResult.replyOnly(Envelope.error(reqId, e.errorCode(), e.getMessage()));
+        }
+    }
+
     private RouteResult handleGroupLeave(ClientSession session, String reqId, JsonNode payload) {
         GroupGuardResult guard = requireGroupMember(session, reqId, "GROUP_LEAVE", payload);
         if (guard.error() != null) {
@@ -1195,6 +1546,83 @@ public final class RequestRouter {
 
         List<OutboundEvent> events = persistForOtherMembers(
                 groupId, session.userId(), "GROUP_ENTRY_MOVED", eventPayload);
+        return new RouteResult(Envelope.ok(reqId, resp), events);
+    }
+
+    private RouteResult handleEntryCopy(ClientSession session, String reqId, JsonNode payload) {
+        GroupGuardResult guard = requireGroupAdmin(session, reqId, "ENTRY_COPY", payload);
+        if (guard.error() != null) {
+            return RouteResult.replyOnly(guard.error());
+        }
+        long groupId = guard.groupId();
+
+        String rawPath = readTextField(payload, "path");
+        String rawDestPath = readTextField(payload, "destPath");
+        if (rawPath == null || rawDestPath == null) {
+            return RouteResult.replyOnly(Envelope.error(
+                    reqId, "BAD_REQUEST", "ENTRY_COPY requires 'groupId', 'path', and 'destPath'."));
+        }
+
+        try {
+            FileMetadataStore.ResolvedPath source = fileMetadataStore.resolveSafePath(groupId, rawPath);
+            FileMetadataStore.ResolvedPath dest = fileMetadataStore.resolveSafePath(groupId, rawDestPath);
+            String srcPath = source.virtualPath();
+            String dstPath = dest.virtualPath();
+
+            if ("/".equals(srcPath) || "/".equals(dstPath)) {
+                return RouteResult.replyOnly(Envelope.error(reqId, "INVALID_PATH", "Cannot copy group root '/'."));
+            }
+            if (dstPath.startsWith(srcPath + "/")) {
+                return RouteResult.replyOnly(Envelope.error(
+                        reqId, "INVALID_PATH", "Cannot copy an entry into its own descendant: " + dstPath));
+            }
+            // If source and dest overlap via equality or dest being an ancestor of source, delegate directly so
+            // copyEntry reports NOT_FOUND or ALREADY_EXISTS without spurious LOCK_CONFLICT from tryMoveWriteLock.
+            if (dstPath.equals(srcPath) || srcPath.startsWith(dstPath + "/")) {
+                FileMetadataStore.CopyResult res =
+                        fileMetadataStore.copyEntry(groupId, srcPath, dstPath, session.username());
+                return buildCopyRouteResult(session, reqId, groupId, res);
+            }
+
+            Optional<PathLockManager.LockLease> moveLock =
+                    lockManager.tryMoveWriteLock(groupId, srcPath, dstPath);
+            if (moveLock.isEmpty()) {
+                return RouteResult.replyOnly(Envelope.error(
+                        reqId, "LOCK_CONFLICT", "Source or destination path is busy with another active operation."));
+            }
+
+            try (PathLockManager.LockLease ignored = moveLock.get()) {
+                FileMetadataStore.CopyResult res =
+                        fileMetadataStore.copyEntry(groupId, srcPath, dstPath, session.username());
+                return buildCopyRouteResult(session, reqId, groupId, res);
+            }
+        } catch (FileMetadataStore.FileStoreException e) {
+            return RouteResult.replyOnly(Envelope.error(reqId, e.errorCode(), e.getMessage()));
+        }
+    }
+
+    private RouteResult buildCopyRouteResult(
+            ClientSession session, String reqId, long groupId, FileMetadataStore.CopyResult res) {
+        ObjectNode resp = JsonCodec.newObject();
+        resp.put("groupId", groupId);
+        resp.put("srcPath", res.srcPath());
+        resp.put("destPath", res.destPath());
+        resp.put("isDir", res.isDir());
+        resp.put("size", res.size());
+        resp.put("sha256", res.sha256());
+        resp.put("modifiedAt", res.modifiedAt());
+
+        ObjectNode eventPayload = JsonCodec.newObject();
+        eventPayload.put("groupId", groupId);
+        eventPayload.put("srcPath", res.srcPath());
+        eventPayload.put("destPath", res.destPath());
+        eventPayload.put("isDir", res.isDir());
+        eventPayload.put("size", res.size());
+        eventPayload.put("sha256", res.sha256());
+        eventPayload.put("byUser", session.username());
+
+        List<OutboundEvent> events = persistForOtherMembers(
+                groupId, session.userId(), "GROUP_ENTRY_COPIED", eventPayload);
         return new RouteResult(Envelope.ok(reqId, resp), events);
     }
 

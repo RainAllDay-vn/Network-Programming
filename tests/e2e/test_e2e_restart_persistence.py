@@ -81,3 +81,65 @@ def test_e2e_restart_persistence(server_factory, client_factory, tmp_path):
     assert reader.quit() == 0
     assert observer2.quit() == 0
     server2.stop()
+
+
+@pytest.mark.e2e
+def test_e2e_pending_invite_persists_across_server_restart(server_factory, client_factory, tmp_path):
+    storage_dir = tmp_path / "invite_storage"
+    server1 = server_factory(storage_dir=storage_dir)
+    admin = client_factory(server1.port, name="inv_admin")
+    invitee = client_factory(server1.port, name="inv_user")
+
+    connect_and_login(admin, "127.0.0.1", server1.port, "inv_admin", "pass1234", "Inv Admin")
+    connect_and_login(invitee, "127.0.0.1", server1.port, "inv_user", "pass1234", "Inv User")
+
+    group_id = extract_json_int(admin.send_command("gcreate persist_inv Durable invites"), "groupId")
+    inv_out = admin.send_command(f"ginvite {group_id} inv_user Survive the restart")
+    assert "[CLIENT] GROUP_INVITE OK" in inv_out
+    invite_id = extract_json_int(inv_out, "inviteId")
+
+    assert invitee.quit() == 0
+    assert admin.quit() == 0
+    server1.stop()
+
+    # Restart a fresh ServerMain on the same --storage directory; the pending invite survives.
+    server2 = server_factory(storage_dir=storage_dir)
+    invitee2 = client_factory(server2.port, name="inv_user_after")
+    assert f"[CLIENT] Connected to 127.0.0.1:{server2.port}" in invitee2.send_command(
+        f"connect 127.0.0.1 {server2.port}"
+    )
+    login_out = invitee2.send_command("login inv_user pass1234")
+    assert "[CLIENT] AUTH_LOGIN OK" in login_out
+    # The auto EVENT_SYNC on login replays the persisted INVITE_RECEIVED event.
+    assert (
+        f'[NOTIFICATION] New invite #{invite_id} for group #{group_id} (persist_inv) '
+        f'from inv_admin: "Survive the restart"'
+    ) in login_out
+    assert "[CLIENT] EVENT_SYNC complete" in login_out
+
+    mine_out = invitee2.send_command("myinvites")
+    assert "[CLIENT] GROUP_INVITE_MINE OK" in mine_out
+    assert str(invite_id) in mine_out
+    assert "persist_inv" in mine_out
+
+    accept_out = invitee2.send_command(f"irespond {invite_id} ACCEPT")
+    assert "[CLIENT] GROUP_INVITE_RESPOND OK" in accept_out
+    assert '"status":"ACCEPTED"' in accept_out
+
+    admin2 = client_factory(server2.port, name="inv_admin_after")
+    connect_and_login(
+        admin2,
+        "127.0.0.1",
+        server2.port,
+        "inv_admin",
+        "pass1234",
+        "Inv Admin",
+        register=False,
+    )
+    members_out = admin2.send_command(f"gmembers {group_id}")
+    assert "inv_user" in members_out
+    assert "MEMBER" in members_out
+
+    assert invitee2.quit() == 0
+    assert admin2.quit() == 0
+    server2.stop()

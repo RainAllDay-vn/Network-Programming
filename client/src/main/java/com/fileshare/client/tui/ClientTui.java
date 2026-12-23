@@ -193,6 +193,12 @@ public final class ClientTui {
                     case "32", "del" -> handleEntryDelete(parts);
                     case "33", "sync" -> handleSync(parts);
                     case "34", "events", "notif" -> handleEvents();
+                    case "35", "cp" -> handleEntryCopy(parts);
+                    case "36", "ginvite" -> handleGroupInvite(parts);
+                    case "37", "myinvites" -> handleGroupInviteMine(parts);
+                    case "38", "irespond" -> handleGroupInviteRespond(parts);
+                    case "39", "icancel" -> handleGroupInviteCancel(parts);
+                    case "40", "ginvites" -> handleGroupInviteList(parts);
                     case "clear", "cls" -> clearScreenManual();
                     case "pwd", "status" -> handleStatus();
                     case "help", "h", "?" -> printMenu();
@@ -263,6 +269,36 @@ public final class ClientTui {
                         payload.path("groupId").asLong(),
                         payload.path("groupName").asText());
             }
+            case "INVITE_RECEIVED" -> String.format(
+                    "[NOTIFICATION] New invite #%d for group #%d (%s) from %s: \"%s\"",
+                    payload.path("inviteId").asLong(),
+                    payload.path("groupId").asLong(),
+                    payload.path("groupName").asText(),
+                    payload.path("inviterUsername").asText(),
+                    payload.path("message").asText(""));
+            case "INVITE_ACCEPTED" -> {
+                clientState.invalidateGroupCache();
+                if (!fromSync) {
+                    scheduleGroupCacheRefresh();
+                }
+                yield String.format(
+                        "[NOTIFICATION] Invite #%d for group #%d (%s) was ACCEPTED by %s.",
+                        payload.path("inviteId").asLong(),
+                        payload.path("groupId").asLong(),
+                        payload.path("groupName").asText(),
+                        payload.path("inviteeUsername").asText());
+            }
+            case "INVITE_REJECTED" -> String.format(
+                    "[NOTIFICATION] Invite #%d for group #%d (%s) was REJECTED by %s.",
+                    payload.path("inviteId").asLong(),
+                    payload.path("groupId").asLong(),
+                    payload.path("groupName").asText(),
+                    payload.path("inviteeUsername").asText());
+            case "INVITE_CANCELLED" -> String.format(
+                    "[NOTIFICATION] Invite #%d for group #%d (%s) was cancelled.",
+                    payload.path("inviteId").asLong(),
+                    payload.path("groupId").asLong(),
+                    payload.path("groupName").asText());
             case "GROUP_MEMBER_JOINED" -> String.format(
                     "[NOTIFICATION] User %s joined group #%d (%s) (approved by %s).",
                     payload.path("username").asText(),
@@ -387,6 +423,19 @@ public final class ClientTui {
                 yield String.format(
                         "[NOTIFICATION] Group #%d %s '%s' deleted by %s.",
                         gid, kind, delPath, payload.path("byUser").asText());
+            }
+            case "GROUP_ENTRY_COPIED" -> {
+                long gid = payload.path("groupId").asLong();
+                String srcPath = payload.path("srcPath").asText();
+                String copiedDestPath = payload.path("destPath").asText();
+                clientState.invalidateDirectoryCache(gid);
+                if (!fromSync) {
+                    scheduleActiveDirectoryRefresh(gid);
+                }
+                String kind = payload.path("isDir").asBoolean(false) ? "folder" : "file";
+                yield String.format(
+                        "[NOTIFICATION] Group #%d %s copied '%s' -> '%s' by %s.",
+                        gid, kind, srcPath, copiedDestPath, payload.path("byUser").asText());
             }
             case "TRANSFER_FAILED" -> String.format(
                     "[NOTIFICATION] Transfer failed (%s id=%s): code=%s message=%s",
@@ -910,6 +959,177 @@ public final class ClientTui {
         sendAndPrint("GROUP_JOIN_REVIEW", payload);
     }
 
+    private void handleGroupInvite(String[] parts) throws IOException {
+        if (!requireConnected()) {
+            return;
+        }
+        long groupId = resolvePositiveId(parts, 1, "Group ID: ");
+        if (groupId < 0) {
+            return;
+        }
+        String username;
+        String message;
+        if (parts.length >= 3) {
+            username = parts[2];
+            message = parts.length >= 4
+                    ? String.join(" ", Arrays.copyOfRange(parts, 3, parts.length))
+                    : "";
+        } else {
+            username = promptInput("Username to invite: ");
+            if (username == null || username.isBlank()) {
+                return;
+            }
+            message = promptInput("Invite message (optional): ");
+            if (message == null) {
+                return;
+            }
+        }
+
+        ObjectNode payload = JsonCodec.newObject();
+        payload.put("groupId", groupId);
+        payload.put("username", username.trim());
+        payload.put("message", message.trim());
+        sendAndPrint("GROUP_INVITE", payload);
+    }
+
+    private void handleGroupInviteMine(String[] parts) {
+        if (!requireConnected()) {
+            return;
+        }
+        ObjectNode payload = JsonCodec.newObject();
+        if (parts.length >= 2 && !parts[1].isBlank()) {
+            payload.put("status", parts[1].trim().toUpperCase());
+        }
+        Envelope response = sendAndPrint("GROUP_INVITE_MINE", payload);
+        if (response != null && response.isOk() && response.payload() != null) {
+            JsonNode invites = response.payload().path("invites");
+            synchronized (WireLogger.CONSOLE_LOCK) {
+                printTableHeaderLocked("My Invites (" + invites.size() + ")");
+                if (invites.isEmpty()) {
+                    printlnCountedLocked(style.dim(" (none)"));
+                } else {
+                    printlnCountedLocked(style.header(String.format(
+                            " %-9s %-8s %-20s %-18s %-10s %-16s %s",
+                            "INVITE_ID", "GROUP_ID", "GROUP_NAME", "MESSAGE", "STATUS", "CREATED",
+                            "RESPONDED")));
+                    for (JsonNode r : invites) {
+                        String invStatus = r.path("status").asText();
+                        String created = TIME_FMT.format(Instant.ofEpochMilli(r.path("createdAt").asLong(0L)));
+                        printlnCountedLocked(String.format(
+                                " %-9d %-8d %-20s %s %s %s %s",
+                                r.path("inviteId").asLong(),
+                                r.path("groupId").asLong(),
+                                r.path("groupName").asText(),
+                                style.dim(r.path("message").asText("")),
+                                TuiStyle.padCell(invStatus, 10, style.formatStatus(invStatus)),
+                                TuiStyle.padCell(created, 16, style.dim(created)),
+                                style.dim(formatTimestampOrNull(r.path("respondedAt")))));
+                    }
+                }
+                printRuleLocked();
+                System.out.flush();
+            }
+        }
+    }
+
+    private void handleGroupInviteRespond(String[] parts) throws IOException {
+        if (!requireConnected()) {
+            return;
+        }
+        long inviteId = resolvePositiveId(parts, 1, "Invite ID: ");
+        if (inviteId < 0) {
+            return;
+        }
+        String decision;
+        if (parts.length >= 3) {
+            decision = parts[2];
+        } else {
+            decision = promptInput("Decision (ACCEPT / REJECT): ");
+            if (decision == null) {
+                return;
+            }
+        }
+
+        ObjectNode payload = JsonCodec.newObject();
+        payload.put("inviteId", inviteId);
+        payload.put("decision", decision.trim().toUpperCase());
+        Envelope resp = sendAndPrint("GROUP_INVITE_RESPOND", payload);
+        if (resp != null && resp.isOk() && "ACCEPT".equals(decision.trim().toUpperCase())) {
+            clientState.invalidateGroupCache();
+        }
+    }
+
+    private void handleGroupInviteCancel(String[] parts) throws IOException {
+        if (!requireConnected()) {
+            return;
+        }
+        long inviteId = resolvePositiveId(parts, 1, "Invite ID to cancel: ");
+        if (inviteId < 0) {
+            return;
+        }
+        ObjectNode payload = JsonCodec.newObject();
+        payload.put("inviteId", inviteId);
+        sendAndPrint("GROUP_INVITE_CANCEL", payload);
+    }
+
+    private void handleGroupInviteList(String[] parts) throws IOException {
+        if (!requireConnected()) {
+            return;
+        }
+        long groupId;
+        int statusIdx;
+        if (parts.length >= 2) {
+            groupId = resolvePositiveId(parts, 1, "Group ID: ");
+            statusIdx = 2;
+        } else if (clientState.activeGroupId() != null) {
+            groupId = clientState.activeGroupId();
+            statusIdx = 1;
+        } else {
+            groupId = resolvePositiveId(parts, 1, "Group ID: ");
+            statusIdx = 2;
+        }
+        if (groupId < 0) {
+            return;
+        }
+
+        ObjectNode payload = JsonCodec.newObject();
+        payload.put("groupId", groupId);
+        if (parts.length > statusIdx && !parts[statusIdx].isBlank()) {
+            payload.put("status", parts[statusIdx].trim().toUpperCase());
+        }
+        Envelope response = sendAndPrint("GROUP_INVITE_LIST", payload);
+        if (response != null && response.isOk() && response.payload() != null) {
+            JsonNode invites = response.payload().path("invites");
+            synchronized (WireLogger.CONSOLE_LOCK) {
+                printTableHeaderLocked("Invites for Group #" + groupId + " (" + invites.size() + ")");
+                if (invites.isEmpty()) {
+                    printlnCountedLocked(style.dim(" (no matching invites)"));
+                } else {
+                    printlnCountedLocked(style.header(String.format(
+                            " %-9s %-8s %-14s %-18s %-14s %-10s %-16s %s",
+                            "INVITE_ID", "USER_ID", "USERNAME", "FULL_NAME", "MESSAGE", "STATUS",
+                            "CREATED", "RESPONDED")));
+                    for (JsonNode r : invites) {
+                        String invStatus = r.path("status").asText();
+                        String created = TIME_FMT.format(Instant.ofEpochMilli(r.path("createdAt").asLong(0L)));
+                        printlnCountedLocked(String.format(
+                                " %-9d %-8d %-14s %-18s %s %s %s %s",
+                                r.path("inviteId").asLong(),
+                                r.path("inviteeUserId").asLong(),
+                                r.path("username").asText(),
+                                r.path("fullName").asText(),
+                                style.dim(r.path("message").asText("")),
+                                TuiStyle.padCell(invStatus, 10, style.formatStatus(invStatus)),
+                                TuiStyle.padCell(created, 16, style.dim(created)),
+                                style.dim(formatTimestampOrNull(r.path("respondedAt")))));
+                    }
+                }
+                printRuleLocked();
+                System.out.flush();
+            }
+        }
+    }
+
     private void handleGroupMembers(String[] parts) throws IOException {
         if (!requireConnected()) {
             return;
@@ -1390,7 +1610,7 @@ public final class ClientTui {
         Path partPath = localDest.resolveSibling(localDest.getFileName().toString() + ".part");
         if (Files.exists(partPath)) {
             printLine(style.warn("[RESUME]") + " Found partial file ("
-                    + formatSizeSummary(Files.size(partPath)) + "), resuming download...");
+                    + Files.size(partPath) + " bytes), resuming download...");
         }
 
         long groupId = clientState.activeGroupId();
@@ -1591,6 +1811,39 @@ public final class ClientTui {
             String oldPath = resp.payload().path("oldPath").asText(resolvedSrc);
             String newPath = resp.payload().path("newPath").asText(resolvedDest);
             clientState.applyEntryMove(clientState.activeGroupId(), oldPath, newPath);
+        }
+    }
+
+    private void handleEntryCopy(String[] parts) throws IOException {
+        if (!requireActiveGroup()) {
+            return;
+        }
+        String rawPath;
+        String rawDestPath;
+        if (parts.length >= 3) {
+            rawPath = parts[1];
+            rawDestPath = parts[2];
+        } else {
+            rawPath = promptInput("Source entry path: ");
+            if (rawPath == null || rawPath.isBlank()) {
+                return;
+            }
+            rawDestPath = promptInput("Destination full path: ");
+            if (rawDestPath == null || rawDestPath.isBlank()) {
+                return;
+            }
+        }
+
+        String resolvedSrc = resolveClientPath(rawPath.trim(), false);
+        String resolvedDest = resolveClientPath(rawDestPath.trim(), false);
+        ObjectNode payload = JsonCodec.newObject();
+        payload.put("groupId", clientState.activeGroupId());
+        payload.put("path", resolvedSrc);
+        payload.put("destPath", resolvedDest);
+
+        Envelope resp = sendAndPrint("ENTRY_COPY", payload);
+        if (resp != null && resp.isOk()) {
+            clientState.invalidateDirectoryCache(clientState.activeGroupId());
         }
     }
 
@@ -1955,6 +2208,7 @@ public final class ClientTui {
     private static boolean isTableBackedCommand(String cmd) {
         return switch (cmd) {
             case "GROUP_LIST", "GROUP_JOIN_MINE", "GROUP_JOIN_LIST",
+                 "GROUP_INVITE_MINE", "GROUP_INVITE_LIST",
                  "GROUP_MEMBERS", "DIR_LIST", "ENTRY_INFO", "FILE_SEARCH" -> true;
             default -> false;
         };
@@ -2016,6 +2270,9 @@ public final class ClientTui {
             printlnCountedLocked("    " + menuItem("17", "gmembers [gid]", "18", "gleave [gid]",
                     "19", "kick <gid> <uid>"));
             printlnCountedLocked("    " + menuItem("20", "transferadmin <gid> <uid>", "21", "use <groupId>", "", ""));
+            printlnCountedLocked("    " + menuItem("36", "ginvite <gid> <user> [msg]",
+                    "37", "myinvites [status]", "38", "irespond <inviteId> [DEC]"));
+            printlnCountedLocked("    " + menuItem("39", "icancel <inviteId>", "40", "ginvites [gid] [st]", "", ""));
             printlnCountedLocked("  " + style.warn("[Files & Transfers]"));
             printlnCountedLocked("    " + menuItem("22", "ls [path]", "23", "cd <path|..|/>",
                     "24", "mkdir <path> [--parents]"));
@@ -2023,7 +2280,8 @@ public final class ClientTui {
                     "27", "upload <loc> [rem] [--overwrite]"));
             printlnCountedLocked("    " + menuItem("28", "download <rem> [loc] [--async]", "29", "dabort <transferId>",
                     "30", "rename <path> <newName>"));
-            printlnCountedLocked("    " + menuItem("31", "mv <path> <destPath>", "32", "del <path> [recursive]", "", ""));
+            printlnCountedLocked("    " + menuItem("31", "mv <path> <destPath>", "32", "del <path> [recursive]",
+                    "35", "cp <path> <destPath>"));
             printlnCountedLocked("  " + style.warn("[Sync & View]"));
             printlnCountedLocked("    " + menuItem("33", "sync [afterId] [limit]", "34", "events",
                     "0", "quit")
@@ -2189,9 +2447,9 @@ public final class ClientTui {
         } else if (out.startsWith("[EVENT <-]")) {
             out = style.info("[EVENT <-]") + out.substring("[EVENT <-]".length());
         }
-        if ("JOIN_ACCEPTED".equals(eventName)) {
+        if ("JOIN_ACCEPTED".equals(eventName) || "INVITE_ACCEPTED".equals(eventName)) {
             out = out.replace("ACCEPTED", style.ok("ACCEPTED"));
-        } else if ("JOIN_REJECTED".equals(eventName)) {
+        } else if ("JOIN_REJECTED".equals(eventName) || "INVITE_REJECTED".equals(eventName)) {
             out = out.replace("REJECTED", style.error("REJECTED"));
         } else if ("TRANSFER_FAILED".equals(eventName)) {
             out = out.replace("Transfer failed", style.error("Transfer failed"));
@@ -2205,6 +2463,13 @@ public final class ClientTui {
 
     private String formatSizeCell(long bytes) {
         return style.isEnabled() ? TuiStyle.formatBytes(bytes) : Long.toString(bytes);
+    }
+
+    private String formatTimestampOrNull(JsonNode node) {
+        if (node == null || node.isMissingNode() || node.isNull()) {
+            return "-";
+        }
+        return TIME_FMT.format(Instant.ofEpochMilli(node.asLong()));
     }
 
     private String formatSizeSummary(long bytes) {

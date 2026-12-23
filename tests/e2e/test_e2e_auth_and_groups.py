@@ -220,6 +220,110 @@ def test_e2e_myrequests_jcancel_and_offline_event_sync(server_factory, client_fa
 
 
 @pytest.mark.e2e
+def test_e2e_group_invite_live_notification_accept_reject_and_cancel(server_factory, client_factory):
+    server = server_factory()
+    alice = client_factory(server.port, name="alice")
+    bob = client_factory(server.port, name="bob")
+    carol = client_factory(server.port, name="carol")
+
+    connect_and_login(alice, "127.0.0.1", server.port, "alice", "pass1234", "Alice Admin")
+    connect_and_login(bob, "127.0.0.1", server.port, "bob", "pass1234", "Bob Invitee")
+    connect_and_login(carol, "127.0.0.1", server.port, "carol", "pass1234", "Carol Invitee")
+
+    group_id = extract_json_int(alice.send_command("gcreate inv_grp Live invite group"), "groupId")
+
+    # Alice invites Bob; Bob receives a live INVITE_RECEIVED notification.
+    bob_mark = bob.mark()
+    inv_out = alice.send_command(f"ginvite {group_id} bob Welcome aboard")
+    assert "[CLIENT] GROUP_INVITE OK" in inv_out
+    invite_id = extract_json_int(inv_out, "inviteId")
+    assert '"inviteeUsername":"bob"' in inv_out
+    assert '"status":"PENDING"' in inv_out
+
+    bob.wait_for_output(
+        rf'\[NOTIFICATION\] New invite #{invite_id} for group #{group_id} \(inv_grp\) from alice: "Welcome aboard"',
+        since=bob_mark,
+    )
+
+    mine_out = bob.send_command("myinvites")
+    assert "[CLIENT] GROUP_INVITE_MINE OK" in mine_out
+    assert str(invite_id) in mine_out
+    assert "inv_grp" in mine_out
+
+    # Bob accepts; Alice (the only other member) gets INVITE_ACCEPTED and GROUP_MEMBER_JOINED.
+    alice_mark = alice.mark()
+    accept_out = bob.send_command(f"irespond {invite_id} ACCEPT")
+    assert "[CLIENT] GROUP_INVITE_RESPOND OK" in accept_out
+    assert '"status":"ACCEPTED"' in accept_out
+
+    alice.wait_for_output(
+        rf"\[NOTIFICATION\] Invite #{invite_id} for group #{group_id} \(inv_grp\) was ACCEPTED by bob\.",
+        since=alice_mark,
+    )
+
+    members_out = bob.send_command(f"gmembers {group_id}")
+    assert "[CLIENT] GROUP_MEMBERS OK" in members_out
+    assert "bob" in members_out
+    assert "MEMBER" in members_out
+
+    bob_groups = bob.send_command("groups MY_GROUPS")
+    assert "inv_grp" in bob_groups
+
+    # Reject flow for Carol.
+    carol_mark = carol.mark()
+    inv2_out = alice.send_command(f"ginvite {group_id} carol Join us too")
+    assert "[CLIENT] GROUP_INVITE OK" in inv2_out
+    invite2 = extract_json_int(inv2_out, "inviteId")
+    carol.wait_for_output(
+        rf'\[NOTIFICATION\] New invite #{invite2} for group #{group_id} \(inv_grp\) from alice: "Join us too"',
+        since=carol_mark,
+    )
+    reject_out = carol.send_command(f"irespond {invite2} REJECT")
+    assert "[CLIENT] GROUP_INVITE_RESPOND OK" in reject_out
+    assert '"status":"REJECTED"' in reject_out
+    alice.wait_for_output(
+        rf"\[NOTIFICATION\] Invite #{invite2} for group #{group_id} \(inv_grp\) was REJECTED by carol\.",
+        since=alice_mark,
+    )
+
+    # Cancel flow: invite Carol again, then cancel; Carol gets INVITE_CANCELLED.
+    carol_mark = carol.mark()
+    inv3_out = alice.send_command(f"ginvite {group_id} carol Third time")
+    invite3 = extract_json_int(inv3_out, "inviteId")
+    cancel_out = alice.send_command(f"icancel {invite3}")
+    assert "[CLIENT] GROUP_INVITE_CANCEL OK" in cancel_out
+    assert '"status":"CANCELLED"' in cancel_out
+    carol.wait_for_output(
+        rf"\[NOTIFICATION\] Invite #{invite3} for group #{group_id} \(inv_grp\) was cancelled\.",
+        since=carol_mark,
+    )
+
+    # Admin invite list shows the CANCELLED invite; Carol sees it in myinvites too.
+    ginvites_out = alice.send_command(f"ginvites {group_id} CANCELLED")
+    assert "[CLIENT] GROUP_INVITE_LIST OK" in ginvites_out
+    assert str(invite3) in ginvites_out
+
+    mine_cancelled = carol.send_command("myinvites CANCELLED")
+    assert "[CLIENT] GROUP_INVITE_MINE OK" in mine_cancelled
+    assert str(invite3) in mine_cancelled
+
+    # Re-invite after cancel works and Carol accepts this time.
+    inv4_out = alice.send_command(f"ginvite {group_id} carol Final chance")
+    invite4 = extract_json_int(inv4_out, "inviteId")
+    assert invite4 != invite3
+    assert '"status":"PENDING"' in inv4_out
+    final_accept = carol.send_command(f"irespond {invite4} ACCEPT")
+    assert '"status":"ACCEPTED"' in final_accept
+
+    members_final = alice.send_command(f"gmembers {group_id}")
+    assert "carol" in members_final
+
+    assert alice.quit() == 0
+    assert bob.quit() == 0
+    assert carol.quit() == 0
+
+
+@pytest.mark.e2e
 def test_e2e_group_update_kick_transfer_admin_and_delete(server_factory, client_factory):
     server = server_factory()
     alice = client_factory(server.port, name="alice")

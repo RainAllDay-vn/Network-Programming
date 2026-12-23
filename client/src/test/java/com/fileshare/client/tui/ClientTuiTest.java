@@ -36,6 +36,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ClientTuiTest {
@@ -668,5 +669,389 @@ class ClientTuiTest {
         for (String wireLine : observedWireLines) {
             assertFalse(wireLine.contains("\u001B["), "Wire log must stay default color: " + wireLine);
         }
+    }
+
+    @Test
+    void sendsEntryCopyAndInviteCommandsWithExactPayloadsAndRendersInviteTables() throws Exception {
+        List<String> receivedCmds = new ArrayList<>();
+        int[] sentInviteCount = {0};
+        ServerSocket ss = new ServerSocket(0);
+        int port = ss.getLocalPort();
+        CompletableFuture<Void> serverDone = new CompletableFuture<>();
+
+        Thread serverThread = new Thread(() -> {
+            try (Socket sock = ss.accept()) {
+                InputStream in = sock.getInputStream();
+                OutputStream out = sock.getOutputStream();
+
+                LtvFrame frame;
+                while ((frame = LtvCodec.readFrame(in)) != null) {
+                    if (frame.isBinaryChunk()) {
+                        continue;
+                    }
+                    Envelope req = JsonCodec.fromFrame(frame);
+                    receivedCmds.add(req.cmd());
+                    JsonNode p = req.payload();
+
+                    switch (req.cmd()) {
+                        case "HELLO" -> {
+                            ObjectNode resp = JsonCodec.newObject()
+                                    .put("protocolVersion", 2)
+                                    .put("maxFrameBytes", LtvFrame.MAX_FRAME_LENGTH)
+                                    .put("maxChunkBytes", LtvFrame.MAX_CHUNK_LEN)
+                                    .put("maxUploadBytes", 104_857_600L);
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), resp)));
+                        }
+                        case "AUTH_LOGIN" -> {
+                            ObjectNode resp = JsonCodec.newObject()
+                                    .put("userId", 10L)
+                                    .put("username", "alice")
+                                    .put("fullName", "Alice Example");
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), resp)));
+                        }
+                        case "EVENT_SYNC" -> {
+                            ObjectNode resp = JsonCodec.newObject();
+                            resp.putArray("events");
+                            resp.put("latestEventId", p.path("afterEventId").asLong());
+                            resp.put("hasMore", false);
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), resp)));
+                        }
+                        case "DIR_LIST" -> {
+                            ObjectNode resp = JsonCodec.newObject();
+                            resp.put("groupId", p.path("groupId").asLong());
+                            resp.put("path", p.path("path").asText("/"));
+                            resp.putArray("entries");
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), resp)));
+                        }
+                        case "ENTRY_COPY" -> {
+                            assertEquals(3L, p.path("groupId").asLong());
+                            assertEquals("/summary.pdf", p.path("path").asText());
+                            assertEquals("/copy.txt", p.path("destPath").asText());
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), JsonCodec.newObject()
+                                    .put("groupId", 3L)
+                                    .put("srcPath", "/summary.pdf")
+                                    .put("destPath", "/copy.txt")
+                                    .put("isDir", false)
+                                    .put("size", 11L)
+                                    .put("sha256", "aa"))));
+                        }
+                        case "GROUP_INVITE" -> {
+                            assertEquals(3L, p.path("groupId").asLong());
+                            assertEquals("bob", p.path("username").asText());
+                            if (p.path("message").asText().isEmpty()) {
+                                sentInviteCount[0]++;
+                            } else {
+                                assertEquals("Welcome aboard", p.path("message").asText());
+                            }
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), JsonCodec.newObject()
+                                    .put("inviteId", 5L)
+                                    .put("groupId", 3L)
+                                    .put("username", "bob")
+                                    .put("status", "PENDING"))));
+                        }
+                        case "GROUP_INVITE_MINE" -> {
+                            if (p.has("status")) {
+                                assertEquals("PENDING", p.path("status").asText());
+                            }
+                            ObjectNode resp = JsonCodec.newObject();
+                            ArrayNode invites = resp.putArray("invites");
+                            invites.addObject()
+                                    .put("inviteId", 5L)
+                                    .put("groupId", 3L)
+                                    .put("groupName", "Gamma")
+                                    .put("message", "Welcome")
+                                    .put("status", "PENDING")
+                                    .put("createdAt", 1000L)
+                                    .putNull("respondedAt");
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), resp)));
+                        }
+                        case "GROUP_INVITE_RESPOND" -> {
+                            assertEquals(5L, p.path("inviteId").asLong());
+                            assertEquals("ACCEPT", p.path("decision").asText());
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), JsonCodec.newObject()
+                                    .put("inviteId", 5L)
+                                    .put("groupId", 3L)
+                                    .put("status", "ACCEPTED"))));
+                        }
+                        case "GROUP_INVITE_CANCEL" -> {
+                            assertEquals(5L, p.path("inviteId").asLong());
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), JsonCodec.newObject()
+                                    .put("inviteId", 5L)
+                                    .put("groupId", 3L)
+                                    .put("status", "CANCELLED"))));
+                        }
+                        case "GROUP_INVITE_LIST" -> {
+                            assertEquals(3L, p.path("groupId").asLong());
+                            if (p.has("status")) {
+                                assertEquals("ALL", p.path("status").asText());
+                            }
+                            ObjectNode resp = JsonCodec.newObject();
+                            ArrayNode invites = resp.putArray("invites");
+                            invites.addObject()
+                                    .put("inviteId", 6L)
+                                    .put("inviteeUserId", 11L)
+                                    .put("username", "carol")
+                                    .put("fullName", "Carol Example")
+                                    .put("message", "Please join")
+                                    .put("status", "PENDING")
+                                    .put("createdAt", 2000L)
+                                    .put("respondedAt", 3000L);
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), resp)));
+                        }
+                        default -> LtvCodec.writeFrame(out, JsonCodec.toFrame(
+                                Envelope.error(req.reqId(), "UNKNOWN_COMMAND", "Unexpected: " + req.cmd())));
+                    }
+                }
+                serverDone.complete(null);
+            } catch (Throwable t) {
+                serverDone.completeExceptionally(t);
+            }
+        }, "client-tui-copy-invite-stub");
+        serverThread.setDaemon(true);
+        serverThread.start();
+
+        String commands = String.join("\n",
+                "connect 127.0.0.1 " + port,
+                "login alice secret",
+                "use 3",
+                "ginvite 3 bob Welcome aboard",
+                "ginvite 3 bob",
+                "myinvites",
+                "myinvites PENDING",
+                "irespond 5 ACCEPT",
+                "icancel 5",
+                "ginvites",
+                "ginvites 3 ALL",
+                "cp /summary.pdf /copy.txt",
+                "help",
+                "quit") + "\n";
+
+        BufferedReader reader = new BufferedReader(new StringReader(commands));
+        ServerConnection conn = new ServerConnection();
+        ClientTui tui = new ClientTui(conn, "127.0.0.1", 0, reader);
+
+        PrintStream origOut = System.out;
+        ByteArrayOutputStream captured = new ByteArrayOutputStream();
+        try {
+            System.setOut(new PrintStream(captured, true, StandardCharsets.UTF_8));
+            tui.run();
+        } finally {
+            try {
+                conn.close();
+            } finally {
+                try {
+                    ss.close();
+                } finally {
+                    System.setOut(origOut);
+                }
+            }
+        }
+
+        serverDone.get(5, TimeUnit.SECONDS);
+        String out = captured.toString(StandardCharsets.UTF_8);
+
+        assertTrue(receivedCmds.contains("ENTRY_COPY"));
+        assertTrue(receivedCmds.contains("GROUP_INVITE"));
+        assertTrue(receivedCmds.contains("GROUP_INVITE_MINE"));
+        assertTrue(receivedCmds.contains("GROUP_INVITE_RESPOND"));
+        assertTrue(receivedCmds.contains("GROUP_INVITE_CANCEL"));
+        assertTrue(receivedCmds.contains("GROUP_INVITE_LIST"));
+        assertEquals(1, sentInviteCount[0], "bare 'ginvite 3 bob' must send empty message exactly once");
+
+        assertTrue(out.contains("My Invites (1)"));
+        assertTrue(out.contains("Invites for Group #3 (1)"));
+        assertTrue(out.contains("Gamma"));
+        assertTrue(out.contains("Carol Example"));
+
+        assertTrue(out.contains("cp <path> <destPath>"));
+        assertTrue(out.contains("ginvite <gid> <user> [msg]"));
+        assertTrue(out.contains("myinvites [status]"));
+        assertTrue(out.contains("irespond <inviteId> [DEC]"));
+        assertTrue(out.contains("icancel <inviteId>"));
+        assertTrue(out.contains("ginvites [gid] [st]"));
+        assertFalse(out.contains("Unknown option"), "All new commands must be recognized: " + out);
+    }
+
+    @Test
+    void rendersCopyAndInviteNotificationsAndInvalidatesCachesOnSync() throws Exception {
+        ServerSocket ss = new ServerSocket(0);
+        int port = ss.getLocalPort();
+        CompletableFuture<Void> serverDone = new CompletableFuture<>();
+
+        Thread serverThread = new Thread(() -> {
+            try (Socket sock = ss.accept()) {
+                InputStream in = sock.getInputStream();
+                OutputStream out = sock.getOutputStream();
+
+                LtvFrame frame;
+                while ((frame = LtvCodec.readFrame(in)) != null) {
+                    if (frame.isBinaryChunk()) {
+                        continue;
+                    }
+                    Envelope req = JsonCodec.fromFrame(frame);
+                    JsonNode p = req.payload();
+
+                    switch (req.cmd()) {
+                        case "HELLO" -> {
+                            ObjectNode resp = JsonCodec.newObject()
+                                    .put("protocolVersion", 2)
+                                    .put("maxFrameBytes", LtvFrame.MAX_FRAME_LENGTH)
+                                    .put("maxChunkBytes", LtvFrame.MAX_CHUNK_LEN)
+                                    .put("maxUploadBytes", 104_857_600L);
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), resp)));
+                        }
+                        case "AUTH_LOGIN" -> {
+                            ObjectNode resp = JsonCodec.newObject()
+                                    .put("userId", 10L)
+                                    .put("username", "alice")
+                                    .put("fullName", "Alice Example");
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), resp)));
+                        }
+                        case "EVENT_SYNC" -> {
+                            ObjectNode resp = JsonCodec.newObject();
+                            ArrayNode arr = resp.putArray("events");
+                            if (p.path("afterEventId").asLong() == 0L) {
+                                resp.put("latestEventId", 5L);
+                            } else {
+                                ObjectNode evCopied = arr.addObject();
+                                evCopied.put("eventId", 6L);
+                                evCopied.put("event", "GROUP_ENTRY_COPIED");
+                                evCopied.set("payload", JsonCodec.newObject()
+                                        .put("groupId", 3L)
+                                        .put("srcPath", "/summary.pdf")
+                                        .put("destPath", "/copy.txt")
+                                        .put("isDir", false)
+                                        .put("size", 11L)
+                                        .put("sha256", "aa")
+                                        .put("byUser", "bob"));
+
+                                ObjectNode evReceived = arr.addObject();
+                                evReceived.put("eventId", 7L);
+                                evReceived.put("event", "INVITE_RECEIVED");
+                                evReceived.set("payload", JsonCodec.newObject()
+                                        .put("inviteId", 5L)
+                                        .put("groupId", 3L)
+                                        .put("groupName", "Gamma")
+                                        .put("inviterUsername", "bob")
+                                        .put("message", "Welcome"));
+
+                                ObjectNode evAccepted = arr.addObject();
+                                evAccepted.put("eventId", 8L);
+                                evAccepted.put("event", "INVITE_ACCEPTED");
+                                evAccepted.set("payload", JsonCodec.newObject()
+                                        .put("inviteId", 5L)
+                                        .put("groupId", 3L)
+                                        .put("groupName", "Gamma")
+                                        .put("inviteeUserId", 11L)
+                                        .put("inviteeUsername", "carol"));
+
+                                ObjectNode evRejected = arr.addObject();
+                                evRejected.put("eventId", 9L);
+                                evRejected.put("event", "INVITE_REJECTED");
+                                evRejected.set("payload", JsonCodec.newObject()
+                                        .put("inviteId", 6L)
+                                        .put("groupId", 3L)
+                                        .put("groupName", "Gamma")
+                                        .put("inviteeUserId", 12L)
+                                        .put("inviteeUsername", "dave"));
+
+                                ObjectNode evCancelled = arr.addObject();
+                                evCancelled.put("eventId", 10L);
+                                evCancelled.put("event", "INVITE_CANCELLED");
+                                evCancelled.set("payload", JsonCodec.newObject()
+                                        .put("inviteId", 7L)
+                                        .put("groupId", 3L)
+                                        .put("groupName", "Gamma"));
+
+                                resp.put("latestEventId", 10L);
+                            }
+                            resp.put("hasMore", false);
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), resp)));
+                        }
+                        case "GROUP_LIST" -> {
+                            ObjectNode resp = JsonCodec.newObject();
+                            ArrayNode groups = resp.putArray("groups");
+                            groups.addObject()
+                                    .put("groupId", 3L)
+                                    .put("groupName", "Gamma")
+                                    .put("description", "Third")
+                                    .put("role", "ADMIN")
+                                    .put("adminUsername", "alice");
+                            groups.addObject()
+                                    .put("groupId", 4L)
+                                    .put("groupName", "Delta")
+                                    .put("description", "Fourth")
+                                    .put("role", "MEMBER")
+                                    .put("adminUsername", "bob");
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), resp)));
+                        }
+                        case "DIR_LIST" -> {
+                            ObjectNode resp = JsonCodec.newObject();
+                            resp.put("groupId", p.path("groupId").asLong());
+                            resp.put("path", p.path("path").asText("/"));
+                            ArrayNode entries = resp.putArray("entries");
+                            entries.addObject()
+                                    .put("name", "summary.pdf")
+                                    .put("isDir", false)
+                                    .put("size", 11L)
+                                    .put("modifiedAt", 1000L)
+                                    .put("author", "alice");
+                            LtvCodec.writeFrame(out, JsonCodec.toFrame(Envelope.ok(req.reqId(), resp)));
+                        }
+                        default -> LtvCodec.writeFrame(out, JsonCodec.toFrame(
+                                Envelope.error(req.reqId(), "UNKNOWN_COMMAND", "Unexpected: " + req.cmd())));
+                    }
+                }
+                serverDone.complete(null);
+            } catch (Throwable t) {
+                serverDone.completeExceptionally(t);
+            }
+        }, "client-tui-invite-events-stub");
+        serverThread.setDaemon(true);
+        serverThread.start();
+
+        String commands = String.join("\n",
+                "connect 127.0.0.1 " + port,
+                "login alice secret",
+                "groups",
+                "use 3",
+                "sync",
+                "quit") + "\n";
+
+        BufferedReader reader = new BufferedReader(new StringReader(commands));
+        ServerConnection conn = new ServerConnection();
+        ClientTui tui = new ClientTui(conn, "127.0.0.1", 0, reader);
+
+        PrintStream origOut = System.out;
+        ByteArrayOutputStream captured = new ByteArrayOutputStream();
+        try {
+            System.setOut(new PrintStream(captured, true, StandardCharsets.UTF_8));
+            tui.run();
+        } finally {
+            try {
+                conn.close();
+            } finally {
+                try {
+                    ss.close();
+                } finally {
+                    System.setOut(origOut);
+                }
+            }
+        }
+
+        serverDone.get(5, TimeUnit.SECONDS);
+        String out = captured.toString(StandardCharsets.UTF_8);
+
+        assertTrue(out.contains("[NOTIFICATION] Group #3 file copied '/summary.pdf' -> '/copy.txt' by bob."));
+        assertTrue(out.contains("[NOTIFICATION] New invite #5 for group #3 (Gamma) from bob: \"Welcome\""));
+        assertTrue(out.contains("[NOTIFICATION] Invite #5 for group #3 (Gamma) was ACCEPTED by carol."));
+        assertTrue(out.contains("[NOTIFICATION] Invite #6 for group #3 (Gamma) was REJECTED by dave."));
+        assertTrue(out.contains("[NOTIFICATION] Invite #7 for group #3 (Gamma) was cancelled."));
+
+        assertTrue(tui.clientState().cachedGroups().isEmpty(),
+                "INVITE_ACCEPTED must invalidate the group cache");
+        assertNull(tui.clientState().cachedDirectory(3L, "/"),
+                "GROUP_ENTRY_COPIED must invalidate the directory cache");
+        assertEquals(10L, tui.clientState().lastEventId());
     }
 }

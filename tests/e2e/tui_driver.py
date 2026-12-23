@@ -296,6 +296,9 @@ class ClientTuiDriver:
     def mv(self, path: str, dest_path: str, timeout: float = 5.0) -> str:
         return self.send_command(f"mv {path} {dest_path}", timeout=timeout)
 
+    def cp(self, path: str, dest_path: str, timeout: float = 5.0) -> str:
+        return self.send_command(f"cp {path} {dest_path}", timeout=timeout)
+
     def delete(self, path: str, recursive: bool = False, timeout: float = 5.0) -> str:
         return self.send_command(f"del {path} {'true' if recursive else 'false'}", timeout=timeout)
 

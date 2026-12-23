@@ -1,9 +1,19 @@
 The program must  include the following functionalities:
-- Register a new account.
-- Log in to the account for usage.
-- Allow users to create a sharing group or request to join a group. The group creator has admin privileges.
-- Each group has its own folder containing shared files within that group.
-- Any group member can upload files and create subfolders within the group's folder.
-- Only the group admin has the authority to delete files, subfolders, rename files, and folders.
-- Upload files.
-- Download files.
+- Handle data streaming processing: 1 point
+- Implement socket input/output mechanisms on the server: 2 points
+- Account registration and management: 2 points
+- Login and session management: 2 points
+- Access control: 2 points
+- Create a sharing group: 1 point
+- List group names: 1 point
+- List group members: 1 point
+- Request to join a group and approval: 2 points
+- Invite members to join a group and approval: 2 points
+- Leave a group: 1 point
+- Remove members from a group: 1 point
+- List folder contents: 2 points
+- Upload/Download files: 2 points
+- Handle large file sizes: 2 points
+- File operations (rename, delete, copy, move): 2 points
+- Folder operations (create, rename, delete, copy, move): 3 points
+- Log activity: 1 point

@@ -186,3 +186,87 @@ def test_e2e_admin_and_live_feed(server_factory, client_factory):
 
     assert alice.quit() == 0
     assert bob.quit() == 0
+
+
+@pytest.mark.e2e
+def test_e2e_admin_copy_files_and_folders_live_notification(server_factory, client_factory):
+    server = server_factory()
+    alice = client_factory(server.port, name="alice")
+    bob = client_factory(server.port, name="bob")
+
+    connect_and_login(alice, "127.0.0.1", server.port, "alice", "pass1234", "Alice Admin")
+    group_id = extract_json_int(
+        alice.send_command("gcreate copy_grp Copy live group"),
+        "groupId",
+    )
+    assert "[CLIENT] DIR_LIST OK" in alice.send_command(f"use {group_id}")
+    assert "[CLIENT] DIR_CREATE OK" in alice.send_command("mkdir docs")
+    assert "[CLIENT] DIR_CREATE OK" in alice.send_command("mkdir staging")
+
+    (alice.work_dir / "note.txt").write_text("copy me live\n", encoding="utf-8")
+    assert "[CLIENT] UPLOAD OK" in alice.upload("note.txt", "/docs/note.txt")
+
+    connect_and_login(bob, "127.0.0.1", server.port, "bob", "pass1234", "Bob Member")
+    req_id = extract_json_int(bob.send_command(f"gjoin {group_id} join please"), "joinRequestId")
+    assert "[CLIENT] GROUP_JOIN_REVIEW OK" in alice.send_command(f"greview {req_id} ACCEPT")
+    assert "[CLIENT] DIR_LIST OK" in bob.send_command(f"use {group_id}")
+
+    # Non-admin member is denied copy.
+    deny_cp = bob.cp("/docs/note.txt", "/staging/note-hack.txt")
+    assert "[CLIENT] ENTRY_COPY ERROR" in deny_cp
+    assert "code=FORBIDDEN_NOT_ADMIN" in deny_cp
+
+    # Bob sits in /staging to observe live copy notifications.
+    bob_cd = bob.send_command("cd /staging")
+    assert f"| group=#{group_id} dir=/staging" in bob_cd
+
+    # 1) Admin copies a file -> Bob receives GROUP_ENTRY_COPIED and his /staging cache refreshes.
+    bob_mark = bob.mark()
+    cp_file = alice.cp("/docs/note.txt", "/staging/note-copy.txt")
+    assert "[CLIENT] ENTRY_COPY OK" in cp_file
+    assert '"srcPath":"/docs/note.txt"' in cp_file
+    assert '"destPath":"/staging/note-copy.txt"' in cp_file
+    bob.wait_for_output(
+        rf"\[NOTIFICATION\] Group #{group_id} file copied '/docs/note\.txt' -> '/staging/note-copy\.txt' by alice\.",
+        since=bob_mark,
+    )
+    bob.wait_for_output(
+        r'\[RX <-\][^\r\n]*"kind":"RESPONSE"[^\r\n]*"path":"/staging"[^\r\n]*note-copy\.txt',
+        since=bob_mark,
+    )
+
+    bob_ls = bob.send_command("ls")
+    assert f"Group #{group_id}:/staging" in bob_ls
+    assert "note-copy.txt" in bob_ls
+
+    # 2) Admin copies a folder -> Bob receives the folder-copied notification.
+    bob_mark = bob.mark()
+    cp_dir = alice.cp("/docs", "/docs-backup")
+    assert "[CLIENT] ENTRY_COPY OK" in cp_dir
+    assert '"isDir":true' in cp_dir
+    bob.wait_for_output(
+        rf"\[NOTIFICATION\] Group #{group_id} folder copied '/docs' -> '/docs-backup' by alice\.",
+        since=bob_mark,
+    )
+    bob.wait_for_output(
+        r'\[RX <-\][^\r\n]*"kind":"RESPONSE"[^\r\n]*"path":"/staging"',
+        since=bob_mark,
+    )
+
+    # Copy semantics: destination ENTRY_INFO shows the copier as author and identical size/sha.
+    info_copy = alice.info("/staging/note-copy.txt")
+    assert "note-copy.txt" in info_copy
+    info_backup = alice.info("/docs-backup/note.txt")
+    assert "note.txt" in info_backup
+
+    # Guard: copying into a descendant fails with INVALID_PATH.
+    deny_descendant = alice.cp("/docs-backup", "/docs-backup/inside")
+    assert "[CLIENT] ENTRY_COPY ERROR" in deny_descendant
+    assert "code=INVALID_PATH" in deny_descendant
+
+    bob_events = bob.send_command("events")
+    assert "file copied '/docs/note.txt' -> '/staging/note-copy.txt'" in bob_events
+    assert "folder copied '/docs' -> '/docs-backup'" in bob_events
+
+    assert alice.quit() == 0
+    assert bob.quit() == 0

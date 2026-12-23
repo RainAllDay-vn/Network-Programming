@@ -26,6 +26,8 @@ public final class GroupStore {
             "groupId", "userId", "role", "joinedAt");
     private static final List<String> JOIN_REQUESTS_HEADER = List.of(
             "joinRequestId", "groupId", "userId", "message", "status", "createdAt", "reviewedAt", "reviewedByUserId");
+    private static final List<String> INVITES_HEADER = List.of(
+            "inviteId", "groupId", "inviteeUserId", "message", "status", "createdAt", "respondedAt", "respondedByUserId");
 
     private static final int MIN_GROUP_NAME_LEN = 3;
     private static final int MAX_GROUP_NAME_LEN = 64;
@@ -34,6 +36,7 @@ public final class GroupStore {
     private final Path groupsCsvPath;
     private final Path membershipsCsvPath;
     private final Path joinRequestsCsvPath;
+    private final Path invitesCsvPath;
     private final Path groupsRootDir;
     private final UserStore userStore;
 
@@ -42,9 +45,11 @@ public final class GroupStore {
     private final Map<String, GroupRecord> groupsByNormalizedName = new HashMap<>();
     private final Map<Long, Map<Long, MembershipRecord>> membershipsByGroup = new HashMap<>();
     private final Map<Long, JoinRequestRecord> joinRequestsById = new HashMap<>();
+    private final Map<Long, InviteRecord> invitesById = new HashMap<>();
 
     private long nextGroupId = 1L;
     private long nextJoinRequestId = 1L;
+    private long nextInviteId = 1L;
 
     public GroupStore(Path storageRoot, UserStore userStore) throws IOException {
         Objects.requireNonNull(storageRoot, "storageRoot");
@@ -58,8 +63,12 @@ public final class GroupStore {
         this.groupsCsvPath = dbDir.resolve("groups.csv");
         this.membershipsCsvPath = dbDir.resolve("memberships.csv");
         this.joinRequestsCsvPath = dbDir.resolve("join_requests.csv");
+        this.invitesCsvPath = dbDir.resolve("invites.csv");
 
         loadAllFromDisk();
+        if (!Files.exists(invitesCsvPath)) {
+            persistInvitesLocked();
+        }
     }
 
     public GroupRecord createGroup(long creatorUserId, String rawGroupName, String rawDescription)
@@ -170,6 +179,14 @@ public final class GroupStore {
                 }
             }
 
+            Map<Long, InviteRecord> removedInvites = new LinkedHashMap<>();
+            for (Map.Entry<Long, InviteRecord> entry : new ArrayList<>(invitesById.entrySet())) {
+                if (entry.getValue().groupId() == groupId) {
+                    removedInvites.put(entry.getKey(), entry.getValue());
+                    invitesById.remove(entry.getKey());
+                }
+            }
+
             boolean groupsPersisted = false;
             boolean membershipsPersisted = false;
             try {
@@ -178,6 +195,7 @@ public final class GroupStore {
                 persistMembershipsLocked();
                 membershipsPersisted = true;
                 persistJoinRequestsLocked();
+                persistInvitesLocked();
             } catch (IOException e) {
                 groupsById.put(groupId, removedGroup);
                 groupsByNormalizedName.put(normalizedName, removedGroup);
@@ -185,6 +203,7 @@ public final class GroupStore {
                     membershipsByGroup.put(groupId, removedMemberships);
                 }
                 joinRequestsById.putAll(removedRequests);
+                invitesById.putAll(removedInvites);
                 restorePersistedCsvsBestEffort(groupsPersisted, membershipsPersisted);
                 throw new GroupStoreException("INTERNAL_ERROR", "Failed to persist group deletion: " + e.getMessage());
             }
@@ -425,6 +444,207 @@ public final class GroupStore {
         }
     }
 
+    public CreateInviteResult createInvite(long groupId, long actorUserId, String username, String message)
+            throws GroupStoreException {
+        synchronized (lock) {
+            GroupRecord group = requireGroupLocked(groupId);
+            requireAdminLocked(groupId, actorUserId, "Only Group Admin can invite members.");
+
+            String trimmedMessage = message == null ? "" : message.trim();
+            if (trimmedMessage.length() > MAX_TEXT_LEN) {
+                throw new GroupStoreException("BAD_REQUEST", "message must not exceed " + MAX_TEXT_LEN + " characters.");
+            }
+            UserRecord invitee = userStore.findByUsername(username == null ? "" : username.trim())
+                    .orElseThrow(() -> new GroupStoreException(
+                            "NOT_FOUND", "User not found: " + username));
+            if (getMembershipLocked(groupId, invitee.userId()) != null) {
+                throw new GroupStoreException(
+                        "ALREADY_MEMBER",
+                        "User " + invitee.username() + " is already a member of group " + groupId + ".");
+            }
+            for (InviteRecord existing : invitesById.values()) {
+                if (existing.groupId() == groupId
+                        && existing.inviteeUserId() == invitee.userId()
+                        && existing.status() == InviteStatus.PENDING) {
+                    throw new GroupStoreException(
+                            "INVITE_EXISTS",
+                            "A pending invite already exists (inviteId=" + existing.inviteId() + ").");
+                }
+            }
+
+            long inviteId = nextInviteId++;
+            InviteRecord invite = new InviteRecord(
+                    inviteId,
+                    groupId,
+                    invitee.userId(),
+                    trimmedMessage,
+                    InviteStatus.PENDING,
+                    System.currentTimeMillis(),
+                    null,
+                    null);
+            invitesById.put(inviteId, invite);
+            try {
+                persistInvitesLocked();
+            } catch (IOException e) {
+                invitesById.remove(inviteId);
+                nextInviteId--;
+                throw new GroupStoreException("INTERNAL_ERROR", "Failed to persist invite: " + e.getMessage());
+            }
+            return new CreateInviteResult(invite, group, invitee);
+        }
+    }
+
+    public List<InviteSummary> listMyInvites(long userId, String rawStatusFilter) throws GroupStoreException {
+        String filter = normalizeStatusFilter(rawStatusFilter, "ALL");
+        synchronized (lock) {
+            List<InviteRecord> matches = new ArrayList<>();
+            for (InviteRecord invite : invitesById.values()) {
+                if (invite.inviteeUserId() == userId && matchesInviteStatusFilter(invite.status(), filter)) {
+                    matches.add(invite);
+                }
+            }
+            matches.sort(Comparator.comparingLong(InviteRecord::inviteId));
+
+            List<InviteSummary> result = new ArrayList<>(matches.size());
+            for (InviteRecord invite : matches) {
+                GroupRecord group = groupsById.get(invite.groupId());
+                String groupName = group != null ? group.groupName() : "unknown";
+                result.add(toInviteSummary(invite, groupName));
+            }
+            return result;
+        }
+    }
+
+    public List<InviteSummary> listInvites(long groupId, long actorUserId, String rawStatusFilter)
+            throws GroupStoreException {
+        String filter = normalizeStatusFilter(rawStatusFilter, "PENDING");
+        synchronized (lock) {
+            GroupRecord group = requireGroupLocked(groupId);
+            requireAdminLocked(groupId, actorUserId, "Only Group Admin can view invites.");
+
+            List<InviteRecord> matches = new ArrayList<>();
+            for (InviteRecord invite : invitesById.values()) {
+                if (invite.groupId() == groupId && matchesInviteStatusFilter(invite.status(), filter)) {
+                    matches.add(invite);
+                }
+            }
+            matches.sort(Comparator.comparingLong(InviteRecord::inviteId));
+
+            List<InviteSummary> result = new ArrayList<>(matches.size());
+            for (InviteRecord invite : matches) {
+                result.add(toInviteSummary(invite, group.groupName()));
+            }
+            return result;
+        }
+    }
+
+    public RespondInviteResult respondToInvite(long inviteId, long actorUserId, String rawDecision)
+            throws GroupStoreException {
+        synchronized (lock) {
+            InviteRecord existing = invitesById.get(inviteId);
+            if (existing == null) {
+                throw new GroupStoreException("NOT_FOUND", "Invite not found: " + inviteId);
+            }
+            if (existing.inviteeUserId() != actorUserId) {
+                throw new GroupStoreException(
+                        "FORBIDDEN_NOT_INVITEE", "You can only respond to your own invites.");
+            }
+            String decision = rawDecision == null ? "" : rawDecision.trim().toUpperCase(Locale.ROOT);
+            if (!"ACCEPT".equals(decision) && !"REJECT".equals(decision)) {
+                throw new GroupStoreException("BAD_REQUEST", "decision must be 'ACCEPT' or 'REJECT'.");
+            }
+            if (existing.status() != InviteStatus.PENDING) {
+                throw new GroupStoreException(
+                        "INVITE_ALREADY_RESPONDED",
+                        "Invite " + inviteId + " already responded (" + existing.status() + ").");
+            }
+
+            GroupRecord group = requireGroupLocked(existing.groupId());
+            UserRecord invitee = userStore.findById(actorUserId)
+                    .orElseThrow(() -> new GroupStoreException("NOT_FOUND", "User account not found: " + actorUserId));
+
+            long now = System.currentTimeMillis();
+            InviteStatus nextStatus = "ACCEPT".equals(decision) ? InviteStatus.ACCEPTED : InviteStatus.REJECTED;
+            InviteRecord updated = new InviteRecord(
+                    existing.inviteId(),
+                    existing.groupId(),
+                    existing.inviteeUserId(),
+                    existing.message(),
+                    nextStatus,
+                    existing.createdAt(),
+                    now,
+                    actorUserId);
+
+            boolean addedNewMember = false;
+            invitesById.put(inviteId, updated);
+            if (nextStatus == InviteStatus.ACCEPTED
+                    && getMembershipLocked(group.groupId(), invitee.userId()) == null) {
+                Map<Long, MembershipRecord> groupMembers =
+                        membershipsByGroup.computeIfAbsent(group.groupId(), id -> new LinkedHashMap<>());
+                groupMembers.put(
+                        invitee.userId(),
+                        new MembershipRecord(group.groupId(), invitee.userId(), GroupRole.MEMBER, now));
+                addedNewMember = true;
+            }
+
+            try {
+                persistInvitesLocked();
+                if (addedNewMember) {
+                    persistMembershipsLocked();
+                }
+            } catch (IOException e) {
+                invitesById.put(inviteId, existing);
+                if (addedNewMember) {
+                    Map<Long, MembershipRecord> groupMembers = membershipsByGroup.get(group.groupId());
+                    if (groupMembers != null) {
+                        groupMembers.remove(invitee.userId());
+                    }
+                }
+                throw new GroupStoreException("INTERNAL_ERROR", "Failed to persist invite response: " + e.getMessage());
+            }
+            return new RespondInviteResult(updated, group, invitee);
+        }
+    }
+
+    public CancelInviteResult cancelInvite(long inviteId, long actorUserId) throws GroupStoreException {
+        synchronized (lock) {
+            InviteRecord existing = invitesById.get(inviteId);
+            if (existing == null) {
+                throw new GroupStoreException("NOT_FOUND", "Invite not found: " + inviteId);
+            }
+            GroupRecord group = requireGroupLocked(existing.groupId());
+            requireAdminLocked(existing.groupId(), actorUserId, "Only Group Admin can cancel invites.");
+            if (existing.status() != InviteStatus.PENDING) {
+                throw new GroupStoreException(
+                        "INVITE_ALREADY_RESPONDED",
+                        "Invite " + inviteId + " already responded (" + existing.status() + ").");
+            }
+
+            UserRecord invitee = userStore.findById(existing.inviteeUserId())
+                    .orElseThrow(() -> new GroupStoreException(
+                            "NOT_FOUND", "User account not found: " + existing.inviteeUserId()));
+
+            InviteRecord updated = new InviteRecord(
+                    existing.inviteId(),
+                    existing.groupId(),
+                    existing.inviteeUserId(),
+                    existing.message(),
+                    InviteStatus.CANCELLED,
+                    existing.createdAt(),
+                    System.currentTimeMillis(),
+                    null);
+
+            invitesById.put(inviteId, updated);
+            try {
+                persistInvitesLocked();
+            } catch (IOException e) {
+                invitesById.put(inviteId, existing);
+                throw new GroupStoreException("INTERNAL_ERROR", "Failed to persist invite cancellation: " + e.getMessage());
+            }
+            return new CancelInviteResult(updated, group, invitee);
+        }
+    }
+
     public KickMemberResult kickMember(long adminUserId, long groupId, long targetUserId)
             throws GroupStoreException {
         synchronized (lock) {
@@ -445,10 +665,14 @@ public final class GroupStore {
             }
 
             groupMembers.remove(targetUserId);
+            List<InviteRecord> previousInvites =
+                    cancelPendingInvitesForMemberLocked(groupId, targetUserId, System.currentTimeMillis());
             try {
                 persistMembershipsLocked();
+                persistInvitesLocked();
             } catch (IOException e) {
                 groupMembers.put(targetUserId, targetMembership);
+                restoreInvitesLocked(previousInvites);
                 throw new GroupStoreException("INTERNAL_ERROR", "Failed to persist member kick: " + e.getMessage());
             }
 
@@ -563,10 +787,14 @@ public final class GroupStore {
 
             Map<Long, MembershipRecord> groupMembers = membershipsByGroup.get(groupId);
             MembershipRecord removed = groupMembers.remove(userId);
+            List<InviteRecord> previousInvites =
+                    cancelPendingInvitesForMemberLocked(groupId, userId, System.currentTimeMillis());
             try {
                 persistMembershipsLocked();
+                persistInvitesLocked();
             } catch (IOException e) {
                 groupMembers.put(userId, removed);
+                restoreInvitesLocked(previousInvites);
                 throw new GroupStoreException("INTERNAL_ERROR", "Failed to persist group leave: " + e.getMessage());
             }
         }
@@ -617,6 +845,37 @@ public final class GroupStore {
     private MembershipRecord getMembershipLocked(long groupId, long userId) {
         Map<Long, MembershipRecord> map = membershipsByGroup.get(groupId);
         return map == null ? null : map.get(userId);
+    }
+
+    /**
+     * Cancels every PENDING invite for {@code (groupId, userId)} in memory and returns the
+     * previous records so a failed persist can be rolled back via {@link #restoreInvitesLocked}.
+     */
+    private List<InviteRecord> cancelPendingInvitesForMemberLocked(long groupId, long userId, long now) {
+        List<InviteRecord> previous = new ArrayList<>();
+        for (InviteRecord invite : invitesById.values()) {
+            if (invite.groupId() == groupId
+                    && invite.inviteeUserId() == userId
+                    && invite.status() == InviteStatus.PENDING) {
+                previous.add(invite);
+                invitesById.put(invite.inviteId(), new InviteRecord(
+                        invite.inviteId(),
+                        invite.groupId(),
+                        invite.inviteeUserId(),
+                        invite.message(),
+                        InviteStatus.CANCELLED,
+                        invite.createdAt(),
+                        now,
+                        null));
+            }
+        }
+        return previous;
+    }
+
+    private void restoreInvitesLocked(List<InviteRecord> previous) {
+        for (InviteRecord invite : previous) {
+            invitesById.put(invite.inviteId(), invite);
+        }
     }
 
     private List<Long> sortedMemberUserIdsLocked(long groupId) {
@@ -691,6 +950,27 @@ public final class GroupStore {
         return "ALL".equals(filter) || status.name().equals(filter);
     }
 
+    private static boolean matchesInviteStatusFilter(InviteStatus status, String filter) {
+        return "ALL".equals(filter) || status.name().equals(filter);
+    }
+
+    private InviteSummary toInviteSummary(InviteRecord invite, String groupName) {
+        Optional<UserRecord> userOpt = userStore.findById(invite.inviteeUserId());
+        String username = userOpt.map(UserRecord::username).orElse("unknown");
+        String fullName = userOpt.map(UserRecord::fullName).orElse("");
+        return new InviteSummary(
+                invite.inviteId(),
+                invite.groupId(),
+                groupName,
+                invite.inviteeUserId(),
+                username,
+                fullName,
+                invite.message(),
+                invite.status(),
+                invite.createdAt(),
+                invite.respondedAt());
+    }
+
     private void restorePersistedCsvsBestEffort(boolean restoreGroups, boolean restoreMemberships) {
         if (restoreGroups) {
             try {
@@ -722,6 +1002,7 @@ public final class GroupStore {
             loadGroupsLocked();
             loadMembershipsLocked();
             loadJoinRequestsLocked();
+            loadInvitesLocked();
         }
     }
 
@@ -807,6 +1088,37 @@ public final class GroupStore {
         nextJoinRequestId = maxId + 1L;
     }
 
+    private void loadInvitesLocked() throws IOException {
+        List<List<String>> rows = CsvCodec.readTable(invitesCsvPath);
+        if (rows.isEmpty()) {
+            return;
+        }
+        int start = INVITES_HEADER.equals(rows.get(0)) ? 1 : 0;
+        long maxId = 0L;
+        for (int i = start; i < rows.size(); i++) {
+            List<String> row = rows.get(i);
+            if (row.size() != INVITES_HEADER.size()) {
+                throw new IOException("Corrupted invites.csv row " + (i + 1));
+            }
+            long inviteId = Long.parseLong(row.get(0));
+            long groupId = Long.parseLong(row.get(1));
+            long inviteeUserId = Long.parseLong(row.get(2));
+            String message = row.get(3);
+            InviteStatus status = InviteStatus.valueOf(row.get(4));
+            long createdAt = Long.parseLong(row.get(5));
+            Long respondedAt = row.get(6).isEmpty() ? null : Long.parseLong(row.get(6));
+            Long respondedBy = row.get(7).isEmpty() ? null : Long.parseLong(row.get(7));
+
+            invitesById.put(
+                    inviteId,
+                    new InviteRecord(inviteId, groupId, inviteeUserId, message, status, createdAt, respondedAt, respondedBy));
+            if (inviteId > maxId) {
+                maxId = inviteId;
+            }
+        }
+        nextInviteId = maxId + 1L;
+    }
+
     private void persistGroupsLocked() throws IOException {
         List<GroupRecord> ordered = new ArrayList<>(groupsById.values());
         ordered.sort(Comparator.comparingLong(GroupRecord::groupId));
@@ -855,6 +1167,24 @@ public final class GroupStore {
                     r.reviewedByUserId() == null ? "" : Long.toString(r.reviewedByUserId())));
         }
         CsvCodec.writeTableAtomically(joinRequestsCsvPath, JOIN_REQUESTS_HEADER, rows);
+    }
+
+    private void persistInvitesLocked() throws IOException {
+        List<InviteRecord> ordered = new ArrayList<>(invitesById.values());
+        ordered.sort(Comparator.comparingLong(InviteRecord::inviteId));
+        List<List<String>> rows = new ArrayList<>(ordered.size());
+        for (InviteRecord invite : ordered) {
+            rows.add(List.of(
+                    Long.toString(invite.inviteId()),
+                    Long.toString(invite.groupId()),
+                    Long.toString(invite.inviteeUserId()),
+                    invite.message(),
+                    invite.status().name(),
+                    Long.toString(invite.createdAt()),
+                    invite.respondedAt() == null ? "" : Long.toString(invite.respondedAt()),
+                    invite.respondedByUserId() == null ? "" : Long.toString(invite.respondedByUserId())));
+        }
+        CsvCodec.writeTableAtomically(invitesCsvPath, INVITES_HEADER, rows);
     }
 
     private static String normalizeName(String name) {
@@ -912,6 +1242,37 @@ public final class GroupStore {
             JoinRequestRecord request,
             GroupRecord group,
             UserRecord applicant) {
+    }
+
+    public record InviteSummary(
+            long inviteId,
+            long groupId,
+            String groupName,
+            long inviteeUserId,
+            String username,
+            String fullName,
+            String message,
+            InviteStatus status,
+            long createdAt,
+            Long respondedAt) {
+    }
+
+    public record CreateInviteResult(
+            InviteRecord invite,
+            GroupRecord group,
+            UserRecord invitee) {
+    }
+
+    public record RespondInviteResult(
+            InviteRecord invite,
+            GroupRecord group,
+            UserRecord invitee) {
+    }
+
+    public record CancelInviteResult(
+            InviteRecord invite,
+            GroupRecord group,
+            UserRecord invitee) {
     }
 
     public record KickMemberResult(

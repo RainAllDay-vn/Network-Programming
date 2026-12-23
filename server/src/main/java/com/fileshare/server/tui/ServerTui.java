@@ -4,6 +4,7 @@ import com.fileshare.server.concurrency.PathLockManager;
 import com.fileshare.server.net.ClientSession;
 import com.fileshare.server.net.TcpServer;
 import com.fileshare.server.net.WireLogger;
+import com.fileshare.server.storage.AuditLogger;
 import com.fileshare.server.storage.UploadStagingManager;
 
 import java.io.BufferedReader;
@@ -160,6 +161,7 @@ public final class ServerTui {
                     case "sessions", "s" -> printSessions();
                     case "locks", "l" -> printLocks();
                     case "transfers", "t" -> printTransfers();
+                    case "logs", "audit" -> printAuditLogs(parts);
                     case "status", "stats" -> printStatus();
                     case "clear", "cls" -> clearScreenManual();
                     case "help", "h", "?" -> printHelp();
@@ -229,6 +231,7 @@ public final class ServerTui {
             printlnCountedLocked("  " + style.cmd("sessions (s)") + style.dim("    - List active client connections"));
             printlnCountedLocked("  " + style.cmd("locks (l)") + style.dim("       - Show active path read/write locks"));
             printlnCountedLocked("  " + style.cmd("transfers (t)") + style.dim("   - Show active staged uploads"));
+            printlnCountedLocked("  " + style.cmd("logs (audit) [n]") + style.dim("  - Show last n activity log entries"));
             printlnCountedLocked("  " + style.cmd("status") + style.dim("          - Show server summary"));
             printlnCountedLocked("  " + style.cmd("clear (cls)") + style.dim("     - Clear screen"));
             printlnCountedLocked("  " + style.cmd("help (h, ?)") + style.dim("     - Show this command list"));
@@ -257,6 +260,57 @@ public final class ServerTui {
                             u.relativePath(),
                             progress,
                             u.idleMs()));
+                }
+            }
+            printRuleLocked();
+            System.out.flush();
+        }
+    }
+
+    private void printAuditLogs(String[] parts) {
+        int limit = 20;
+        if (parts.length > 1) {
+            try {
+                limit = Integer.parseInt(parts[1]);
+            } catch (NumberFormatException e) {
+                printLine(style.error("[SERVER TUI]")
+                        + " Invalid count '" + parts[1] + "'. Usage: logs (audit) [n]");
+                return;
+            }
+            if (limit <= 0) {
+                printLine(style.error("[SERVER TUI]")
+                        + " Count must be a positive integer. Usage: logs (audit) [n]");
+                return;
+            }
+        }
+        List<AuditLogger.AuditEntry> entries = AuditLogger.readLast(storageRoot, limit);
+        synchronized (WireLogger.CONSOLE_LOCK) {
+            printTableHeaderLocked("Audit Log (last " + entries.size() + " of " + limit + ")");
+            if (entries.isEmpty()) {
+                printlnCountedLocked(style.dim(" (no audit entries)"));
+            } else {
+                printlnCountedLocked(style.header(String.format(
+                        " %-12s %-22s %-20s %-20s %-7s %-8s %-12s %s",
+                        "TIME", "ACTOR", "ACTION", "TARGET", "GROUP", "OUTCOME", "CODE", "DETAIL")));
+                for (AuditLogger.AuditEntry e : entries) {
+                    String time = TS_FMT.format(
+                            java.time.Instant.ofEpochMilli(e.timestamp()).atZone(ZoneId.systemDefault()));
+                    String actorPlain = e.actorUsername().isBlank()
+                            ? "#" + e.actorUserId()
+                            : e.actorUsername() + " (#" + e.actorUserId() + ")";
+                    String actorStyled = "DENIED".equals(e.outcome())
+                            ? style.warn(actorPlain)
+                            : ("OK".equals(e.outcome()) ? style.info(actorPlain) : actorPlain);
+                    printlnCountedLocked(String.format(
+                            " %-12s %s %-20s %-20s %-7d %-8s %-12s %s",
+                            time,
+                            TuiStyle.padCell(actorPlain, 22, actorStyled),
+                            e.action(),
+                            e.target(),
+                            e.groupId(),
+                            e.outcome(),
+                            e.errorCode(),
+                            e.detail()));
                 }
             }
             printRuleLocked();

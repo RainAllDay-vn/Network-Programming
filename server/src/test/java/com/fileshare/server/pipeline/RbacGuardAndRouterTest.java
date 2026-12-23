@@ -14,6 +14,7 @@ import com.fileshare.server.net.TcpServer;
 import com.fileshare.server.net.WireLogger;
 import com.fileshare.server.storage.DownloadStreamer;
 import com.fileshare.server.storage.EventStore;
+import com.fileshare.server.storage.FileEntryRecord;
 import com.fileshare.server.storage.FileMetadataStore;
 import com.fileshare.server.storage.GroupRecord;
 import com.fileshare.server.storage.GroupStore;
@@ -713,6 +714,447 @@ class RbacGuardAndRouterTest {
     }
 
     @Test
+    void entryCopyEnforcesAdminLocksAndEmitsCopiedEvents() throws Exception {
+        ClientSession aliceSession = newAuthenticatedSession(alice);
+        ClientSession bobSession = newAuthenticatedSession(bob);
+        long gid = alphaGroup.groupId();
+
+        // Setup: /docs/sub/plan.txt and /dest
+        try (RequestRouter.RouteResult dc = router.route(
+                aliceSession,
+                Envelope.request("dc-copy", "DIR_CREATE",
+                        JsonCodec.newObject().put("groupId", gid).put("path", "/docs/sub").put("createParents", true)))) {
+            assertTrue(dc.response().isOk());
+        }
+        byte[] plan = "plan-copy-bytes".getBytes(StandardCharsets.UTF_8);
+        uploadFile(aliceSession, gid, "/docs/sub/plan.txt", plan, false, false);
+        try (RequestRouter.RouteResult dc2 = router.route(
+                aliceSession,
+                Envelope.request("dc-dest", "DIR_CREATE",
+                        JsonCodec.newObject().put("groupId", gid).put("path", "/dest")))) {
+            assertTrue(dc2.response().isOk());
+        }
+
+        // 1) Member -> FORBIDDEN_NOT_ADMIN
+        try (RequestRouter.RouteResult res = router.route(
+                bobSession,
+                Envelope.request("ec-member", "ENTRY_COPY",
+                        JsonCodec.newObject().put("groupId", gid)
+                                .put("path", "/docs/sub/plan.txt").put("destPath", "/dest/plan.txt")))) {
+            assertErrorResponse(res.response(), "FORBIDDEN_NOT_ADMIN");
+        }
+
+        // 2) Destination read-locked -> LOCK_CONFLICT
+        try (PathLockManager.LockLease destLock = lockManager.tryReadLock(gid, "/dest/plan.txt").orElseThrow();
+             RequestRouter.RouteResult res = router.route(
+                     aliceSession,
+                     Envelope.request("ec-locked", "ENTRY_COPY",
+                             JsonCodec.newObject().put("groupId", gid)
+                                     .put("path", "/docs/sub/plan.txt").put("destPath", "/dest/plan.txt")))) {
+            assertNotNull(destLock);
+            assertErrorResponse(res.response(), "LOCK_CONFLICT");
+        }
+
+        // 3) Descendant destination -> INVALID_PATH
+        try (RequestRouter.RouteResult res = router.route(
+                aliceSession,
+                Envelope.request("ec-desc", "ENTRY_COPY",
+                        JsonCodec.newObject().put("groupId", gid)
+                                .put("path", "/docs").put("destPath", "/docs/sub/copy")))) {
+            assertErrorResponse(res.response(), "INVALID_PATH");
+        }
+
+        // 3b) Group root as source or destination -> INVALID_PATH
+        try (RequestRouter.RouteResult res = router.route(
+                aliceSession,
+                Envelope.request("ec-root-src", "ENTRY_COPY",
+                        JsonCodec.newObject().put("groupId", gid)
+                                .put("path", "/").put("destPath", "/dest/root")))) {
+            assertErrorResponse(res.response(), "INVALID_PATH");
+        }
+        try (RequestRouter.RouteResult res = router.route(
+                aliceSession,
+                Envelope.request("ec-root-dst", "ENTRY_COPY",
+                        JsonCodec.newObject().put("groupId", gid)
+                                .put("path", "/docs").put("destPath", "/")))) {
+            assertErrorResponse(res.response(), "INVALID_PATH");
+        }
+
+        // 4) Missing fields -> BAD_REQUEST
+        try (RequestRouter.RouteResult res = router.route(
+                aliceSession,
+                Envelope.request("ec-no-dest", "ENTRY_COPY",
+                        JsonCodec.newObject().put("groupId", gid).put("path", "/docs/sub/plan.txt")))) {
+            assertErrorResponse(res.response(), "BAD_REQUEST");
+        }
+        try (RequestRouter.RouteResult res = router.route(
+                aliceSession,
+                Envelope.request("ec-no-group", "ENTRY_COPY",
+                        JsonCodec.newObject().put("path", "/docs/sub/plan.txt").put("destPath", "/dest/plan.txt")))) {
+            assertErrorResponse(res.response(), "BAD_REQUEST");
+        }
+
+        // 4b) Missing source -> NOT_FOUND
+        try (RequestRouter.RouteResult res = router.route(
+                aliceSession,
+                Envelope.request("ec-no-src", "ENTRY_COPY",
+                        JsonCodec.newObject().put("groupId", gid)
+                                .put("path", "/no-such.txt").put("destPath", "/dest/x.txt")))) {
+            assertErrorResponse(res.response(), "NOT_FOUND");
+        }
+
+        // 5) Same source and destination delegates to store -> ALREADY_EXISTS (no spurious LOCK_CONFLICT)
+        try (RequestRouter.RouteResult res = router.route(
+                aliceSession,
+                Envelope.request("ec-same", "ENTRY_COPY",
+                        JsonCodec.newObject().put("groupId", gid)
+                                .put("path", "/docs/sub/plan.txt").put("destPath", "/docs/sub/plan.txt")))) {
+            assertErrorResponse(res.response(), "ALREADY_EXISTS");
+        }
+
+        // 6) OK file copy emits GROUP_ENTRY_COPIED to other members only
+        try (RequestRouter.RouteResult res = router.route(
+                aliceSession,
+                Envelope.request("ec-file", "ENTRY_COPY",
+                        JsonCodec.newObject().put("groupId", gid)
+                                .put("path", "/docs/sub/plan.txt").put("destPath", "/dest/plan-copy.txt")))) {
+            assertTrue(res.response().isOk());
+            JsonNode payload = res.response().payload();
+            assertEquals(gid, payload.get("groupId").asLong());
+            assertEquals("/docs/sub/plan.txt", payload.get("srcPath").asText());
+            assertEquals("/dest/plan-copy.txt", payload.get("destPath").asText());
+            assertFalse(payload.get("isDir").asBoolean());
+            assertEquals(plan.length, payload.get("size").asLong());
+            assertEquals(sha256Hex(plan), payload.get("sha256").asText());
+            assertTrue(payload.get("modifiedAt").asLong() > 0L);
+
+            assertEquals(1, res.events().size());
+            RequestRouter.OutboundEvent ev = res.events().get(0);
+            assertEquals(bob.userId(), ev.targetUserId());
+            assertEquals("GROUP_ENTRY_COPIED", ev.event().event());
+            assertEquals("/docs/sub/plan.txt", ev.event().payload().get("srcPath").asText());
+            assertEquals("/dest/plan-copy.txt", ev.event().payload().get("destPath").asText());
+            assertFalse(ev.event().payload().get("isDir").asBoolean());
+            assertEquals(plan.length, ev.event().payload().get("size").asLong());
+            assertEquals(sha256Hex(plan), ev.event().payload().get("sha256").asText());
+            assertEquals("alice", ev.event().payload().get("byUser").asText());
+        }
+        FileEntryRecord copiedInfo = fileMetadataStore.getEntryInfo(gid, "/dest/plan-copy.txt");
+        assertEquals("alice", copiedInfo.author());
+        assertEquals(sha256Hex(plan), copiedInfo.sha256());
+        fileMetadataStore.getEntryInfo(gid, "/docs/sub/plan.txt");
+
+        // 7) OK directory copy emits GROUP_ENTRY_COPIED (folder) to other members only
+        try (RequestRouter.RouteResult res = router.route(
+                aliceSession,
+                Envelope.request("ec-dir", "ENTRY_COPY",
+                        JsonCodec.newObject().put("groupId", gid)
+                                .put("path", "/docs").put("destPath", "/dest/docs-copy")))) {
+            assertTrue(res.response().isOk());
+            JsonNode payload = res.response().payload();
+            assertTrue(payload.get("isDir").asBoolean());
+            assertEquals(0L, payload.get("size").asLong());
+            assertEquals("", payload.get("sha256").asText());
+            assertEquals("/dest/docs-copy", payload.get("destPath").asText());
+
+            assertEquals(1, res.events().size());
+            RequestRouter.OutboundEvent ev = res.events().get(0);
+            assertEquals(bob.userId(), ev.targetUserId());
+            assertEquals("GROUP_ENTRY_COPIED", ev.event().event());
+            assertTrue(ev.event().payload().get("isDir").asBoolean());
+            assertEquals("/docs", ev.event().payload().get("srcPath").asText());
+            assertEquals("/dest/docs-copy", ev.event().payload().get("destPath").asText());
+            assertEquals("alice", ev.event().payload().get("byUser").asText());
+        }
+        FileEntryRecord copiedDirInfo = fileMetadataStore.getEntryInfo(gid, "/dest/docs-copy");
+        assertTrue(copiedDirInfo.isDir());
+        assertEquals("alice", copiedDirInfo.author());
+        FileEntryRecord copiedDirFile = fileMetadataStore.getEntryInfo(gid, "/dest/docs-copy/sub/plan.txt");
+        assertEquals(sha256Hex(plan), copiedDirFile.sha256());
+    }
+
+    @Test
+    void groupInviteUnauthenticatedMemberRbacOrderingHappyPathAndListShapes() throws Exception {
+        long gid = alphaGroup.groupId();
+        ClientSession guest = newNegotiatedSession();
+
+        // All five invite commands require authentication
+        for (String cmd : List.of(
+                "GROUP_INVITE", "GROUP_INVITE_MINE", "GROUP_INVITE_LIST", "GROUP_INVITE_RESPOND", "GROUP_INVITE_CANCEL")) {
+            try (RequestRouter.RouteResult res = router.route(
+                    guest, Envelope.request("unauth-" + cmd, cmd, JsonCodec.newObject().put("groupId", gid)))) {
+                assertErrorResponse(res.response(), "UNAUTHENTICATED");
+            }
+        }
+
+        UserRecord dave = userStore.register("dave", "pass1234", "Dave Invitee");
+        ClientSession aliceSession = newAuthenticatedSession(alice);
+        ClientSession bobSession = newAuthenticatedSession(bob);
+
+        // Member (non-admin) invite with an unknown username -> FORBIDDEN_NOT_ADMIN before username lookup
+        try (RequestRouter.RouteResult res = router.route(
+                bobSession,
+                Envelope.request("gi-member-ghost", "GROUP_INVITE",
+                        JsonCodec.newObject().put("groupId", gid).put("username", "ghost").put("message", "")))) {
+            assertErrorResponse(res.response(), "FORBIDDEN_NOT_ADMIN");
+        }
+
+        // Happy path: admin invites dave -> response fields + INVITE_RECEIVED targeted to invitee only
+        long inviteId;
+        try (RequestRouter.RouteResult res = router.route(
+                aliceSession,
+                Envelope.request("gi-1", "GROUP_INVITE",
+                        JsonCodec.newObject().put("groupId", gid).put("username", "dave").put("message", "Welcome")))) {
+            assertTrue(res.response().isOk());
+            JsonNode payload = res.response().payload();
+            inviteId = payload.get("inviteId").asLong();
+            assertEquals(1L, inviteId);
+            assertEquals(gid, payload.get("groupId").asLong());
+            assertEquals(dave.userId(), payload.get("inviteeUserId").asLong());
+            assertEquals("dave", payload.get("inviteeUsername").asText());
+            assertEquals("PENDING", payload.get("status").asText());
+
+            assertEquals(1, res.events().size());
+            RequestRouter.OutboundEvent ev = res.events().get(0);
+            assertEquals(dave.userId(), ev.targetUserId());
+            assertEquals("INVITE_RECEIVED", ev.event().event());
+            assertEquals(inviteId, ev.event().payload().get("inviteId").asLong());
+            assertEquals(gid, ev.event().payload().get("groupId").asLong());
+            assertEquals("Alpha", ev.event().payload().get("groupName").asText());
+            assertEquals("alice", ev.event().payload().get("inviterUsername").asText());
+            assertEquals("Welcome", ev.event().payload().get("message").asText());
+        }
+
+        // Duplicate PENDING invite -> INVITE_EXISTS
+        try (RequestRouter.RouteResult res = router.route(
+                aliceSession,
+                Envelope.request("gi-dup", "GROUP_INVITE",
+                        JsonCodec.newObject().put("groupId", gid).put("username", "dave")))) {
+            assertErrorResponse(res.response(), "INVITE_EXISTS");
+        }
+
+        // Unknown username -> NOT_FOUND
+        try (RequestRouter.RouteResult res = router.route(
+                aliceSession,
+                Envelope.request("gi-ghost", "GROUP_INVITE",
+                        JsonCodec.newObject().put("groupId", gid).put("username", "ghost")))) {
+            assertErrorResponse(res.response(), "NOT_FOUND");
+        }
+
+        // GROUP_INVITE_MINE: invitee sees pending invite; invalid status filter -> BAD_REQUEST
+        ClientSession daveSession = newAuthenticatedSession(dave);
+        try (RequestRouter.RouteResult res = router.route(
+                daveSession, Envelope.request("gim-1", "GROUP_INVITE_MINE", JsonCodec.newObject()))) {
+            assertTrue(res.response().isOk());
+            JsonNode invite = res.response().payload().get("invites").get(0);
+            assertEquals(inviteId, invite.get("inviteId").asLong());
+            assertEquals(gid, invite.get("groupId").asLong());
+            assertEquals("Alpha", invite.get("groupName").asText());
+            assertEquals("Welcome", invite.get("message").asText());
+            assertEquals("PENDING", invite.get("status").asText());
+            assertTrue(invite.get("createdAt").asLong() > 0L);
+            assertTrue(invite.get("respondedAt").isNull());
+        }
+        try (RequestRouter.RouteResult res = router.route(
+                daveSession, Envelope.request("gim-bad", "GROUP_INVITE_MINE",
+                        JsonCodec.newObject().put("status", "BOGUS")))) {
+            assertErrorResponse(res.response(), "BAD_REQUEST");
+        }
+
+        // GROUP_INVITE_LIST: member -> FORBIDDEN_NOT_ADMIN; admin default PENDING shape; invalid filter -> BAD_REQUEST
+        try (RequestRouter.RouteResult res = router.route(
+                bobSession,
+                Envelope.request("gil-member", "GROUP_INVITE_LIST", JsonCodec.newObject().put("groupId", gid)))) {
+            assertErrorResponse(res.response(), "FORBIDDEN_NOT_ADMIN");
+        }
+        try (RequestRouter.RouteResult res = router.route(
+                aliceSession,
+                Envelope.request("gil-1", "GROUP_INVITE_LIST", JsonCodec.newObject().put("groupId", gid)))) {
+            assertTrue(res.response().isOk());
+            JsonNode payload = res.response().payload();
+            assertEquals(gid, payload.get("groupId").asLong());
+            JsonNode invite = payload.get("invites").get(0);
+            assertEquals(inviteId, invite.get("inviteId").asLong());
+            assertEquals(dave.userId(), invite.get("inviteeUserId").asLong());
+            assertEquals("dave", invite.get("username").asText());
+            assertEquals("Dave Invitee", invite.get("fullName").asText());
+            assertEquals("Welcome", invite.get("message").asText());
+            assertEquals("PENDING", invite.get("status").asText());
+            assertTrue(invite.get("respondedAt").isNull());
+        }
+        try (RequestRouter.RouteResult res = router.route(
+                aliceSession,
+                Envelope.request("gil-bad", "GROUP_INVITE_LIST",
+                        JsonCodec.newObject().put("groupId", gid).put("status", "BOGUS")))) {
+            assertErrorResponse(res.response(), "BAD_REQUEST");
+        }
+    }
+
+    @Test
+    void groupInviteRespondAcceptRejectCancelAndEventSyncReplay() throws Exception {
+        long gid = alphaGroup.groupId();
+        UserRecord dave = userStore.register("dave", "pass1234", "Dave Invitee");
+        UserRecord erin = userStore.register("erin", "pass1234", "Erin Invitee");
+        UserRecord frank = userStore.register("frank", "pass1234", "Frank Invitee");
+        UserRecord gina = userStore.register("gina", "pass1234", "Gina Offline");
+
+        ClientSession aliceSession = newAuthenticatedSession(alice);
+        ClientSession bobSession = newAuthenticatedSession(bob);
+        ClientSession daveSession = newAuthenticatedSession(dave);
+        ClientSession erinSession = newAuthenticatedSession(erin);
+        ClientSession frankSession = newAuthenticatedSession(frank);
+
+        long daveInvite = newInvite(gid, "dave", "Join Alpha");
+        long erinInvite = newInvite(gid, "erin", "Join too");
+        long frankInvite = newInvite(gid, "frank", "Join also");
+        long ginaInvite = newInvite(gid, "gina", "Join offline");
+
+        // Respond RBAC: non-invitee member with an invalid decision -> FORBIDDEN_NOT_INVITEE (before decision check)
+        try (RequestRouter.RouteResult res = router.route(
+                bobSession,
+                Envelope.request("gir-not-invitee", "GROUP_INVITE_RESPOND",
+                        JsonCodec.newObject().put("inviteId", daveInvite).put("decision", "MAYBE")))) {
+            assertErrorResponse(res.response(), "FORBIDDEN_NOT_INVITEE");
+        }
+
+        // Invitee with invalid decision -> BAD_REQUEST
+        try (RequestRouter.RouteResult res = router.route(
+                erinSession,
+                Envelope.request("gir-bad-decision", "GROUP_INVITE_RESPOND",
+                        JsonCodec.newObject().put("inviteId", erinInvite).put("decision", "MAYBE")))) {
+            assertErrorResponse(res.response(), "BAD_REQUEST");
+        }
+
+        // ACCEPT: invitee gets OK, admin gets INVITE_ACCEPTED, other members get GROUP_MEMBER_JOINED
+        try (RequestRouter.RouteResult res = router.route(
+                daveSession,
+                Envelope.request("gir-accept", "GROUP_INVITE_RESPOND",
+                        JsonCodec.newObject().put("inviteId", daveInvite).put("decision", "ACCEPT")))) {
+            assertTrue(res.response().isOk());
+            JsonNode payload = res.response().payload();
+            assertEquals(daveInvite, payload.get("inviteId").asLong());
+            assertEquals(gid, payload.get("groupId").asLong());
+            assertEquals(dave.userId(), payload.get("userId").asLong());
+            assertEquals("ACCEPTED", payload.get("status").asText());
+
+            List<RequestRouter.OutboundEvent> accepted =
+                    res.events().stream().filter(e -> "INVITE_ACCEPTED".equals(e.event().event())).toList();
+            assertEquals(1, accepted.size());
+            assertEquals(alice.userId(), accepted.get(0).targetUserId());
+            JsonNode acceptedPayload = accepted.get(0).event().payload();
+            assertEquals(daveInvite, acceptedPayload.get("inviteId").asLong());
+            assertEquals(gid, acceptedPayload.get("groupId").asLong());
+            assertEquals("Alpha", acceptedPayload.get("groupName").asText());
+            assertEquals(dave.userId(), acceptedPayload.get("inviteeUserId").asLong());
+            assertEquals("dave", acceptedPayload.get("inviteeUsername").asText());
+
+            List<RequestRouter.OutboundEvent> joined =
+                    res.events().stream().filter(e -> "GROUP_MEMBER_JOINED".equals(e.event().event())).toList();
+            assertEquals(2, joined.size());
+            assertTrue(joined.stream().allMatch(e -> e.targetUserId() != dave.userId()));
+            assertTrue(joined.stream().anyMatch(e -> e.targetUserId() == alice.userId()));
+            assertTrue(joined.stream().anyMatch(e -> e.targetUserId() == bob.userId()));
+            assertEquals(dave.userId(), joined.get(0).event().payload().get("userId").asLong());
+            assertEquals("dave", joined.get(0).event().payload().get("username").asText());
+            assertEquals("dave", joined.get(0).event().payload().get("byUser").asText());
+        }
+
+        // Dave is now a MEMBER; double respond -> INVITE_ALREADY_RESPONDED
+        try (RequestRouter.RouteResult members = router.route(
+                bobSession, Envelope.request("gm-1", "GROUP_MEMBERS", JsonCodec.newObject().put("groupId", gid)))) {
+            assertTrue(members.response().isOk());
+            assertTrue(members.response().payload().get("members").toString().contains("dave"));
+        }
+        try (RequestRouter.RouteResult res = router.route(
+                daveSession,
+                Envelope.request("gir-double", "GROUP_INVITE_RESPOND",
+                        JsonCodec.newObject().put("inviteId", daveInvite).put("decision", "ACCEPT")))) {
+            assertErrorResponse(res.response(), "INVITE_ALREADY_RESPONDED");
+        }
+
+        // REJECT: admin gets INVITE_REJECTED; no membership added
+        try (RequestRouter.RouteResult res = router.route(
+                erinSession,
+                Envelope.request("gir-reject", "GROUP_INVITE_RESPOND",
+                        JsonCodec.newObject().put("inviteId", erinInvite).put("decision", "REJECT")))) {
+            assertTrue(res.response().isOk());
+            assertEquals("REJECTED", res.response().payload().get("status").asText());
+            assertEquals(1, res.events().size());
+            assertEquals(alice.userId(), res.events().get(0).targetUserId());
+            assertEquals("INVITE_REJECTED", res.events().get(0).event().event());
+            assertEquals("erin", res.events().get(0).event().payload().get("inviteeUsername").asText());
+        }
+        assertTrue(groupStore.getRole(gid, erin.userId()).isEmpty());
+
+        // Cancel: admin cancels pending invite -> invitee only gets INVITE_CANCELLED
+        try (RequestRouter.RouteResult res = router.route(
+                aliceSession,
+                Envelope.request("gic-1", "GROUP_INVITE_CANCEL",
+                        JsonCodec.newObject().put("inviteId", ginaInvite)))) {
+            assertTrue(res.response().isOk());
+            JsonNode payload = res.response().payload();
+            assertEquals(ginaInvite, payload.get("inviteId").asLong());
+            assertEquals(gid, payload.get("groupId").asLong());
+            assertEquals(gina.userId(), payload.get("inviteeUserId").asLong());
+            assertEquals("CANCELLED", payload.get("status").asText());
+
+            assertEquals(1, res.events().size());
+            assertEquals(gina.userId(), res.events().get(0).targetUserId());
+            assertEquals("INVITE_CANCELLED", res.events().get(0).event().event());
+            assertEquals("Alpha", res.events().get(0).event().payload().get("groupName").asText());
+        }
+
+        // Respond after cancel -> INVITE_ALREADY_RESPONDED; non-admin cancel -> FORBIDDEN_NOT_ADMIN
+        ClientSession ginaSession = newAuthenticatedSession(gina);
+        try (RequestRouter.RouteResult res = router.route(
+                ginaSession,
+                Envelope.request("gir-after-cancel", "GROUP_INVITE_RESPOND",
+                        JsonCodec.newObject().put("inviteId", ginaInvite).put("decision", "ACCEPT")))) {
+            assertErrorResponse(res.response(), "INVITE_ALREADY_RESPONDED");
+        }
+        try (RequestRouter.RouteResult res = router.route(
+                bobSession,
+                Envelope.request("gic-member", "GROUP_INVITE_CANCEL",
+                        JsonCodec.newObject().put("inviteId", frankInvite)))) {
+            assertErrorResponse(res.response(), "FORBIDDEN_NOT_ADMIN");
+        }
+
+        // EVENT_SYNC replays INVITE_RECEIVED for the offline invitee gina
+        try (RequestRouter.RouteResult inviteAgain = router.route(
+                aliceSession,
+                Envelope.request("gi-gina2", "GROUP_INVITE",
+                        JsonCodec.newObject().put("groupId", gid).put("username", "gina").put("message", "Sync test")))) {
+            assertTrue(inviteAgain.response().isOk(), "re-invite after CANCELLED must be allowed");
+        }
+        try (RequestRouter.RouteResult sync = router.route(
+                ginaSession, Envelope.request("sync-1", "EVENT_SYNC", JsonCodec.newObject()))) {
+            assertTrue(sync.response().isOk());
+            List<JsonNode> receivedPayloads = new ArrayList<>();
+            for (JsonNode ev : sync.response().payload().get("events")) {
+                if ("INVITE_RECEIVED".equals(ev.get("event").asText())) {
+                    receivedPayloads.add(ev.get("payload"));
+                }
+            }
+            assertFalse(receivedPayloads.isEmpty(), "EVENT_SYNC must replay INVITE_RECEIVED");
+            JsonNode latest = receivedPayloads.get(receivedPayloads.size() - 1);
+            assertEquals(gid, latest.get("groupId").asLong());
+            assertEquals("Alpha", latest.get("groupName").asText());
+            assertEquals("alice", latest.get("inviterUsername").asText());
+            assertEquals("Sync test", latest.get("message").asText());
+        }
+    }
+
+    private long newInvite(long groupId, String username, String message) throws Exception {
+        try (RequestRouter.RouteResult res = router.route(
+                newAuthenticatedSession(alice),
+                Envelope.request("gi-" + username, "GROUP_INVITE",
+                        JsonCodec.newObject().put("groupId", groupId).put("username", username).put("message", message)))) {
+            assertTrue(res.response().isOk());
+            return res.response().payload().get("inviteId").asLong();
+        }
+    }
+
+    @Test
     void binaryChunkErrorsEmitTransferFailedEventAndUploadFinishPreservesTmpOnLockConflict() throws Exception {
         LtvFrame chunk = LtvFrame.binaryChunk(UUID.randomUUID(), 0L, new byte[]{1, 2, 3, 4});
 
@@ -853,6 +1295,43 @@ class RbacGuardAndRouterTest {
                 assertTransferFailedEvent(tf, "TRANSFER_ABORTED");
                 assertTrue(lockManager.snapshot().isEmpty());
             }
+        }
+    }
+
+    @Test
+    void groupInviteListResolvesGroupAndActorCorrectlyForSecondGroup() throws Exception {
+        // Regression guard for swapped listInvites args: the admin's userId (1) differs
+        // from the target groupId (2), so a swapped call would resolve invites for group 1
+        // with bob (userId=2) as the actor and fail RBAC.
+        GroupRecord betaGroup = groupStore.createGroup(alice.userId(), "Beta", "Second workspace");
+        assertTrue(betaGroup.groupId() != alice.userId());
+
+        UserRecord dave = userStore.register("dave", "pass1234", "Dave Invitee");
+        GroupStore.CreateInviteResult invite = groupStore.createInvite(
+                betaGroup.groupId(), alice.userId(), "dave", "Welcome to Beta");
+
+        ClientSession aliceSession = newAuthenticatedSession(alice);
+        try (RequestRouter.RouteResult res = router.route(
+                aliceSession,
+                Envelope.request("gil-beta", "GROUP_INVITE_LIST",
+                        JsonCodec.newObject().put("groupId", betaGroup.groupId())))) {
+            assertTrue(res.response().isOk());
+            JsonNode payload = res.response().payload();
+            assertEquals(betaGroup.groupId(), payload.get("groupId").asLong());
+            JsonNode inviteNode = payload.get("invites").get(0);
+            assertEquals(invite.invite().inviteId(), inviteNode.get("inviteId").asLong());
+            assertEquals(dave.userId(), inviteNode.get("inviteeUserId").asLong());
+            assertEquals("dave", inviteNode.get("username").asText());
+            assertEquals("Welcome to Beta", inviteNode.get("message").asText());
+            assertEquals("PENDING", inviteNode.get("status").asText());
+            assertTrue(inviteNode.get("respondedAt").isNull());
+        }
+        try (RequestRouter.RouteResult res = router.route(
+                aliceSession,
+                Envelope.request("gil-beta-accepted", "GROUP_INVITE_LIST",
+                        JsonCodec.newObject().put("groupId", betaGroup.groupId()).put("status", "ACCEPTED")))) {
+            assertTrue(res.response().isOk());
+            assertTrue(res.response().payload().get("invites").isEmpty());
         }
     }
 
