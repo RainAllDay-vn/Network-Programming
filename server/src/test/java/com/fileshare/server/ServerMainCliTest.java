@@ -1,18 +1,70 @@
 package com.fileshare.server;
 
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.awt.GraphicsEnvironment;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 import java.io.PrintStream;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-
 class ServerMainCliTest {
+
+    @TempDir
+    static Path tempDir;
+
+    @Test
+    void guiFlagIsOffByDefaultAndOnWithDashDashGui() {
+        assertFalse(ServerMain.parseGuiFlag(new String[0]));
+        assertFalse(ServerMain.parseGuiFlag(new String[]{"--port", "9090", "--storage", "s"}));
+        assertTrue(ServerMain.parseGuiFlag(new String[]{"--gui"}));
+        assertTrue(ServerMain.parseGuiFlag(new String[]{"--gui", "--port", "9191", "--no-color"}));
+        assertTrue(ServerMain.parseGuiFlag(new String[]{"--port", "9191", "--gui"}));
+    }
+
+    @Test
+    void guiFlagWithoutDisplayFallsBackToTerminalTuiAndQuitsCleanly() throws Exception {
+        Assumptions.assumeTrue(GraphicsEnvironment.isHeadless(), "run where no display is available");
+
+        PrintStream originalOut = System.out;
+        ByteArrayOutputStream captured = new ByteArrayOutputStream();
+        InputStream originalIn = System.in;
+        System.setIn(new ByteArrayInputStream("quit\n".getBytes(StandardCharsets.UTF_8)));
+        AtomicReference<Throwable> mainError = new AtomicReference<>();
+        Thread mainThread = new Thread(() -> {
+            try {
+                ServerMain.main(new String[]{"--gui", "--port", "0", "--storage", tempDir.toString()});
+            } catch (Throwable t) {
+                mainError.set(t);
+            }
+        }, "server-main-gui-fallback");
+        try {
+            System.setOut(new PrintStream(captured, true, StandardCharsets.UTF_8));
+            mainThread.start();
+            mainThread.join(15_000L);
+        } finally {
+            System.setOut(originalOut);
+            System.setIn(originalIn);
+        }
+
+        assertNull(mainError.get(), () -> String.valueOf(mainError.get()));
+        assertFalse(mainThread.isAlive(), "main must return after the TUI quit command");
+        String output = captured.toString(StandardCharsets.UTF_8);
+        assertTrue(output.contains("falling back to terminal TUI"), output);
+        assertTrue(output.contains("[SERVER TUI] Shutting down server..."), output);
+    }
+
     @Test
     void defaultsMatchProductionConstants() {
         assertEquals(0L, ServerMain.parseChunkDelayMs(new String[0]));

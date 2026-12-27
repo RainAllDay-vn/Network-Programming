@@ -1,0 +1,259 @@
+package com.fileshare.server.gui;
+
+import com.fileshare.server.concurrency.PathLockManager;
+import com.fileshare.server.net.Envelope;
+import com.fileshare.server.net.JsonCodec;
+import com.fileshare.server.net.SessionRegistry;
+import com.fileshare.server.net.TcpServer;
+import com.fileshare.server.net.WireLogger;
+import com.fileshare.server.pipeline.RequestRouter;
+import com.fileshare.server.storage.AuditLogger;
+import com.fileshare.server.storage.EventStore;
+import com.fileshare.server.storage.FileMetadataStore;
+import com.fileshare.server.storage.GroupStore;
+import com.fileshare.server.storage.UploadStagingManager;
+import com.fileshare.server.storage.UserRecord;
+import com.fileshare.server.storage.UserStore;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import javax.swing.JFrame;
+import javax.swing.SwingUtilities;
+import javax.swing.table.TableModel;
+import java.awt.GraphicsEnvironment;
+import java.net.Socket;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.function.Consumer;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Graphical smoke tests for the Swing operator console.
+ *
+ * <p>Skipped on headless machines; run under {@code xvfb-run} for a real display.
+ * Each test builds the frame against a live server runtime (real TCP server, stores
+ * and staging manager) and drives the same methods the buttons invoke.
+ */
+class ServerGuiSmokeTest {
+
+    @TempDir
+    Path tempDir;
+
+    private TcpServer server;
+    private PathLockManager lockManager;
+    private UploadStagingManager uploadStagingManager;
+    private UserRecord alice;
+    private com.fileshare.server.storage.GroupRecord group;
+    private Consumer<String> terminalSentinel;
+    private List<String> terminalLines;
+    private ServerGui gui;
+
+    @BeforeEach
+    void setUp() throws Exception {
+        Assumptions.assumeFalse(GraphicsEnvironment.isHeadless(), "requires a display (xvfb-run)");
+        WireLogger.setSink(line -> {
+        });
+        UserStore userStore = new UserStore(tempDir);
+        GroupStore groupStore = new GroupStore(tempDir, userStore);
+        FileMetadataStore fileMetadataStore = new FileMetadataStore(tempDir, groupStore);
+        EventStore eventStore = new EventStore(tempDir);
+        lockManager = new PathLockManager();
+        uploadStagingManager = new UploadStagingManager(
+                tempDir,
+                groupStore,
+                fileMetadataStore,
+                lockManager,
+                UploadStagingManager.DEFAULT_MAX_UPLOAD_BYTES,
+                0L,
+                0L);
+        SessionRegistry registry = new SessionRegistry();
+        RequestRouter router = new RequestRouter(
+                userStore, groupStore, fileMetadataStore, lockManager, uploadStagingManager, eventStore, registry);
+        server = new TcpServer(0, registry, router);
+        server.start();
+        alice = userStore.register("alice", "pass1234", "Alice Admin");
+        group = groupStore.createGroup(alice.userId(), "Alpha", "Test workspace");
+
+        terminalLines = new ArrayList<>();
+        terminalSentinel = terminalLines::add;
+        WireLogger.setSink(terminalSentinel);
+
+        CountDownLatch stopLatch = new CountDownLatch(1);
+        SwingUtilities.invokeAndWait(() -> {
+            gui = new ServerGui(
+                    server, tempDir, lockManager, uploadStagingManager, stopLatch, 50);
+            gui.show();
+        });
+    }
+
+    @AfterEach
+    void tearDown() throws Exception {
+        try {
+            if (gui != null) {
+                SwingUtilities.invokeAndWait(gui::requestQuit);
+                gui.awaitShutdown(5_000L);
+            }
+        } finally {
+            try {
+                if (server != null) {
+                    server.close();
+                }
+            } finally {
+                try {
+                    if (uploadStagingManager != null) {
+                        uploadStagingManager.close();
+                    }
+                } finally {
+                    WireLogger.resetSink();
+                }
+            }
+        }
+    }
+
+    @Test
+    void frameShowsBannerParityTabsAndHelpTab() {
+        assertTrue(gui.frame().isVisible());
+        assertEquals(JFrame.DISPOSE_ON_CLOSE, gui.frame().getDefaultCloseOperation());
+
+        String banner = gui.bannerEndpointLabel().getText();
+        assertTrue(banner.contains("Listening on "), banner);
+        assertTrue(banner.endsWith(":" + server.actualPort()), banner);
+
+        assertTrue(gui.bannerStorageLabel().getText().contains("Protocol: v2 LTV Framing over TCP"));
+        assertTrue(gui.frame().getTitle().contains("File Sharing Server"));
+
+        List<String> tabs = gui.tabTitles();
+        assertEquals(
+                List.of("Sessions", "Locks", "Transfers", "Audit Log", "Status", "Console", "Help"),
+                tabs);
+    }
+
+    @Test
+    void applySnapshotPopulatesTablesFromLiveRuntime() throws Exception {
+        try (Socket client = new Socket("127.0.0.1", server.actualPort())) {
+            awaitRegisteredSession();
+            lockManager.tryWriteLock(group.groupId(), "/incoming/data.bin", false).orElseThrow();
+            uploadStagingManager.initUpload(
+                    "conn-x", alice.userId(), alice.username(), group.groupId(), "/report.bin", 1234L, false);
+            uploadStagingManager.ingestChunk(
+                    "conn-x", uploadStagingManager.activeUploads().get(0).transferId(), 0L, new byte[512]);
+            new AuditLogger(tempDir).record(42L, "seeduser", "SEED_ACTION", "seed-target", 7L, "OK", "", "");
+
+            SwingUtilities.invokeAndWait(() -> gui.applySnapshot(gui.fetchSnapshot()));
+            pumpEdt();
+
+            assertEquals(1, gui.sessionsTable().getModel().getRowCount());
+            TableModel sessions = gui.sessionsTable().getModel();
+            assertEquals("guest", sessions.getValueAt(0, 3));
+
+            assertEquals(1, gui.locksTable().getModel().getRowCount());
+            assertEquals("/incoming/data.bin", gui.locksTable().getModel().getValueAt(0, 1));
+            assertEquals(true, gui.locksTable().getModel().getValueAt(0, 3));
+
+            assertEquals(1, gui.transfersTable().getModel().getRowCount());
+            TableModel transfers = gui.transfersTable().getModel();
+            assertEquals("alice", transfers.getValueAt(0, 2));
+            assertEquals("512 B/1.2 KB", transfers.getValueAt(0, 5));
+
+            TableModel audit = gui.auditTable().getModel();
+            assertEquals(1, audit.getRowCount());
+            assertEquals("SEED_ACTION", audit.getValueAt(0, 2));
+            assertEquals("seeduser (#42)", audit.getValueAt(0, 1));
+
+            String status = gui.statusText().getText();
+            assertTrue(status.contains("sessions=1"), status);
+            assertTrue(status.contains("locks=1"), status);
+            assertTrue(status.contains("uploads=1"), status);
+        }
+    }
+
+    @Test
+    void auditLimitFieldValidationSurfacesTuiParityError() throws Exception {
+        SwingUtilities.invokeAndWait(() -> gui.auditLimitField().setText("notanumber"));
+        SwingUtilities.invokeLater(gui::refreshAsync);
+        pumpUntil(() -> gui.messageLabel().getText().contains("Invalid count 'notanumber'"), 2_000L);
+        assertTrue(gui.messageLabel().getText().contains("Invalid count 'notanumber'"));
+    }
+
+    @Test
+    void consoleMirrorRedactsCredentialsButTerminalKeepsRawLine() throws Exception {
+        com.fasterxml.jackson.databind.node.ObjectNode payload = JsonCodec.newObject();
+        payload.put("username", "alice");
+        payload.put("password", "s3cret-pass");
+        WireLogger.logTx("test-peer", JsonCodec.toFrame(Envelope.request("req-1", "AUTH_LOGIN", payload)));
+
+        SwingUtilities.invokeAndWait(gui::drainConsole);
+        pumpEdt();
+
+        String consoleText = gui.consoleText();
+        assertTrue(consoleText.contains("\"password\":\"***\""), consoleText);
+        assertFalse(consoleText.contains("s3cret-pass"), "secret must not appear in the GUI console");
+        assertEquals(1, terminalLines.size(), "terminal sink keeps the raw (unredacted) line");
+        assertTrue(terminalLines.get(0).contains("s3cret-pass"));
+    }
+
+    @Test
+    void autoRefreshPicksUpNewSessionsWithoutManualRefresh() throws Exception {
+        SwingUtilities.invokeAndWait(gui::startAutoRefresh);
+        try (Socket client = new Socket("127.0.0.1", server.actualPort())) {
+            awaitRegisteredSession();
+            pumpUntil(() -> gui.sessionsTable().getModel().getRowCount() == 1, 5_000L);
+            assertEquals(1, gui.sessionsTable().getModel().getRowCount());
+        }
+    }
+
+    @Test
+    void requestQuitStopsServerClosesStagingCountsLatchAndRestoresSink() throws Exception {
+        SwingUtilities.invokeAndWait(gui::requestQuit);
+
+        assertTrue(gui.awaitShutdown(5_000L), "shutdown must finish promptly");
+        assertEquals(0L, gui.stopLatch().getCount());
+        assertFalse(server.isRunning());
+        SwingUtilities.invokeAndWait(() -> assertFalse(gui.frame().isVisible()));
+        WireLogger.logClose("post-quit-peer", "probe");
+        assertEquals(1, terminalLines.size(),
+                "wire sink must be restored to the pre-GUI sink after quit");
+        assertTrue(terminalLines.get(0).contains("post-quit-peer"));
+    }
+
+    private void awaitRegisteredSession() throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 2_000L;
+        List<com.fileshare.server.net.ClientSession> snapshot = server.registry().snapshot();
+        while (snapshot.isEmpty() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(15L);
+            snapshot = server.registry().snapshot();
+        }
+        assertFalse(snapshot.isEmpty(), "client session must be registered");
+    }
+
+    private static void pumpEdt() throws Exception {
+        for (int i = 0; i < 5; i++) {
+            SwingUtilities.invokeAndWait(() -> {
+            });
+            Thread.sleep(10L);
+        }
+    }
+
+    private static void pumpUntil(java.util.function.BooleanSupplier condition, long timeoutMs)
+            throws Exception {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            SwingUtilities.invokeAndWait(() -> {
+            });
+            if (condition.getAsBoolean()) {
+                return;
+            }
+            Thread.sleep(20L);
+        }
+        SwingUtilities.invokeAndWait(() -> {
+        });
+    }
+}

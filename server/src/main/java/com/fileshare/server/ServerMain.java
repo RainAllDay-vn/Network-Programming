@@ -1,6 +1,7 @@
 package com.fileshare.server;
 
 import com.fileshare.server.concurrency.PathLockManager;
+import com.fileshare.server.gui.ServerGui;
 import com.fileshare.server.net.SessionRegistry;
 import com.fileshare.server.net.TcpServer;
 import com.fileshare.server.pipeline.RequestRouter;
@@ -183,6 +184,17 @@ public final class ServerMain {
             stopLatch.countDown();
         }, "server-shutdown"));
 
+        if (parseGuiFlag(args)) {
+            if (java.awt.GraphicsEnvironment.isHeadless()) {
+                System.out.println(
+                        "[SERVER] --gui requested but no display is available; falling back to terminal TUI.");
+            } else {
+                runGuiOperatorConsole(server, storageRoot, lockManager, uploadStagingManager, stopLatch);
+                uploadStagingManager.close();
+                return;
+            }
+        }
+
         com.fileshare.server.tui.TuiStyle style = forceColor != null
                 ? new com.fileshare.server.tui.TuiStyle(forceColor)
                 : com.fileshare.server.tui.TuiStyle.detectDefault();
@@ -197,6 +209,36 @@ public final class ServerMain {
                 style);
         tui.run();
         uploadStagingManager.close();
+    }
+
+    /**
+     * Runs the Swing operator console until the operator quits (Quit button, window
+     * close, shutdown signal), mirroring the blocking semantics of the TUI loop.
+     */
+    static void runGuiOperatorConsole(
+            TcpServer server,
+            Path storageRoot,
+            PathLockManager lockManager,
+            UploadStagingManager uploadStagingManager,
+            CountDownLatch stopLatch) throws InterruptedException {
+        ServerGui[] holder = new ServerGui[1];
+        try {
+            javax.swing.SwingUtilities.invokeAndWait(() -> {
+                ServerGui gui = new ServerGui(
+                        server,
+                        storageRoot,
+                        lockManager,
+                        uploadStagingManager,
+                        stopLatch,
+                        ServerGui.DEFAULT_REFRESH_INTERVAL_MS);
+                gui.show();
+                holder[0] = gui;
+            });
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            throw new IllegalStateException("Failed to start the operator GUI: " + e.getCause(), e);
+        }
+        holder[0].startAutoRefresh();
+        stopLatch.await();
     }
 
     static int parsePort(String[] args) {
@@ -250,6 +292,19 @@ public final class ServerMain {
             }
         }
         return result;
+    }
+
+    /**
+     * Returns {@code true} when the operator passed {@code --gui}, selecting the Swing
+     * operator console instead of the interactive terminal TUI.
+     */
+    static boolean parseGuiFlag(String[] args) {
+        for (String arg : args) {
+            if ("--gui".equals(arg)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static long parseLongArg(String[] args, String flag, long defaultValue) {
