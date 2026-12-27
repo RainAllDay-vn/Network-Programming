@@ -1,5 +1,5 @@
 %=====================================================================
-% Group File Sharing System — Final Report intro deck (10 slides, 16:9)
+% Group File Sharing System — Final Report intro deck (9 slides, 16:9)
 %
 % Reuses the HUST beamer theme + artwork from ../progress-report-01/
 % WITHOUT duplicating any image:
@@ -12,7 +12,7 @@
 % the following is equivalent and also works:
 %   TEXINPUTS=../progress-report-01: pdflatex slides.tex
 %
-% Output: slides.pdf — exactly 10 pages (1 title + 8 content + 1 live-demo/Q&A).
+% Output: slides.pdf — exactly 9 pages (1 title + 5 content + 2 demo + 1 live-demo/Q&A).
 % Talk length: 1–2 minutes, immediately before the live 2-machine demo.
 %=====================================================================
 \documentclass[t,aspectratio=169]{beamer}
@@ -33,7 +33,7 @@
 \makeatother
 \usepackage[blue,169]{beamerthemeHUST}
 \graphicspath{{../progress-report-01/images/}}
-\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+\usetikzlibrary{arrows.meta,calc,positioning,shapes.geometric}
 \tikzset{
   rcard/.style={rectangle,rounded corners=3pt,draw=#1,fill=#1!8,text width=4.45cm,minimum height=1.75cm,anchor=north,align=left,font=\tiny,inner sep=4pt,inner ysep=7pt},
   wcard/.style={rectangle,rounded corners=3pt,draw=#1,fill=#1!8,text width=6.70cm,minimum height=1.70cm,anchor=north,align=left,font=\tiny,inner sep=5pt},
@@ -60,10 +60,6 @@
             {\color{hustprimary} \large \textbf{Team:}} \\[5pt]
             {\color{black} \insertauthor} \par
           }
-          {\hustInstAlign
-            {\small \color{hustprimary} \bfseries \insertinstitute} \par
-            \vspace{0.2cm}
-          }
         };
       \end{tikzpicture}
     \end{frame}
@@ -87,12 +83,12 @@
 \newcolumntype{Y}{>{\raggedright\arraybackslash}X}
 
 \title{Group File Sharing System}
-\subtitle{TCP Socket + Custom Protocol v2 (LTV) \textemdash{} Final Report \& Live Demo}
+\subtitle{Final Report}
 \author[Cao Van Dong, Luong Ngoc Vu Long, Tran Le Minh]{%
 Cao Van Dong \texorpdfstring{\\}{, }
 Luong Ngoc Vu Long \texorpdfstring{\\}{, }
 Tran Le Minh}
-\institute{Network Programming \textemdash{} IT4062E \\ Hanoi University of Science and Technology \\ December 2026}
+\institute{}
 \date{}
 
 \begin{document}
@@ -110,217 +106,247 @@ Tran Le Minh}
 \setbeamertemplate{background}{\drawHustPageNum}
 
 %================================================= Slide 2 — Application overview
-\begin{frame}{Application overview}
-\footnotesize One Java server over plain TCP (no HTTP): console clients join \textbf{group workspaces} to
-share and stream files \textemdash{} every action is authorized server-side and logged.
+\begin{frame}[c]{Application overview}
 \begin{center}
 \begin{tikzpicture}
-\node[rcard=hustprimary] at (-4.95,0) {{\scriptsize\bfseries\color{hustprimary}Accounts \& sessions}\\register / login / logout, per-connection state machine, one TCP socket per client.};
-\node[rcard=hustprimary] at (0,0) {{\scriptsize\bfseries\color{hustprimary}Groups \& membership}\\create groups; join requests and invites, approved by the group admin.};
-\node[rcard=secpass] at (4.95,0) {{\scriptsize\bfseries\color{secpass}RBAC access control}\\member vs.\ admin rights enforced server-side on every command.};
-\node[rcard=hustprimary] at (-4.95,-2.30) {{\scriptsize\bfseries\color{hustprimary}File \& folder CRUD}\\list, create, rename, move, copy, delete \textemdash{} files and folders.};
-\node[rcard=secpass] at (0,-2.30) {{\scriptsize\bfseries\color{secpass}Streaming transfers}\\chunked upload / download of large files, with abort and resume.};
-\node[rcard=secneutral] at (4.95,-2.30) {{\scriptsize\bfseries\color{secneutral}Audit log + ops TUI}\\every action appended to \texttt{db/audit.csv}; live operator console on the server.};
-\node[strip,text width=14.2cm,font=\scriptsize,anchor=north] at (0,-4.55)
-  {\textbf{TCP :9090}\,\textcolor{secneutral}{$\cdot$}\,Hybrid LTV v2 (JSON + binary)\,\textcolor{secneutral}{$\cdot$}\,38 commands\,\textcolor{secneutral}{$\cdot$}\,21 push events\,\textcolor{secneutral}{$\cdot$}\,8 CSV tables};
+\node[rcard=hustprimary,minimum height=1.95cm] at (-4.95,0) {{\scriptsize\bfseries\color{hustprimary}Accounts \& auth}\\[3pt]register / login / logout, salted-hash passwords, per-connection session state machine.};
+\node[rcard=hustprimary,minimum height=1.95cm] at (0,0) {{\scriptsize\bfseries\color{hustprimary}Groups \& workflows}\\[3pt]create groups; join / invite requests approved by admin; rosters, remove \& leave.};
+\node[rcard=secpass,minimum height=1.95cm] at (4.95,0) {{\scriptsize\bfseries\color{secpass}RBAC access control}\\[3pt]member vs.\ admin permissions re-checked server-side on every command.};
+\node[rcard=hustprimary,minimum height=1.95cm] at (-4.95,-2.35) {{\scriptsize\bfseries\color{hustprimary}Files \& folders}\\[3pt]browse, create, rename, move, copy, delete \textemdash{} files and whole folder trees.};
+\node[rcard=secpass,minimum height=1.95cm] at (0,-2.35) {{\scriptsize\bfseries\color{secpass}Large transfers}\\[3pt]64\,MiB chunked streaming, concurrent transfers, abort \& resume from \texttt{.part}.};
+\node[rcard=secneutral,minimum height=1.95cm] at (4.95,-2.35) {{\scriptsize\bfseries\color{secneutral}Audit \& ops TUI}\\[3pt]actions appended to \texttt{db/audit.csv}; live server console (locks, transfers, logs).};
 \end{tikzpicture}
 \end{center}
 \end{frame}
 
-%================================================= Slide 3 — Core capabilities
-\begin{frame}{Core capabilities}
-\footnotesize What the finished system does today, grouped by product area \textemdash{} each tag names the
-demo stage where you can watch it live; every stage rides on the framed LTV wire (\texttt{D0}).
-\par\smallskip
-\begin{center}
-\begin{tikzpicture}
-\node[wcard=hustprimary,minimum height=1.50cm] at (-3.65,0) {{\scriptsize\bfseries\color{hustprimary}Accounts \& auth}\;\;{\footnotesize\color{secneutral}\texttt{D1}}\\register / login / logout, salted-hash passwords, per-connection session state machine.};
-\node[wcard=hustprimary,minimum height=1.50cm] at (3.65,0) {{\scriptsize\bfseries\color{hustprimary}Groups \& workflows}\;\;{\footnotesize\color{secneutral}\texttt{D2}--\texttt{D4}, \texttt{D8}}\\create groups; join / invite requests approved by the admin; rosters, remove \& leave.};
-\node[wcard=secpass,minimum height=1.50cm] at (-3.65,-1.85) {{\scriptsize\bfseries\color{secpass}Access control}\;\;{\footnotesize\color{secneutral}\texttt{D5}}\\role-based member vs.\ admin rights, re-checked server-side on every command.};
-\node[wcard=secpass,minimum height=1.50cm] at (3.65,-1.85) {{\scriptsize\bfseries\color{secpass}Files \& folders}\;\;{\footnotesize\color{secneutral}\texttt{D3, D7}}\\browse, create, rename, move, copy, delete \textemdash{} files and whole folder trees.};
-\node[wcard=secneutral,minimum height=1.50cm] at (-3.65,-3.70) {{\scriptsize\bfseries\color{secneutral}Large transfers}\;\;{\footnotesize\color{secneutral}\texttt{D6}}\\64\,MiB chunked streaming, concurrent transfers, abort \& resume from \texttt{.part}.};
-\node[wcard=secneutral,minimum height=1.50cm] at (3.65,-3.70) {{\scriptsize\bfseries\color{secneutral}Audit \& operations}\;\;{\footnotesize\color{secneutral}\texttt{D9}}\\every action appended to \texttt{db/audit.csv}; ops console: locks, transfers, logs.};
-\end{tikzpicture}
-\end{center}
-\end{frame}
-
-%================================================= Slide 4 — System architecture
-\begin{frame}{System architecture}
+%================================================= Slide 3 — System architecture
+\begin{frame}[c]{System architecture}
 \begin{center}
 \begin{tikzpicture}[
   font=\tiny,
-  mach/.style={rectangle,rounded corners=5pt,draw=hustprimary!80,thick,fill=white,minimum height=4.65cm,inner sep=7pt},
-  comp/.style={rectangle,rounded corners=3pt,draw=hustprimary,thick,fill=secbg,align=center,inner sep=4.5pt},
-  store/.style={rectangle,rounded corners=3pt,draw=secneutral,fill=secneutralbg,align=center,inner sep=4pt},
-  cli/.style={rectangle,rounded corners=3pt,draw=secpass,thick,fill=secpassbg,align=center,inner sep=4.5pt},
-  arr/.style={<-{Stealth[length=5pt]},very thick,draw=hustprimary}
+  box/.style={rectangle,rounded corners=5pt,draw=hustprimary!80,thick,fill=white,minimum height=4.95cm,inner sep=0pt},
+  lyr/.style={rectangle,rounded corners=2.5pt,draw=hustprimary,thick,fill=secbg,align=center,inner sep=2.5pt},
+  grd/.style={rectangle,rounded corners=2.5pt,draw=secpass,thick,fill=secpassbg,align=center,inner sep=2.5pt},
+  str/.style={rectangle,rounded corners=2.5pt,draw=secneutral,fill=secneutralbg,align=center,inner sep=2.5pt},
+  ops/.style={rectangle,rounded corners=2pt,draw=secneutral,dashed,fill=secneutralbg!60,align=center,inner sep=2pt},
+  tag/.style={anchor=east,font=\tiny\bfseries,text=secneutral},
+  ar/.style={-{Stealth[length=3.8pt]},thick,draw=hustprimary},
+  lan/.style={{Stealth[length=4.5pt]}-{Stealth[length=4.5pt]},very thick,draw=hustprimary}
 ]
-% ---- Machine A ----
-\node[mach,minimum width=7.2cm,anchor=north] (mA) at (-3.75,0) {};
-\node[anchor=north west,font=\scriptsize\bfseries,text=hustprimary] at ([xshift=5pt,yshift=-4pt]mA.north west) {Machine A};
-\node[comp,text width=6.5cm,anchor=north] (srv) at (-3.75,-0.92)
-  {\textbf{Group File Sharing Server} \textemdash{} thread-per-connection\\one handler thread per client socket; \texttt{HELLO} negotiates \texttt{v=2} once};
-\node[store,text width=1.8cm,minimum height=1.45cm,anchor=north] (ops) at (-6.12,-2.15)
-  {\textbf{Ops TUI}\\\texttt{server>} prompt\\live wire log};
-\node[store,text width=2.0cm,minimum height=1.45cm,anchor=north] (plm) at (-3.75,-2.15)
-  {\textbf{PathLockManager}\\shared reads, \mbox{exclusive writes} per path};
-\node[store,text width=1.8cm,minimum height=1.45cm,anchor=north] (sto) at (-1.38,-2.15)
-  {\textbf{Storage}\\\texttt{db/*.csv}\\\texttt{groups/<id>/} on disk};
-\node[anchor=north,font=\tiny,text=secneutral] at (-3.75,-4.00) {\texttt{conn\#1} = alice \;$\cdot$\; \texttt{conn\#2} = bob};
-% ---- Machine B ----
-\node[mach,minimum width=5.8cm,anchor=north] (mB) at (4.3,0) {};
-\node[anchor=north west,font=\scriptsize\bfseries,text=hustprimary] at ([xshift=5pt,yshift=-4pt]mB.north west) {Machine B};
-\node[cli,text width=4.9cm,minimum height=1.15cm,anchor=north] (t1) at (4.3,-0.92)
-  {\textbf{Client T1 \textemdash{} alice} (group admin)\\TUI with live TX/RX wire log};
-\node[cli,text width=4.9cm,minimum height=1.15cm,anchor=north] (t2) at (4.3,-2.46)
-  {\textbf{Client T2 \textemdash{} bob} (member)\\TUI with live TX/RX wire log};
-\node[anchor=north,font=\tiny,text=secneutral] at (4.3,-4.00) {one TCP connection per client};
-% ---- LAN (exact vertical midpoint between the two machines) ----
-\draw[arr] (mA.east) -- (mB.west)
-  node[above,midway,align=center,font=\tiny,text=hustprimary]{LAN\\TCP :9090}
-  node[below,midway,align=center,font=\tiny,text=secneutral]{LTV v2\\frames};
+% ---- Client container ----
+\node[box,minimum width=3.80cm,anchor=north] (mC) at (-5.25,0) {};
+\node[anchor=north west,font=\scriptsize\bfseries,text=hustprimary] at ([xshift=6pt,yshift=-5pt]mC.north west) {Client};
+\node[grd,text width=3.15cm,minimum height=0.88cm,anchor=north] (cTui) at (-5.25,-0.80)
+  {\textbf{\color{secpass}ClientTui / ClientState}\\interactive commands};
+\node[str,text width=3.15cm,minimum height=0.88cm,anchor=north] (cTr) at (-5.25,-2.04)
+  {\textbf{TransferManager}\\chunked I/O $\cdot$ \texttt{.part} resume};
+\node[lyr,text width=3.15cm,minimum height=0.88cm,anchor=north] (cNet) at (-5.25,-3.28)
+  {\textbf{\color{hustprimary}ServerConnection}\\{\texttt{LtvCodec} $\cdot$ \texttt{WireLogger}}};
+\draw[ar] (cTui.south) -- (cTr.north);
+\draw[ar] (cTr.south) -- (cNet.north);
+\node[anchor=north,font=\tiny\ttfamily,text=secneutral] at (-5.25,-4.48) {com.fileshare.client};
+
+% ---- Server container ----
+\node[box,minimum width=9.10cm,anchor=north] (mS) at (2.60,0) {};
+\node[anchor=north west,font=\scriptsize\bfseries,text=hustprimary] at ([xshift=6pt,yshift=-5pt]mS.north west) {Server};
+\node[anchor=north east,font=\tiny\ttfamily,text=secneutral] at ([xshift=-6pt,yshift=-6pt]mS.north east) {com.fileshare.server};
+
+% Row labels
+\node[tag] at (-0.48,-0.98) {net};
+\node[tag] at (-0.48,-1.92) {pipeline};
+\node[tag] at (-0.48,-2.86) {concurrency};
+\node[tag] at (-0.48,-3.82) {storage};
+\node[tag] at (-0.48,-4.58) {ops};
+
+% Row 1: net
+\node[lyr,text width=4.72cm,minimum height=0.68cm,anchor=north west] (sNet) at (-0.32,-0.64)
+  {\textbf{\color{hustprimary}TcpServer} (1 thread/socket) $\cdot$ \texttt{ClientSession}\\\texttt{LtvCodec} / \texttt{JsonCodec} $\cdot$ \texttt{WireLogger}};
+
+% Row 2: pipeline
+\node[lyr,text width=2.05cm,minimum height=0.68cm,anchor=north west] (sRot) at (-0.32,-1.58)
+  {\textbf{\color{hustprimary}RequestRouter}\\38 commands};
+\node[grd,text width=2.07cm,minimum height=0.68cm,anchor=north west] (sRbc) at (2.35,-1.58)
+  {\textbf{\color{secpass}RbacGuard}\\role \& RBAC checks};
+
+% Right side: SessionRegistry spanning net + pipeline
+\node[grd,text width=1.78cm,minimum height=1.62cm,anchor=north west] (sReg) at (4.96,-0.64)
+  {\textbf{\color{secpass}SessionRegistry}\\[3pt]tracks online\\client sockets\\[2pt]pushes \texttt{EVENT}\\frames live};
+
+% Row 3: concurrency
+\node[lyr,text width=7.06cm,minimum height=0.66cm,anchor=north west] (sLck) at (-0.32,-2.52)
+  {\textbf{\color{hustprimary}PathLockManager}\\hierarchical shared-read / exclusive-write path leases (\texttt{LOCK\_CONFLICT})};
+
+% Row 4: storage
+\node[str,text width=3.30cm,minimum height=0.80cm,anchor=north west] (sCsv) at (-0.32,-3.42)
+  {\textbf{CSV Stores} $\rightarrow$ \texttt{db/*.csv}\\User $\cdot$ Group $\cdot$ File\\Event $\cdot$ AuditLogger};
+\node[grd,text width=3.30cm,minimum height=0.80cm,anchor=north west] (sStm) at (3.44,-3.42)
+  {\textbf{\color{secpass}Streaming} $\rightarrow$ \texttt{groups/<id>/}\\\texttt{UploadStagingManager}\\\texttt{DownloadStreamer}};
+
+% Sidecar: ops TUI
+\node[ops,text width=7.06cm,minimum height=0.38cm,anchor=north west] (sOps) at (-0.32,-4.42)
+  {\textbf{ServerTui} (\texttt{server>}) \textemdash{} \texttt{sessions} $\cdot$ \texttt{locks} $\cdot$ \texttt{transfers} $\cdot$ \texttt{logs}};
+
+% Internal Server arrows
+\draw[ar] (sNet.south -| sRot.north) -- (sRot.north);
+\draw[ar] (sRot.east) -- (sRbc.west);
+\draw[ar] (sRbc.south) -- (sRbc.south |- sLck.north);
+\draw[ar,draw=secpass] (sReg.west |- sNet.east) -- (sNet.east);
+\draw[ar,draw=secpass] (sRbc.east) -- (sReg.west |- sRbc.east);
+\draw[ar] (sLck.south -| sCsv.north) -- (sCsv.north);
+\draw[ar] (sLck.south -| sStm.north) -- (sStm.north);
+
+% ---- LAN link ----
+\draw[lan] (mC.east) -- (mS.west)
+  node[above=2pt,midway,align=center,font=\tiny,text=hustprimary]{\textbf{LAN}\\TCP :9090}
+  node[below=2pt,midway,align=center,font=\tiny,text=secneutral]{LTV\\frames};
 \end{tikzpicture}
 \end{center}
-\footnotesize\centering All persistence, locking, and RBAC live on the server \textemdash{} clients are thin terminals.
 \end{frame}
 
-%================================================= Slide 5 — Protocol framing
-\begin{frame}{Protocol framing}
+%================================================= Slide 4 — LTV
+\begin{frame}[c]{LTV}
 \begin{center}
 \begin{tikzpicture}[
-  font=\tiny,
-  seg/.style={rectangle,draw=hustprimary,thick,fill=secbg,minimum height=0.90cm,align=center,inner sep=3.5pt},
-  arr/.style={-{Stealth[length=5pt]},thick,draw=hustprimary}
+  seg/.style={rectangle,draw=hustprimary,very thick,fill=secbg,minimum height=1.25cm,align=center,font=\small,inner sep=4pt},
+  arr/.style={-{Stealth[length=6pt]},very thick,draw=hustprimary}
 ]
-\node[seg,text width=3.0cm] (len) {\textbf{Length $N$ \textemdash{} 4 bytes}\\big-endian};
-\node[seg,text width=1.15cm,right=0.22cm of len] (typ) {\textbf{Type}\\1 byte};
-\node[seg,text width=3.2cm,right=0.22cm of typ] (pay) {\textbf{Payload} \textemdash{} $N-1$ bytes};
-\node[font=\tiny,text=secneutral,anchor=south] at ([yshift=1.5pt]typ.north) {\textbf{5-byte header}};
-\node[br=hustprimary,text width=6.4cm,minimum height=1.70cm,anchor=north] (j) at (-3.55,-1.60)
-  {\textbf{\color{hustprimary}Type 0x00 \textemdash{} JSON envelope}\\requests $\cdot$ responses $\cdot$ server-pushed events\\
-   \texttt{HELLO} negotiates \texttt{v=2} once per connection\\
+\node[seg,text width=4.60cm] (len) at (-4.15,0) {\textbf{Length $N$ \textemdash{} 4 bytes}\\{\footnotesize big-endian}};
+\node[seg,text width=1.80cm] (typ) at (-0.50,0) {\textbf{Type}\\{\footnotesize 1 byte}};
+\node[seg,text width=5.60cm] (pay) at (3.65,0) {\textbf{Payload} \textemdash{} $N-1$ bytes};
+\draw[thick,draw=secneutral] ([yshift=6pt]len.north west) -- ([yshift=6pt]typ.north east)
+  node[midway,above=2.5pt,font=\footnotesize,text=secneutral]{\textbf{5-byte header}};
+\node[br=hustprimary,text width=6.45cm,minimum height=2.45cm,inner sep=8pt,font=\footnotesize,anchor=north] (j) at (-3.65,-2.05)
+  {{\normalsize\bfseries\color{hustprimary}Type 0x00 \textemdash{} JSON envelope}\\[7pt]
+   requests $\cdot$ responses $\cdot$ server-pushed events\\[3pt]
+   \texttt{HELLO} negotiates \texttt{v=2} once per connection\\[3pt]
    UTF-8 text \textemdash{} readable in the live wire log};
-\node[br=secpass,text width=6.4cm,minimum height=1.70cm,anchor=north] (b) at (3.55,-1.60)
-  {\textbf{\color{secpass}Type 0x01 \textemdash{} raw binary chunk}\\24-byte subheader (16 B transfer UUID + 8 B offset)\\
-   + up to 32\,KiB of raw file bytes\\
+\node[br=secpass,text width=6.45cm,minimum height=2.45cm,inner sep=8pt,font=\footnotesize,anchor=north] (b) at (3.65,-2.05)
+  {{\normalsize\bfseries\color{secpass}Type 0x01 \textemdash{} raw binary chunk}\\[7pt]
+   24-byte subheader (16 B UUID + 8 B offset)\\[3pt]
+   + up to 32\,KiB of raw file bytes\\[3pt]
    appended straight to disk, zero conversion};
-\draw[arr] (typ.south) to[out=-90,in=90] node[pos=0.30,fill=white,inner sep=1pt,font=\tiny]{\texttt{0x00}} (j.north);
-\draw[arr] (typ.south) to[out=-90,in=90] node[pos=0.30,fill=white,inner sep=1pt,font=\tiny]{\texttt{0x01}} (b.north);
-\node[strip,text width=13.9cm,font=\scriptsize,anchor=north] at (0,-3.75)
-  {\textbf{Why hybrid beats base64-in-JSON:} base64 inflates every 32\,KiB chunk by ${\sim}33\%$ and adds a parse + copy per chunk;
-   raw \texttt{0x01} chunks stream untouched \textemdash{} one TCP stream, one 5-byte header for control and data.};
+\draw[arr] (typ.south) to[out=-135,in=90] node[pos=0.45,fill=white,inner sep=2pt,font=\footnotesize]{\texttt{0x00}} (j.north);
+\draw[arr] (typ.south) to[out=-45,in=90] node[pos=0.45,fill=white,inner sep=2pt,font=\footnotesize]{\texttt{0x01}} (b.north);
 \end{tikzpicture}
 \end{center}
 \end{frame}
 
-%================================================= Slide 6 — Session model
-\begin{frame}{Session model}
-\begin{columns}[T,onlytextwidth]
-\begin{column}{0.34\textwidth}
-  \centering
-  \begin{tikzpicture}[
-    st/.style={rectangle,rounded corners=3pt,draw=secneutral,thick,fill=secneutralbg,text width=3.55cm,align=center,font=\scriptsize,inner sep=3pt},
-    ok/.style={draw=secpass,fill=secpassbg},
-    ar/.style={-{Stealth[length=4pt]},thick,draw=hustprimary}
-  ]
-  \node[st] (s0) {\texttt{DISCONNECTED}};
-  \node[st,below=0.55cm of s0] (s1) {\texttt{CONNECTED}};
-  \node[st,below=0.55cm of s1] (s2) {\texttt{NEGOTIATED}};
-  \node[st,ok,below=0.55cm of s2] (s3) {\texttt{AUTHENTICATED}};
-  \draw[ar] (s0) -- node[right,font=\tiny]{TCP connect} (s1);
-  \draw[ar] (s1) -- node[right,font=\tiny]{\texttt{HELLO} (\texttt{v=2})} (s2);
-  \draw[ar] (s2) -- node[right,font=\tiny]{\texttt{AUTH\_LOGIN}} (s3);
-  \end{tikzpicture}
-  \par\smallskip
-  {\tiny\raggedright\textbf{\color{hustprimary}Note:} logout returns to \texttt{NEGOTIATED} without closing the socket;
-  login auto-syncs missed events.}
-\end{column}
-\begin{column}{0.63\textwidth}
-  \scriptsize
-  \begin{block}{Request / Response}
-  Every request carries a \texttt{reqId}; the server replies with the \emph{same} \texttt{reqId}
-  (result payload or error code) \textemdash{} easy to follow in the wire log.
-  \end{block}
-  \smallskip
-  \begin{block}{Async server push}
-  \texttt{EVENT} frames reach other members in real time (join requests, file changes);
-  after reconnecting, missed events are replayed via \texttt{EVENT\_SYNC}.
-  \end{block}
-  \smallskip
-  \begin{block}{Chunked streaming}
-  \texttt{INIT} $\rightarrow$ series of raw \texttt{0x01} chunks $\rightarrow$ \texttt{FINISH} / \texttt{ABORT};
-  SHA-256 verified at commit, downloads resume from the \texttt{.part} offset.
-  \end{block}
-\end{column}
-\end{columns}
+%================================================= Slide 5 — Session & communication patterns
+\begin{frame}[c]{Session \& communication patterns}
+\begin{center}
+\begin{tikzpicture}[
+  st/.style={rectangle,rounded corners=3.5pt,draw=secneutral,very thick,fill=secneutralbg,text width=2.25cm,minimum height=1.00cm,align=center,font=\scriptsize,inner sep=3pt},
+  ok/.style={draw=secpass,fill=secpassbg},
+  ar/.style={-{Stealth[length=5.5pt]},very thick,draw=hustprimary},
+  pill/.style={rectangle,rounded corners=2pt,draw=black!18,fill=white,font=\tiny\ttfamily,inner xsep=4.5pt,inner ysep=2.5pt}
+]
+% ---- Horizontal session state bar ----
+\node[st] (s0) at (-5.75,0) {\texttt{DISCONNECTED}};
+\node[st] (s1) at (-1.92,0) {\texttt{CONNECTED}};
+\node[st] (s2) at (1.92,0) {\texttt{NEGOTIATED}};
+\node[st,ok] (s3) at (5.75,0) {\texttt{AUTHENTICATED}};
+\draw[ar] (s0) -- node[above=3pt,font=\tiny\bfseries,text=secneutral]{TCP} (s1);
+\draw[ar] (s1) -- node[above=3pt,font=\tiny\ttfamily,text=secneutral]{HELLO} (s2);
+\draw[ar] (s2) -- node[above=3pt,font=\tiny\ttfamily,text=secneutral]{AUTH\_LOGIN} (s3);
+% ---- Divider label ----
+\node[font=\small\bfseries,text=hustprimary,anchor=north] at (0,-1.02)
+  {Communication patterns};
+% ---- 3 pattern cards ----
+\node[rcard=hustprimary,text width=4.15cm,minimum height=3.20cm,inner sep=8pt,font=\scriptsize,thick] (p1) at (-4.95,-1.72)
+  {{\small\bfseries\color{hustprimary}1.\; Request / Response}\\[24pt]
+   Every request carries a \texttt{reqId}; the server replies with the \emph{same} \texttt{reqId} (payload or error code).\\[5pt]
+   {\tiny\color{secneutral}Traceable end-to-end in the wire log.}};
+\node[pill,text=hustprimary,anchor=north west] at ([xshift=8pt,yshift=-26pt]p1.north west) {REQ(r1) $\rightarrow$ RESP(r1)};
+
+\node[rcard=secneutral,text width=4.15cm,minimum height=3.20cm,inner sep=8pt,font=\scriptsize,thick] (p2) at (0,-1.72)
+  {{\small\bfseries\color{secneutral}2.\; Async server push}\\[24pt]
+   \texttt{EVENT} frames reach online group members in real time (joins, invites, file changes).\\[5pt]
+   {\tiny\color{secneutral}Missed events replayed via \texttt{EVENT\_SYNC}.}};
+\node[pill,text=secneutral,anchor=north west] at ([xshift=8pt,yshift=-26pt]p2.north west) {EVENT $\rightarrow$ group members};
+
+\node[rcard=secpass,text width=4.15cm,minimum height=3.20cm,inner sep=8pt,font=\scriptsize,thick] (p3) at (4.95,-1.72)
+  {{\small\bfseries\color{secpass}3.\; Chunked streaming}\\[24pt]
+   Raw \texttt{0x01} binary chunks stream straight to disk; SHA-256 verified at commit.\\[5pt]
+   {\tiny\color{secneutral}Downloads resume from \texttt{.part} offset.}};
+\node[pill,text=secpass,anchor=north west] at ([xshift=8pt,yshift=-26pt]p3.north west) {INIT $\rightarrow$ 0x01* $\rightarrow$ FINISH};
+\end{tikzpicture}
+\end{center}
 \end{frame}
 
-%================================================= Slide 7 — Engineering guarantees
-\begin{frame}{Engineering guarantees}
-\footnotesize Four design decisions that survive concurrency, crashes, and the demo itself.
+%================================================= Slide 6 — Security, concurrency & reliability
+\begin{frame}[c]{Security, concurrency \& reliability}
 \begin{center}
 \begin{tikzpicture}
-\node[wcard=hustprimary] at (-3.65,0) {{\scriptsize\bfseries\color{hustprimary}Salted SHA-256 auth + RBAC}\\passwords stored only as salted hashes; membership and role re-checked server-side on every command.};
-\node[wcard=hustprimary] at (3.65,0) {{\scriptsize\bfseries\color{hustprimary}Concurrent reads, exclusive writes}\\hierarchical \texttt{PathLockManager}: path-scoped leases let transfers run in parallel; conflicts return \texttt{LOCK\_CONFLICT}.};
-\node[wcard=secpass] at (-3.65,-2.35) {{\scriptsize\bfseries\color{secpass}Atomic staging + resume}\\uploads commit by renaming \texttt{.tmp} only after size + SHA-256 checks; downloads keep \texttt{.part} and resume at the last offset.};
-\node[wcard=secpass] at (3.65,-2.35) {{\scriptsize\bfseries\color{secpass}Audit trail on disk}\\every authenticated command appended to \texttt{db/audit.csv} (actor, action, target, OK/ERROR) \textemdash{} survives restarts.};
-\node[strip,text width=13.6cm,font=\scriptsize,anchor=north] at (0,-4.50)
-  {All four guarantees are exercised live \textemdash{} \texttt{LOCK\_CONFLICT} under contention,\\
-   resume from \texttt{.part}, and an audit log that survives restarts.};
+\node[wcard=hustprimary,text width=6.45cm,minimum height=2.25cm,inner sep=10pt,font=\footnotesize,thick] (g1) at (-3.65,0)
+  {{\normalsize\bfseries\color{hustprimary}Auth \& RBAC}\\[10pt]
+   Salted SHA-256 password hashes on disk.\\[5pt]
+   Role re-checked server-side on every command.};
+
+\node[wcard=hustprimary,text width=6.45cm,minimum height=2.25cm,inner sep=10pt,font=\footnotesize,thick] (g2) at (3.65,0)
+  {{\normalsize\bfseries\color{hustprimary}PathLockManager}\\[10pt]
+   Hierarchical path-scoped read / write leases.\\[5pt]
+   Parallel reads; conflicting writes fail fast.};
+
+\node[wcard=secpass,text width=6.45cm,minimum height=2.25cm,inner sep=10pt,font=\footnotesize,thick] (g3) at (-3.65,-2.72)
+  {{\normalsize\bfseries\color{secpass}Atomic transfers \& resume}\\[10pt]
+   Uploads stage in \texttt{.tmp}; verified before commit.\\[5pt]
+   Downloads keep \texttt{.part} to resume from offset.};
+
+\node[wcard=secpass,text width=6.45cm,minimum height=2.25cm,inner sep=10pt,font=\footnotesize,thick] (g4) at (3.65,-2.72)
+  {{\normalsize\bfseries\color{secpass}Persistent audit log}\\[10pt]
+   Every authenticated command logged to disk.\\[5pt]
+   Actor, action, target \& OK / ERROR status.};
 \end{tikzpicture}
 \end{center}
 \end{frame}
 
-%================================================= Slide 8 — Demo setup
-\begin{frame}{Demo setup}
+%================================================= Slide 7 — Demo setup
+\begin{frame}[c]{Demo setup}
 \begin{center}
 \begin{tikzpicture}[
   font=\tiny,
-  term/.style={rectangle,rounded corners=2pt,draw=black!70,fill=black!88,text=white,align=left,font=\tiny\ttfamily,inner sep=4.5pt},
+  term/.style={rectangle,rounded corners=2.5pt,draw=black!70,fill=black!88,text=white,align=left,font=\tiny\ttfamily,inner sep=5pt},
   machlbl/.style={font=\scriptsize\bfseries,text=hustprimary,anchor=north west},
-  arr/.style={<-{Stealth[length=5pt]},very thick,draw=hustprimary}
+  arr/.style={{Stealth[length=5pt]}-{Stealth[length=5pt]},very thick,draw=hustprimary}
 ]
-% Machine A — server terminal
-\node[machlbl] at (-7.35,0) {Machine A \textemdash{} \texttt{A0} (server operator)};
-\node[term,text width=6.6cm,minimum height=3.00cm,anchor=north west] (a0) at (-7.35,-0.38) {%
-{\color{white!70!black}[RX <-] conn\#1 len=78 type=0x00 HELLO v2}\\
+% Machine A — server (A0) + bob (T2)
+\node[machlbl] at (-7.20,0) {Machine A \textemdash{} server (\texttt{A0}) + bob (\texttt{T2})};
+\node[term,text width=6.45cm,minimum height=1.95cm,anchor=north west] (a0) at (-7.20,-0.40) {%
+{\color{green!60!white}A0 $\cdot$ server operator}\\
+{\color{white!70!black}[RX <-] conn\#1 len=78 type=0x00 HELLO}\\
 {\color{white!70!black}[TX ->] conn\#1 len=138 type=0x00 RESPONSE r1 OK}\\
-{\color{white}[RX <-] conn\#2 type=0x00 FILE\_UPLOAD\_INIT /hello.txt}\\
-{\color{white}[TX ->] conn\#2 type=0x00 transferId=9f2c\ldots{} OK}\\
+{\color{white}[RX <-] conn\#2 type=0x00 FILE\_UPLOAD\_INIT big.bin}\\
 {\color{white}[TX ->] conn\#2 type=0x01 chunk 32768 B offset=0}\\[2pt]
 {\color{green!60!white}server> \_}};
-\node[anchor=north,font=\tiny,text=secneutral] at (-3.9,-3.70) {ops: \texttt{sessions} $\cdot$ \texttt{locks} $\cdot$ \texttt{transfers} $\cdot$ \texttt{logs} $\cdot$ \texttt{status}};
-% Machine B — two client terminals
-\node[machlbl] at (0.9,0) {Machine B \textemdash{} two client terminals};
-\node[term,text width=6.2cm,minimum height=1.30cm,anchor=north west] (t1) at (0.9,-0.38) {%
-{\color{cyan!60!white}T1 $\cdot$ alice (admin)}\\
-> gcreate cs310-project \ldots{} GROUP\_CREATED\\
-> greview 1 ACCEPT \ldots{} JOIN\_ACCEPTED};
-\node[term,text width=6.2cm,minimum height=1.30cm,anchor=north west] (t2) at (0.9,-2.08) {%
+\node[term,text width=6.45cm,minimum height=1.25cm,anchor=north west] (t2) at (-7.20,-3.05) {%
 {\color{cyan!60!white}T2 $\cdot$ bob (member)}\\
-> upload hello.txt /hello.txt \ldots{} UPLOAD OK\\
-> download /hello.txt \ldots{} VERIFIED};
-\node[anchor=north,font=\tiny,text=secneutral] at (4.15,-3.70) {each terminal keeps its own TCP connection (\texttt{conn\#1} / \texttt{conn\#2})};
-% LAN link (centered between the two machines' terminals)
-\draw[arr] (-0.35,-1.88) -- (0.65,-1.88) node[below,midway,font=\tiny,text=secneutral]{LAN :9090};
-% bottom highlight strip
-\node[rectangle,rounded corners=3pt,draw=secpass,thick,fill=secpassbg,text width=13.9cm,align=center,font=\scriptsize,inner sep=4pt] at (0,-4.65)
-  {\textbf{Split-screen demo:} the server wire log runs live next to the client actions\\
-   \textemdash{} every \texttt{reqId} / \texttt{transferId} is traceable on both machines.};
+> gjoin 1 Hi I am Bob \ldots{} PENDING\\
+> download big.bin \ldots{} VERIFIED};
+\draw[arr] (a0.south) -- (t2.north) node[right=4pt,midway,font=\tiny\bfseries,text=hustprimary]{LAN :9090};
+
+% Machine B — alice (T1) aligned directly with server (A0)
+\node[machlbl] at (0.85,0) {Machine B \textemdash{} alice (\texttt{T1})};
+\node[term,text width=6.15cm,minimum height=1.95cm,anchor=north west] (t1) at (0.85,-0.40) {%
+{\color{cyan!60!white}T1 $\cdot$ alice (group admin)}\\[2pt]
+> connect <SERVER\_IP> 9090 \ldots{} NEGOTIATED\\
+> gcreate cs310-project \ldots{} GROUP\_CREATED\\
+> greview 1 ACCEPT \ldots{} JOIN\_ACCEPTED\\
+> upload big.bin big.bin \ldots{} UPLOAD OK\\
+> download big.bin \ldots{} VERIFIED};
+
+% LAN link pointing directly between server (A0) and alice (T1)
+\draw[arr] (a0.east) -- (t1.west) node[above=2pt,midway,font=\tiny\bfseries,text=hustprimary]{LAN} node[below=2pt,midway,font=\tiny,text=secneutral]{:9090};
 \end{tikzpicture}
 \end{center}
 \end{frame}
 
-%================================================= Slide 9 — Demo roadmap
-\begin{frame}{Demo roadmap}
-\footnotesize Cheat-sheet: when asked \emph{``where is capability X?''}, jump straight to its stage.
-\par\smallskip
-\scriptsize\renewcommand{\arraystretch}{1.25}
-\begin{tabularx}{\linewidth}{@{}lY@{}}
+%================================================= Slide 8 — Demo roadmap
+\begin{frame}[c]{Demo roadmap}
+\small\renewcommand{\arraystretch}{1.35}
+\begin{tabularx}{\linewidth}{@{}l@{\hspace{1.2em}}Y@{}}
 \toprule
-\textbf{Stage} & \textbf{What you see live} \\
+\textbf{\color{hustprimary}Stage} & \textbf{\color{hustprimary}What you see live} \\
 \midrule
-\texttt{D0} & Framed LTV socket I/O \textemdash{} visible in every wire trace \\
 \texttt{D1} & Register, login, sessions (duplicate + wrong-password denials) \\
 \texttt{D2} & Create group, list groups \\
 \texttt{D3} & Folders, upload / download, browse directory \\
@@ -329,28 +355,23 @@ demo stage where you can watch it live; every stage rides on the framed LTV wire
 \texttt{D6} & 64 MiB streaming, concurrent transfers, abort + \texttt{.part} resume \\
 \texttt{D7} & File ops (rename, delete, copy, move) + folder ops \\
 \texttt{D8} & Remove member, leave group \\
-\texttt{D9} & Activity log (\texttt{db/audit.csv}) + restart persistence \\
 \bottomrule
 \end{tabularx}
-\par\smallskip
-\begin{center}
-\small\textbf{\color{secpass}Every README requirement is exercised live across \texttt{D0}--\texttt{D9}}
-\end{center}
 \end{frame}
 
-%================================================= Slide 10 — Live demo / Q&A
-\hustcontactpage{Live demo}{%
-\small
-\textbf{Two machines, three terminals:} \texttt{A0} (server, Machine A) $\cdot$ \texttt{T1} (alice, admin) and
-\texttt{T2} (bob) on Machine B.
-\medskip
-
-\textbf{Ops fallback commands at the \texttt{server>} prompt:}\\[2pt]
-\texttt{logs} \textemdash{} recent audit entries\\
-\texttt{status} \textemdash{} connections, transfers, storage summary\\
-\texttt{locks} \textemdash{} active path read/write locks
-\medskip
-
-Questions welcome \textemdash{} Q\&A while we switch to the live demo.}
+%================================================= Slide 9 — Thank you
+{%
+  \setbeamertemplate{background}{%
+    \includegraphics[width=\paperwidth,height=\paperheight]{\hustbg{end-empty}}%
+    \drawHustPageNum}%
+  \begin{frame}[c,plain]
+    \begin{columns}
+      \column{0.36\paperwidth}\hfill
+      \column{0.60\paperwidth}
+      \centering
+      {\fontsize{42}{48}\selectfont\bfseries\color{hustprimary}Thank you}
+    \end{columns}
+  \end{frame}
+}
 
 \end{document}
