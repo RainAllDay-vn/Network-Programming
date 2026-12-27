@@ -15,7 +15,16 @@ import com.fileshare.server.storage.UserStore;
 import com.fileshare.server.tui.ServerTui;
 
 import java.io.IOException;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
+import java.net.SocketException;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.Enumeration;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 
 /**
@@ -28,6 +37,70 @@ public final class ServerMain {
     public static final long DEFAULT_MAX_UPLOAD_BYTES = 104_857_600L;
 
     private ServerMain() {
+    }
+
+    /**
+     * One connectable local address plus the network interface it was found on.
+     */
+    record AddressCandidate(InetAddress address, String interfaceName) {
+    }
+
+    /**
+     * Prints the effective listening endpoint and the IP addresses that clients on
+     * other machines can use to connect. The server always binds the wildcard
+     * address, so every non-loopback interface address is a valid connect target;
+     * operators should pick the one reachable from the client's network.
+     */
+    static void printListenInfo(int actualPort) {
+        System.out.printf("[SERVER] Listening on 0.0.0.0:%d%n", actualPort);
+        List<AddressCandidate> candidates = usableLanAddresses();
+        if (candidates.isEmpty()) {
+            System.out.println(
+                    "[SERVER] No non-loopback IP candidates found; clients on other machines may not be able to connect.");
+        } else {
+            List<String> rendered = new ArrayList<>(candidates.size());
+            for (AddressCandidate c : candidates) {
+                rendered.add(c.address().getHostAddress() + " (" + c.interfaceName() + ")");
+            }
+            System.out.println("[SERVER] Connect from another machine using one of: " + String.join(", ", rendered));
+        }
+    }
+
+    /**
+     * Collects non-loopback, up-and-running interface addresses that a remote client
+     * could target, excluding link-local, any-local and multicast addresses.
+     * Site-local (RFC 1918 LAN) IPv4 addresses sort first; results are deterministic.
+     */
+    static List<AddressCandidate> usableLanAddresses() {
+        List<AddressCandidate> candidates = new ArrayList<>();
+        try {
+            Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
+            if (interfaces != null) {
+                for (NetworkInterface nif : Collections.list(interfaces)) {
+                    if (!nif.isUp() || nif.isLoopback()) {
+                        continue;
+                    }
+                    for (InetAddress addr : Collections.list(nif.getInetAddresses())) {
+                        if (addr.isLoopbackAddress() || addr.isAnyLocalAddress()
+                                || addr.isMulticastAddress() || addr.isLinkLocalAddress()) {
+                            continue;
+                        }
+                        candidates.add(new AddressCandidate(addr, nif.getName()));
+                    }
+                }
+            }
+        } catch (SocketException ignored) {
+            // Return whatever was collected before the failure.
+        }
+        candidates.sort(Comparator
+                .comparing((AddressCandidate c) -> !isPreferred(c.address()))
+                .thenComparing(c -> !(c.address() instanceof Inet4Address))
+                .thenComparing(c -> c.address().getHostAddress()));
+        return candidates;
+    }
+
+    private static boolean isPreferred(InetAddress address) {
+        return address.isSiteLocalAddress();
     }
 
     public static void main(String[] args) throws IOException, InterruptedException {
@@ -86,6 +159,7 @@ public final class ServerMain {
                 auditLogger);
         TcpServer server = new TcpServer(port, registry, router);
         server.start();
+        printListenInfo(server.actualPort());
 
         CountDownLatch stopLatch = new CountDownLatch(1);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {

@@ -1,7 +1,16 @@
 package com.fileshare.server;
 
 import org.junit.jupiter.api.Test;
+
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.net.InetAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ServerMainCliTest {
     @Test
@@ -28,5 +37,35 @@ class ServerMainCliTest {
         assertEquals(0L, ServerMain.parseDownloadChunkDelayMs(new String[]{"--download-chunk-delay-ms", "-5"}));
         assertEquals(0L, ServerMain.parseUploadIdleTimeoutMs(new String[]{"--upload-idle-timeout-ms", "-1"}));
         assertEquals(0L, ServerMain.parseMaxUploadBytes(new String[]{"--max-upload-bytes", "-10"}));
+    }
+
+    @Test
+    void usableLanAddressesExcludeLoopbackLinkLocalAndAnyLocal() throws Exception {
+        for (ServerMain.AddressCandidate candidate : ServerMain.usableLanAddresses()) {
+            InetAddress addr = candidate.address();
+            assertFalse(addr.isLoopbackAddress(), "loopback leaked: " + addr);
+            assertFalse(addr.isAnyLocalAddress(), "wildcard leaked: " + addr);
+            assertFalse(addr.isMulticastAddress(), "multicast leaked: " + addr);
+            assertFalse(addr.isLinkLocalAddress(), "link-local leaked: " + addr);
+            assertFalse(candidate.interfaceName().isBlank(), "candidate missing interface name");
+        }
+    }
+
+    @Test
+    void printListenInfoAlwaysShowsListeningLineAndHandlesEmptyCandidates() {
+        PrintStream originalOut = System.out;
+        ByteArrayOutputStream captured = new ByteArrayOutputStream();
+        try {
+            System.setOut(new PrintStream(captured, true, StandardCharsets.UTF_8));
+            ServerMain.printListenInfo(9090);
+        } finally {
+            System.setOut(originalOut);
+        }
+        String output = captured.toString(StandardCharsets.UTF_8);
+        assertTrue(output.contains("Listening on 0.0.0.0:9090"), output);
+        assertTrue(
+                output.contains("Connect from another machine using one of:")
+                        || output.contains("No non-loopback IP candidates found"),
+                output);
     }
 }
