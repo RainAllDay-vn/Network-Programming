@@ -16,6 +16,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 
 /**
  * Headless controller for the Swing GUI. Owns the {@link ServerConnection},
@@ -61,6 +62,12 @@ public final class ClientController implements AutoCloseable {
     private final ClientState clientState;
     private final TransferManager transferManager = new TransferManager();
     private final ExecutorService executor;
+    /**
+     * Runs {@code abortDownload} off the main controller executor: the download itself
+     * blocks that thread in {@code pollChunk}, so a queued abort could never run until
+     * the transfer it is meant to cancel had already finished.
+     */
+    private final ExecutorService abortExecutor;
     private volatile UiListener uiListener = new UiListener() {
     };
     private volatile UUID lastDownloadTransferId;
@@ -75,6 +82,11 @@ public final class ClientController implements AutoCloseable {
         this.clientState = new ClientState();
         this.executor = Executors.newSingleThreadExecutor(r -> {
             Thread t = new Thread(r, "client-gui-controller");
+            t.setDaemon(true);
+            return t;
+        });
+        this.abortExecutor = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "client-gui-abort");
             t.setDaemon(true);
             return t;
         });
@@ -538,7 +550,7 @@ public final class ClientController implements AutoCloseable {
     }
 
     public CompletableFuture<Envelope> abortDownload(java.util.UUID transferId) {
-        return supply(() -> transferManager.abortDownload(connection, transferId));
+        return supplyOn(abortExecutor, () -> transferManager.abortDownload(connection, transferId));
     }
 
     public CompletableFuture<Envelope> renameEntry(String rawPath, String newName) {
@@ -636,6 +648,7 @@ public final class ClientController implements AutoCloseable {
     @Override
     public void close() {
         executor.shutdownNow();
+        abortExecutor.shutdownNow();
         connection.close();
     }
 
@@ -644,27 +657,39 @@ public final class ClientController implements AutoCloseable {
     }
 
     private <T> CompletableFuture<T> supply(ThrowingSupplier<T> body) {
+        return supplyOn(executor, body);
+    }
+
+    private <T> CompletableFuture<T> supplyOn(ExecutorService pool, ThrowingSupplier<T> body) {
         CompletableFuture<T> future = new CompletableFuture<>();
-        executor.execute(() -> {
-            try {
-                future.complete(body.get());
-            } catch (Throwable t) {
-                future.completeExceptionally(t);
-            }
-        });
+        try {
+            pool.execute(() -> {
+                try {
+                    future.complete(body.get());
+                } catch (Throwable t) {
+                    future.completeExceptionally(t);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            future.completeExceptionally(e);
+        }
         return future;
     }
 
     private CompletableFuture<Void> run(ThrowingRunnable body) {
         CompletableFuture<Void> future = new CompletableFuture<>();
-        executor.execute(() -> {
-            try {
-                body.run();
-                future.complete(null);
-            } catch (Throwable t) {
-                future.completeExceptionally(t);
-            }
-        });
+        try {
+            executor.execute(() -> {
+                try {
+                    body.run();
+                    future.complete(null);
+                } catch (Throwable t) {
+                    future.completeExceptionally(t);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            future.completeExceptionally(e);
+        }
         return future;
     }
 
@@ -773,11 +798,13 @@ public final class ClientController implements AutoCloseable {
                     if (Objects.equals(clientState.activeGroupId(), gid)) {
                         clientState.clearWorkspace();
                     }
+                    uiListener.onCachesChanged();
                 }
             }
             case "GROUP_DELETED" -> {
                 long gid = payload.path("groupId").asLong();
                 clientState.applyGroupDelete(gid);
+                uiListener.onCachesChanged();
                 if (!fromSync) {
                     scheduleGroupCacheRefresh();
                 }

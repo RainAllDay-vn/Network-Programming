@@ -46,6 +46,8 @@ final class StubFileServer implements AutoCloseable {
     private final ServerSocket serverSocket;
     private final Map<String, Handler> handlers = new ConcurrentHashMap<>();
     private final Map<String, BlockingQueue<Recorded>> receivedByCmd = new ConcurrentHashMap<>();
+    private final Map<String, java.util.concurrent.atomic.AtomicLong> receivedCounts =
+            new ConcurrentHashMap<>();
     private final ConcurrentLinkedQueue<Long> syncAfterIds = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<LtvFrame> binaryChunks = new ConcurrentLinkedQueue<>();
     private volatile long eventSeed = 0L;
@@ -88,6 +90,12 @@ final class StubFileServer implements AutoCloseable {
         return recorded;
     }
 
+    /** Total number of requests received for {@code cmd}, independent of queue draining. */
+    long receivedCount(String cmd) {
+        java.util.concurrent.atomic.AtomicLong count = receivedCounts.get(cmd);
+        return count == null ? 0L : count.get();
+    }
+
     void start() {
         acceptThread = new Thread(this::acceptLoop, "stub-file-server-accept");
         acceptThread.setDaemon(true);
@@ -126,6 +134,9 @@ final class StubFileServer implements AutoCloseable {
                     continue;
                 }
                 Envelope req = JsonCodec.fromFrame(frame);
+                receivedCounts
+                        .computeIfAbsent(req.cmd(), k -> new java.util.concurrent.atomic.AtomicLong())
+                        .incrementAndGet();
                 receivedByCmd
                         .computeIfAbsent(req.cmd(), k -> new LinkedBlockingQueue<>())
                         .add(new Recorded(req.cmd(), req.payload()));

@@ -85,6 +85,8 @@ public final class ClientGui extends JFrame {
     private final JTable groupsTable = new JTable(groupsModel);
     private final javax.swing.JComboBox<String> groupFilterBox =
             new javax.swing.JComboBox<>(new String[]{"ALL", "MY_GROUPS"});
+    /** Status filter for My Requests / My Invites, mirroring TUI '[status]' args. */
+    private javax.swing.JComboBox<String> requestStatusBox;
 
     // files
     private final DefaultTableModel dirModel = nonEditableModel(
@@ -94,6 +96,12 @@ public final class ClientGui extends JFrame {
     private final JProgressBar uploadProgress = new JProgressBar(0, 100);
     private final JProgressBar downloadProgress = new JProgressBar(0, 100);
     private final JLabel transferLabel = new JLabel("No active transfers");
+    // Backpressure: chunk streams fire one progress callback per chunk; only
+    // percent changes are worth an EDT repaint.
+    private final java.util.concurrent.atomic.AtomicInteger lastUploadPercent =
+            new java.util.concurrent.atomic.AtomicInteger(-1);
+    private final java.util.concurrent.atomic.AtomicInteger lastDownloadPercent =
+            new java.util.concurrent.atomic.AtomicInteger(-1);
 
     // status bar
     private final JLabel statusLabel = new JLabel(" ");
@@ -118,6 +126,18 @@ public final class ClientGui extends JFrame {
         this.controller = controller;
         hostField.setText(defaultHost);
         portSpinner.setValue(defaultPort);
+
+        // Stable component names for UI automation and assistive tooling.
+        hostField.setName("hostField");
+        portSpinner.setName("portSpinner");
+        usernameField.setName("usernameField");
+        passwordField.setName("passwordField");
+        fullNameField.setName("fullNameField");
+        pathField.setName("pathField");
+        dirTable.setName("dirTable");
+        groupsTable.setName("groupsTable");
+        uploadProgress.setName("uploadProgress");
+        downloadProgress.setName("downloadProgress");
 
         setDefaultCloseOperation(DISPOSE_ON_CLOSE);
         setLayout(new BorderLayout());
@@ -246,7 +266,7 @@ public final class ClientGui extends JFrame {
         east.add(button(action("Update…", () -> onUpdateGroup())));
         east.add(button(action("Delete", () -> onDeleteGroup())));
         east.add(button(action("Join Request…", () -> onJoinRequest())));
-        east.add(button(action("My Requests", () -> onMyJoinRequests(null))));
+        east.add(button(action("My Requests", () -> onMyJoinRequests(selectedRequestStatus()))));
         east.add(button(action("Cancel Request…", () -> onCancelJoinRequest())));
         east.add(button(action("Pending Requests…", () -> onPendingRequests())));
         east.add(button(action("Review Request…", () -> onReviewJoinRequest())));
@@ -255,7 +275,7 @@ public final class ClientGui extends JFrame {
         east.add(button(action("Kick Member…", () -> onKickMember())));
         east.add(button(action("Transfer Admin…", () -> onTransferAdmin())));
         east.add(button(action("Invite User…", () -> onInviteUser())));
-        east.add(button(action("My Invites", () -> onMyInvites(null))));
+        east.add(button(action("My Invites", () -> onMyInvites(selectedRequestStatus()))));
         east.add(button(action("Respond Invite…", () -> onRespondInvite())));
         east.add(button(action("Cancel Invite…", () -> onCancelInvite())));
         east.add(button(action("Group Invites…", () -> onGroupInvites())));
@@ -263,6 +283,11 @@ public final class ClientGui extends JFrame {
         JPanel south = new JPanel(new FlowLayout(FlowLayout.LEFT));
         south.add(new JLabel("Filter:"));
         south.add(groupFilterBox);
+        south.add(new JLabel("My status:"));
+        requestStatusBox = new javax.swing.JComboBox<>(
+                new String[]{"(all)", "PENDING", "ACCEPTED", "REJECTED", "CANCELLED"});
+        requestStatusBox.setName("requestStatusBox");
+        south.add(requestStatusBox);
         south.add(button(refreshGroupsAction));
         south.add(button(useGroupAction));
 
@@ -280,11 +305,24 @@ public final class ClientGui extends JFrame {
         tableScroll.setPreferredSize(new Dimension(700, 320));
 
         refreshDirAction = action("Refresh (ls)", () -> refreshDirectory(null));
-        parentDirAction = action("Parent (..)", () -> refreshDirectory(".."));
+        parentDirAction = action("Parent (..)", () -> navigateDirectory(".."));
         gotoDirAction = action("Go (cd)", () -> {
             String target = pathField.getText().trim();
             if (!target.isEmpty()) {
-                refreshDirectory(target);
+                navigateDirectory(target);
+            }
+        });
+
+        dirTable.addMouseListener(new java.awt.event.MouseAdapter() {
+            @Override
+            public void mouseClicked(java.awt.event.MouseEvent e) {
+                if (e.getClickCount() != 2) {
+                    return;
+                }
+                ClientState.CachedDirEntry entry = selectedDirEntry();
+                if (entry != null && entry.isDir()) {
+                    navigateDirectory(entry.name());
+                }
             }
         });
 
@@ -354,7 +392,7 @@ public final class ClientGui extends JFrame {
         scroll.setPreferredSize(new Dimension(760, 340));
 
         JPanel south = new JPanel(new FlowLayout(FlowLayout.LEFT));
-        south.add(button(action("Sync Now", () -> onSyncNow())));
+        south.add(button(action("Sync Now", () -> onSyncDialog())));
         south.add(button(action("Clear", () -> notificationModel.clear())));
         south.add(lastEventIdLabel);
 
@@ -403,6 +441,7 @@ public final class ClientGui extends JFrame {
         char[] password = passwordField.getPassword();
         setWait(downloadProgress, "Logging in…");
         controller.login(username, password)
+                .whenCompleteAsync((info, error) -> resetTransferBar(downloadProgress), EDT)
                 .thenAcceptAsync(info -> {
                     notificationModel.add(0, "[CLIENT] Logged in as " + info.username()
                             + " (id=" + info.userId() + "), synced " + info.syncedEvents()
@@ -797,6 +836,17 @@ public final class ClientGui extends JFrame {
                 .exceptionally(fail("Directory listing failed"));
     }
 
+    /**
+     * Changes the working directory (TUI {@code cd} semantics): the controller's
+     * {@code currentDirPath} moves to the entered folder so relative uploads,
+     * downloads and selections afterwards address that folder.
+     */
+    private void navigateDirectory(String rawTarget) {
+        controller.changeDirectory(rawTarget)
+                .thenAcceptAsync(this::updateDirTable, EDT)
+                .exceptionally(fail("Directory change failed"));
+    }
+
     private void updateDirTable(ClientController.DirListing listing) {
         dirModel.setRowCount(0);
         pathField.setText(listing.path());
@@ -1017,8 +1067,14 @@ public final class ClientGui extends JFrame {
             return;
         }
         setWait(uploadProgress, "Uploading " + local.getFileName() + "…");
-        controller.uploadFile(local, remote.trim(), overwriteBox.isSelected(), (sent, total) ->
-                        runOnEdt(() -> setProgress(uploadProgress, sent, total, "Uploading " + local.getFileName())))
+        lastUploadPercent.set(-1);
+        controller.uploadFile(local, remote.trim(), overwriteBox.isSelected(), (sent, total) -> {
+            if (!progressPercentChanged(lastUploadPercent, sent, total)) {
+                return;
+            }
+            runOnEdt(() -> setProgress(uploadProgress, sent, total,
+                    "Uploading " + local.getFileName()));
+        })
                 .thenAcceptAsync(res -> {
                     if (res.ok()) {
                         notificationModel.add(0, String.format(
@@ -1033,8 +1089,7 @@ public final class ClientGui extends JFrame {
                                 res.elapsedMs(), res.errorCode(), res.errorMessage()));
                         trimNotifications();
                     }
-                    uploadProgress.setValue(0);
-                    uploadProgress.setString("");
+                    resetTransferBar(uploadProgress);
                 }, EDT)
                 .exceptionally(fail("Upload failed"));
     }
@@ -1055,15 +1110,24 @@ public final class ClientGui extends JFrame {
         }
         JFileChooser chooser = new JFileChooser();
         chooser.setDialogTitle("Save download as…");
-        chooser.setSelectedFile(new java.io.File(
-                Path.of(controller.resolvePath(remote.trim(), false)).getFileName().toString()));
+        String suggestedName = downloadFileNameSuggestion(
+                controller.resolvePath(remote.trim(), false));
+        if (suggestedName != null) {
+            chooser.setSelectedFile(new java.io.File(suggestedName));
+        }
         if (chooser.showSaveDialog(this) != JFileChooser.APPROVE_OPTION) {
             return;
         }
         Path dest = chooser.getSelectedFile().toPath();
         setWait(downloadProgress, "Downloading " + remote.trim() + "…");
-        controller.downloadFile(remote.trim(), dest, (received, total) ->
-                        runOnEdt(() -> setProgress(downloadProgress, received, total, "Downloading " + remote.trim())))
+        lastDownloadPercent.set(-1);
+        controller.downloadFile(remote.trim(), dest, (received, total) -> {
+            if (!progressPercentChanged(lastDownloadPercent, received, total)) {
+                return;
+            }
+            runOnEdt(() -> setProgress(downloadProgress, received, total,
+                    "Downloading " + remote.trim()));
+        })
                 .thenAcceptAsync(res -> {
                     if (res.ok()) {
                         notificationModel.add(0, String.format(
@@ -1077,8 +1141,7 @@ public final class ClientGui extends JFrame {
                                 res.elapsedMs(), res.errorCode(), res.errorMessage()));
                         trimNotifications();
                     }
-                    downloadProgress.setValue(0);
-                    downloadProgress.setString("");
+                    resetTransferBar(downloadProgress);
                 }, EDT)
                 .exceptionally(fail("Download failed"));
     }
@@ -1104,8 +1167,46 @@ public final class ClientGui extends JFrame {
                 .exceptionally(fail("Download abort failed"));
     }
 
-    private void onSyncNow() {
-        controller.syncNow()
+    private void onSyncDialog() {
+        long lastEventId = controller.clientState().lastEventId();
+        JTextField afterField = new JTextField(Long.toString(lastEventId), 8);
+        JTextField limitField = new JTextField("100", 6);
+        Object[] form = {
+                "After event ID (>= 0):", afterField,
+                "Limit (1-500):", limitField};
+        if (!confirmForm(form, "Sync Events")) {
+            return;
+        }
+        long afterId;
+        int limit;
+        try {
+            afterId = Long.parseLong(afterField.getText().trim());
+        } catch (NumberFormatException e) {
+            warn("Invalid afterEventId: " + afterField.getText().trim());
+            return;
+        }
+        if (afterId < 0) {
+            warn("afterEventId must be >= 0.");
+            return;
+        }
+        try {
+            limit = Integer.parseInt(limitField.getText().trim());
+        } catch (NumberFormatException e) {
+            warn("Invalid limit: " + limitField.getText().trim());
+            return;
+        }
+        if (limit < 1 || limit > 500) {
+            warn("limit must be between 1 and 500.");
+            return;
+        }
+        runSync(afterId, limit);
+    }
+
+    /**
+     * Runs EVENT_SYNC with explicit TUI {@code sync [afterId] [limit]} parameters.
+     */
+    void runSync(long afterId, int limit) {
+        controller.syncFrom(afterId, limit)
                 .thenAcceptAsync(applied -> {
                     notificationModel.add(0, "[CLIENT] EVENT_SYNC complete (synced=" + applied
                             + ", lastEventId=" + controller.clientState().lastEventId() + ")");
@@ -1231,6 +1332,8 @@ public final class ClientGui extends JFrame {
         ClientState state = controller.clientState();
         Long gid = state.activeGroupId();
         if (gid == null) {
+            dirModel.setRowCount(0);
+            pathField.setText("/");
             return;
         }
         List<ClientState.CachedDirEntry> cached = state.cachedDirectory(gid, state.currentDirPath());
@@ -1300,6 +1403,23 @@ public final class ClientGui extends JFrame {
         bar.setString(text);
     }
 
+    private void resetTransferBar(JProgressBar bar) {
+        bar.setIndeterminate(false);
+        bar.setValue(0);
+        bar.setString("");
+    }
+
+    /**
+     * Coalesces progress callbacks so the EDT is repainted only when the shown
+     * percentage actually changes; the completion handler resets the bar
+     * unconditionally regardless of this gate.
+     */
+    boolean progressPercentChanged(java.util.concurrent.atomic.AtomicInteger lastPostedPercent,
+                                   long transferred, long total) {
+        int percent = total <= 0 ? 100 : (int) Math.min(100L, transferred * 100L / total);
+        return lastPostedPercent.getAndSet(percent) != percent;
+    }
+
     private void setProgress(JProgressBar bar, long transferred, long total, String label) {
         bar.setIndeterminate(false);
         int pct = total <= 0 ? 100 : (int) Math.min(100L, transferred * 100L / total);
@@ -1328,6 +1448,30 @@ public final class ClientGui extends JFrame {
         return (base.endsWith("/") ? base : base + "/") + name;
     }
 
+    private ClientState.CachedDirEntry selectedDirEntry() {
+        int row = dirTable.getSelectedRow();
+        if (row < 0) {
+            return null;
+        }
+        int modelRow = dirTable.convertRowIndexToModel(row);
+        String name = String.valueOf(dirModel.getValueAt(modelRow, 4));
+        boolean isDir = "[DIR]".equals(dirModel.getValueAt(modelRow, 0));
+        return new ClientState.CachedDirEntry(name, isDir, 0L, 0L, "");
+    }
+
+    /**
+     * Suggests a local save-file name from a resolved remote path, or {@code null}
+     * when the target has no filename component (root, trailing slash, blank) —
+     * callers must skip the chooser prefill instead of crashing.
+     */
+    static String downloadFileNameSuggestion(String resolvedRemotePath) {
+        if (resolvedRemotePath == null || resolvedRemotePath.isBlank()) {
+            return null;
+        }
+        Path fileName = Path.of(resolvedRemotePath).getFileName();
+        return fileName == null ? null : fileName.toString();
+    }
+
     private static Long parsePositiveId(String raw) {
         if (raw == null || raw.isBlank()) {
             return null;
@@ -1349,6 +1493,20 @@ public final class ClientGui extends JFrame {
 
     private static String blankToNull(String value) {
         return value == null || value.isBlank() ? null : value.trim();
+    }
+
+    /**
+     * {@code null} for "(all)" or blank, so the request omits the status filter
+     * exactly like the TUI when no argument is given; otherwise the raw status
+     * (the controller upper-cases it before sending).
+     */
+    private String selectedRequestStatus() {
+        Object selected = requestStatusBox != null ? requestStatusBox.getSelectedItem() : null;
+        if (selected == null) {
+            return null;
+        }
+        String value = selected.toString().trim();
+        return (value.isEmpty() || "(all)".equalsIgnoreCase(value)) ? null : value;
     }
 
     private static String formatTimestamp(long epochMillis) {
