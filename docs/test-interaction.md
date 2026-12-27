@@ -70,7 +70,7 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
 2. **`A: register alice alicepass Alice Nguyen`**
    - **A (`T1`):**
      ```text
-     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=134 type=0x00 json={"kind":"REQUEST","reqId":"r2","cmd":"AUTH_REGISTER","payload":{"username":"alice","password":"alicepass","fullName":"Alice Nguyen"}}
+     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=134 type=0x00 json={"kind":"REQUEST","reqId":"r2","cmd":"AUTH_REGISTER","payload":{"username":"alice","password":"[REDACTED]","fullName":"Alice Nguyen"}}
      [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=101 type=0x00 json={"kind":"RESPONSE","reqId":"r2","payload":{"userId":1,"username":"alice","fullName":"Alice Nguyen"}}
      [CLIENT] AUTH_REGISTER OK (<t> ms) payload={"userId":1,"username":"alice","fullName":"Alice Nguyen"}
      [CLIENT] Account created. Use 'login' to sign in.
@@ -78,7 +78,7 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
      ```
    - **Server (`A0`):**
      ```text
-     [HH:mm:ss.SSS] [RX <-] [conn#1 /<MACHINE_B_IP>:<port>] len=134 type=0x00 json={"kind":"REQUEST","reqId":"r2","cmd":"AUTH_REGISTER","payload":{"username":"alice","password":"alicepass","fullName":"Alice Nguyen"}}
+     [HH:mm:ss.SSS] [RX <-] [conn#1 /<MACHINE_B_IP>:<port>] len=134 type=0x00 json={"kind":"REQUEST","reqId":"r2","cmd":"AUTH_REGISTER","payload":{"username":"alice","password":"[REDACTED]","fullName":"Alice Nguyen"}}
      [HH:mm:ss.SSS] [TX ->] [conn#1 /<MACHINE_B_IP>:<port>] len=101 type=0x00 json={"kind":"RESPONSE","reqId":"r2","payload":{"userId":1,"username":"alice","fullName":"Alice Nguyen"}}
      ```
    - **`db/audit.csv`:** `<ts>,0,alice,AUTH_REGISTER,alice,0,OK,,`
@@ -86,7 +86,7 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
 3. **`B: register bob bobpass Bob Tran`**
    - **B (`T2`):**
      ```text
-     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=126 type=0x00 json={"kind":"REQUEST","reqId":"r2","cmd":"AUTH_REGISTER","payload":{"username":"bob","password":"bobpass","fullName":"Bob Tran"}}
+     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=126 type=0x00 json={"kind":"REQUEST","reqId":"r2","cmd":"AUTH_REGISTER","payload":{"username":"bob","password":"[REDACTED]","fullName":"Bob Tran"}}
      [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=95 type=0x00 json={"kind":"RESPONSE","reqId":"r2","payload":{"userId":2,"username":"bob","fullName":"Bob Tran"}}
      [CLIENT] AUTH_REGISTER OK (<t> ms) payload={"userId":2,"username":"bob","fullName":"Bob Tran"}
      [CLIENT] Account created. Use 'login' to sign in.
@@ -94,7 +94,7 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
      ```
    - **Server (`A0`):**
      ```text
-     [HH:mm:ss.SSS] [RX <-] [conn#2 /<MACHINE_B_IP>:<port>] len=126 type=0x00 json={"kind":"REQUEST","reqId":"r2","cmd":"AUTH_REGISTER","payload":{"username":"bob","password":"bobpass","fullName":"Bob Tran"}}
+     [HH:mm:ss.SSS] [RX <-] [conn#2 /<MACHINE_B_IP>:<port>] len=126 type=0x00 json={"kind":"REQUEST","reqId":"r2","cmd":"AUTH_REGISTER","payload":{"username":"bob","password":"[REDACTED]","fullName":"Bob Tran"}}
      [HH:mm:ss.SSS] [TX ->] [conn#2 /<MACHINE_B_IP>:<port>] len=95 type=0x00 json={"kind":"RESPONSE","reqId":"r2","payload":{"userId":2,"username":"bob","fullName":"Bob Tran"}}
      ```
    - **`db/audit.csv`:** `<ts>,0,bob,AUTH_REGISTER,bob,0,OK,,`
@@ -102,14 +102,14 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
 4. **`A: register alice otherpass Alice Again`**
    - **A (`T1`):** *(no "Account created" line)*
      ```text
-     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=133 type=0x00 json={"kind":"REQUEST","reqId":"r3","cmd":"AUTH_REGISTER","payload":{"username":"alice","password":"otherpass","fullName":"Alice Again"}}
+     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=133 type=0x00 json={"kind":"REQUEST","reqId":"r3","cmd":"AUTH_REGISTER","payload":{"username":"alice","password":"[REDACTED]","fullName":"Alice Again"}}
      [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=109 type=0x00 json={"kind":"RESPONSE","reqId":"r3","error":{"code":"USERNAME_TAKEN","message":"Username already taken: alice"}}
      [CLIENT] AUTH_REGISTER ERROR (<t> ms) code=USERNAME_TAKEN message=Username already taken: alice
      [State: NEGOTIATED <SERVER_IP>:9090 | guest]
      ```
    - **Server (`A0`):**
      ```text
-     [HH:mm:ss.SSS] [RX <-] [conn#1 /<MACHINE_B_IP>:<port>] len=133 type=0x00 json={"kind":"REQUEST","reqId":"r3","cmd":"AUTH_REGISTER","payload":{"username":"alice","password":"otherpass","fullName":"Alice Again"}}
+     [HH:mm:ss.SSS] [RX <-] [conn#1 /<MACHINE_B_IP>:<port>] len=133 type=0x00 json={"kind":"REQUEST","reqId":"r3","cmd":"AUTH_REGISTER","payload":{"username":"alice","password":"[REDACTED]","fullName":"Alice Again"}}
      [HH:mm:ss.SSS] [TX ->] [conn#1 /<MACHINE_B_IP>:<port>] len=109 type=0x00 json={"kind":"RESPONSE","reqId":"r3","error":{"code":"USERNAME_TAKEN","message":"Username already taken: alice"}}
      ```
    - **`db/audit.csv`:** `<ts>,0,alice,AUTH_REGISTER,alice,0,ERROR,USERNAME_TAKEN,Username already taken: alice`
@@ -130,14 +130,14 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
 1. **`A: login alice wrongpass`**
    - **A (`T1`):** *(state stays `| guest`)*
      ```text
-     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=105 type=0x00 json={"kind":"REQUEST","reqId":"r4","cmd":"AUTH_LOGIN","payload":{"username":"alice","password":"wrongpass"}}
+     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=105 type=0x00 json={"kind":"REQUEST","reqId":"r4","cmd":"AUTH_LOGIN","payload":{"username":"alice","password":"[REDACTED]"}}
      [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=114 type=0x00 json={"kind":"RESPONSE","reqId":"r4","error":{"code":"INVALID_CREDENTIALS","message":"Invalid username or password."}}
      [CLIENT] AUTH_LOGIN ERROR (<t> ms) code=INVALID_CREDENTIALS message=Invalid username or password.
      [State: NEGOTIATED <SERVER_IP>:9090 | guest]
      ```
    - **Server (`A0`):**
      ```text
-     [HH:mm:ss.SSS] [RX <-] [conn#1 /<MACHINE_B_IP>:<port>] len=105 type=0x00 json={"kind":"REQUEST","reqId":"r4","cmd":"AUTH_LOGIN","payload":{"username":"alice","password":"wrongpass"}}
+     [HH:mm:ss.SSS] [RX <-] [conn#1 /<MACHINE_B_IP>:<port>] len=105 type=0x00 json={"kind":"REQUEST","reqId":"r4","cmd":"AUTH_LOGIN","payload":{"username":"alice","password":"[REDACTED]"}}
      [HH:mm:ss.SSS] [TX ->] [conn#1 /<MACHINE_B_IP>:<port>] len=114 type=0x00 json={"kind":"RESPONSE","reqId":"r4","error":{"code":"INVALID_CREDENTIALS","message":"Invalid username or password."}}
      ```
    - **`db/audit.csv`:** `<ts>,0,alice,AUTH_LOGIN,alice,0,ERROR,INVALID_CREDENTIALS,Invalid username or password.`
@@ -145,7 +145,7 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
 2. **`A: login alice alicepass`**
    - **A (`T1`):** *(silent `EVENT_SYNC` runs automatically on login; no `[NOTIFICATION]` lines printed)*
      ```text
-     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=105 type=0x00 json={"kind":"REQUEST","reqId":"r5","cmd":"AUTH_LOGIN","payload":{"username":"alice","password":"alicepass"}}
+     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=105 type=0x00 json={"kind":"REQUEST","reqId":"r5","cmd":"AUTH_LOGIN","payload":{"username":"alice","password":"[REDACTED]"}}
      [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=101 type=0x00 json={"kind":"RESPONSE","reqId":"r5","payload":{"userId":1,"username":"alice","fullName":"Alice Nguyen"}}
      [CLIENT] AUTH_LOGIN OK (<t> ms) payload={"userId":1,"username":"alice","fullName":"Alice Nguyen"}
      [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=92 type=0x00 json={"kind":"REQUEST","reqId":"r6","cmd":"EVENT_SYNC","payload":{"afterEventId":0,"limit":100}}
@@ -154,7 +154,7 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
      ```
    - **Server (`A0`):** *(tag gains `user=alice` starting on `AUTH_LOGIN` response)*
      ```text
-     [HH:mm:ss.SSS] [RX <-] [conn#1 /<MACHINE_B_IP>:<port>] len=105 type=0x00 json={"kind":"REQUEST","reqId":"r5","cmd":"AUTH_LOGIN","payload":{"username":"alice","password":"alicepass"}}
+     [HH:mm:ss.SSS] [RX <-] [conn#1 /<MACHINE_B_IP>:<port>] len=105 type=0x00 json={"kind":"REQUEST","reqId":"r5","cmd":"AUTH_LOGIN","payload":{"username":"alice","password":"[REDACTED]"}}
      [HH:mm:ss.SSS] [TX ->] [conn#1 /<MACHINE_B_IP>:<port> user=alice] len=101 type=0x00 json={"kind":"RESPONSE","reqId":"r5","payload":{"userId":1,"username":"alice","fullName":"Alice Nguyen"}}
      [HH:mm:ss.SSS] [RX <-] [conn#1 /<MACHINE_B_IP>:<port> user=alice] len=92 type=0x00 json={"kind":"REQUEST","reqId":"r6","cmd":"EVENT_SYNC","payload":{"afterEventId":0,"limit":100}}
      [HH:mm:ss.SSS] [TX ->] [conn#1 /<MACHINE_B_IP>:<port> user=alice] len=91 type=0x00 json={"kind":"RESPONSE","reqId":"r6","payload":{"events":[],"latestEventId":0,"hasMore":false}}
@@ -168,7 +168,7 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
 3. **`B: login bob bobpass`**
    - **B (`T2`):**
      ```text
-     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=101 type=0x00 json={"kind":"REQUEST","reqId":"r3","cmd":"AUTH_LOGIN","payload":{"username":"bob","password":"bobpass"}}
+     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=101 type=0x00 json={"kind":"REQUEST","reqId":"r3","cmd":"AUTH_LOGIN","payload":{"username":"bob","password":"[REDACTED]"}}
      [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=95 type=0x00 json={"kind":"RESPONSE","reqId":"r3","payload":{"userId":2,"username":"bob","fullName":"Bob Tran"}}
      [CLIENT] AUTH_LOGIN OK (<t> ms) payload={"userId":2,"username":"bob","fullName":"Bob Tran"}
      [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=92 type=0x00 json={"kind":"REQUEST","reqId":"r4","cmd":"EVENT_SYNC","payload":{"afterEventId":0,"limit":100}}
@@ -177,7 +177,7 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
      ```
    - **Server (`A0`):**
      ```text
-     [HH:mm:ss.SSS] [RX <-] [conn#2 /<MACHINE_B_IP>:<port>] len=101 type=0x00 json={"kind":"REQUEST","reqId":"r3","cmd":"AUTH_LOGIN","payload":{"username":"bob","password":"bobpass"}}
+     [HH:mm:ss.SSS] [RX <-] [conn#2 /<MACHINE_B_IP>:<port>] len=101 type=0x00 json={"kind":"REQUEST","reqId":"r3","cmd":"AUTH_LOGIN","payload":{"username":"bob","password":"[REDACTED]"}}
      [HH:mm:ss.SSS] [TX ->] [conn#2 /<MACHINE_B_IP>:<port> user=bob] len=95 type=0x00 json={"kind":"RESPONSE","reqId":"r3","payload":{"userId":2,"username":"bob","fullName":"Bob Tran"}}
      [HH:mm:ss.SSS] [RX <-] [conn#2 /<MACHINE_B_IP>:<port> user=bob] len=92 type=0x00 json={"kind":"REQUEST","reqId":"r4","cmd":"EVENT_SYNC","payload":{"afterEventId":0,"limit":100}}
      [HH:mm:ss.SSS] [TX ->] [conn#2 /<MACHINE_B_IP>:<port> user=bob] len=91 type=0x00 json={"kind":"RESPONSE","reqId":"r4","payload":{"events":[],"latestEventId":0,"hasMore":false}}
@@ -206,14 +206,14 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
 1. **`B: passwd bobpass bobpass2`**
    - **B (`T2`):**
      ```text
-     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=122 type=0x00 json={"kind":"REQUEST","reqId":"r5","cmd":"AUTH_CHANGE_PASSWORD","payload":{"oldPassword":"bobpass","newPassword":"bobpass2"}}
+     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=122 type=0x00 json={"kind":"REQUEST","reqId":"r5","cmd":"AUTH_CHANGE_PASSWORD","payload":{"oldPassword":"[REDACTED]","newPassword":"[REDACTED]"}}
      [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=60 type=0x00 json={"kind":"RESPONSE","reqId":"r5","payload":{"changed":true}}
      [CLIENT] AUTH_CHANGE_PASSWORD OK (<t> ms) payload={"changed":true}
      [State: AUTHENTICATED <SERVER_IP>:9090 | user=bob (id=2)]
      ```
    - **Server (`A0`):**
      ```text
-     [HH:mm:ss.SSS] [RX <-] [conn#2 /<MACHINE_B_IP>:<port> user=bob] len=122 type=0x00 json={"kind":"REQUEST","reqId":"r5","cmd":"AUTH_CHANGE_PASSWORD","payload":{"oldPassword":"bobpass","newPassword":"bobpass2"}}
+     [HH:mm:ss.SSS] [RX <-] [conn#2 /<MACHINE_B_IP>:<port> user=bob] len=122 type=0x00 json={"kind":"REQUEST","reqId":"r5","cmd":"AUTH_CHANGE_PASSWORD","payload":{"oldPassword":"[REDACTED]","newPassword":"[REDACTED]"}}
      [HH:mm:ss.SSS] [TX ->] [conn#2 /<MACHINE_B_IP>:<port> user=bob] len=60 type=0x00 json={"kind":"RESPONSE","reqId":"r5","payload":{"changed":true}}
      ```
    - **`db/audit.csv`:** `<ts>,2,bob,AUTH_CHANGE_PASSWORD,,0,OK,,`
@@ -236,14 +236,14 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
 3. **`B: login bob bobpass`**
    - **B (`T2`):** *(state stays `| guest`)*
      ```text
-     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=101 type=0x00 json={"kind":"REQUEST","reqId":"r7","cmd":"AUTH_LOGIN","payload":{"username":"bob","password":"bobpass"}}
+     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=101 type=0x00 json={"kind":"REQUEST","reqId":"r7","cmd":"AUTH_LOGIN","payload":{"username":"bob","password":"[REDACTED]"}}
      [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=114 type=0x00 json={"kind":"RESPONSE","reqId":"r7","error":{"code":"INVALID_CREDENTIALS","message":"Invalid username or password."}}
      [CLIENT] AUTH_LOGIN ERROR (<t> ms) code=INVALID_CREDENTIALS message=Invalid username or password.
      [State: NEGOTIATED <SERVER_IP>:9090 | guest]
      ```
    - **Server (`A0`):**
      ```text
-     [HH:mm:ss.SSS] [RX <-] [conn#2 /<MACHINE_B_IP>:<port>] len=101 type=0x00 json={"kind":"REQUEST","reqId":"r7","cmd":"AUTH_LOGIN","payload":{"username":"bob","password":"bobpass"}}
+     [HH:mm:ss.SSS] [RX <-] [conn#2 /<MACHINE_B_IP>:<port>] len=101 type=0x00 json={"kind":"REQUEST","reqId":"r7","cmd":"AUTH_LOGIN","payload":{"username":"bob","password":"[REDACTED]"}}
      [HH:mm:ss.SSS] [TX ->] [conn#2 /<MACHINE_B_IP>:<port>] len=114 type=0x00 json={"kind":"RESPONSE","reqId":"r7","error":{"code":"INVALID_CREDENTIALS","message":"Invalid username or password."}}
      ```
    - **`db/audit.csv`:** `<ts>,0,bob,AUTH_LOGIN,bob,0,ERROR,INVALID_CREDENTIALS,Invalid username or password.`
@@ -251,7 +251,7 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
 4. **`B: login bob bobpass2`**
    - **B (`T2`):**
      ```text
-     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=102 type=0x00 json={"kind":"REQUEST","reqId":"r8","cmd":"AUTH_LOGIN","payload":{"username":"bob","password":"bobpass2"}}
+     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=102 type=0x00 json={"kind":"REQUEST","reqId":"r8","cmd":"AUTH_LOGIN","payload":{"username":"bob","password":"[REDACTED]"}}
      [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=95 type=0x00 json={"kind":"RESPONSE","reqId":"r8","payload":{"userId":2,"username":"bob","fullName":"Bob Tran"}}
      [CLIENT] AUTH_LOGIN OK (<t> ms) payload={"userId":2,"username":"bob","fullName":"Bob Tran"}
      [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=92 type=0x00 json={"kind":"REQUEST","reqId":"r9","cmd":"EVENT_SYNC","payload":{"afterEventId":0,"limit":100}}
@@ -260,7 +260,7 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
      ```
    - **Server (`A0`):**
      ```text
-     [HH:mm:ss.SSS] [RX <-] [conn#2 /<MACHINE_B_IP>:<port>] len=102 type=0x00 json={"kind":"REQUEST","reqId":"r8","cmd":"AUTH_LOGIN","payload":{"username":"bob","password":"bobpass2"}}
+     [HH:mm:ss.SSS] [RX <-] [conn#2 /<MACHINE_B_IP>:<port>] len=102 type=0x00 json={"kind":"REQUEST","reqId":"r8","cmd":"AUTH_LOGIN","payload":{"username":"bob","password":"[REDACTED]"}}
      [HH:mm:ss.SSS] [TX ->] [conn#2 /<MACHINE_B_IP>:<port> user=bob] len=95 type=0x00 json={"kind":"RESPONSE","reqId":"r8","payload":{"userId":2,"username":"bob","fullName":"Bob Tran"}}
      [HH:mm:ss.SSS] [RX <-] [conn#2 /<MACHINE_B_IP>:<port> user=bob] len=92 type=0x00 json={"kind":"REQUEST","reqId":"r9","cmd":"EVENT_SYNC","payload":{"afterEventId":0,"limit":100}}
      [HH:mm:ss.SSS] [TX ->] [conn#2 /<MACHINE_B_IP>:<port> user=bob] len=91 type=0x00 json={"kind":"RESPONSE","reqId":"r9","payload":{"events":[],"latestEventId":0,"hasMore":false}}
@@ -274,14 +274,14 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
 5. **`B: passwd bobpass2 bobpass`**
    - **B (`T2`):** *(remains logged in with `bobpass` restored)*
      ```text
-     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=123 type=0x00 json={"kind":"REQUEST","reqId":"r10","cmd":"AUTH_CHANGE_PASSWORD","payload":{"oldPassword":"bobpass2","newPassword":"bobpass"}}
+     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=123 type=0x00 json={"kind":"REQUEST","reqId":"r10","cmd":"AUTH_CHANGE_PASSWORD","payload":{"oldPassword":"[REDACTED]","newPassword":"[REDACTED]"}}
      [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=61 type=0x00 json={"kind":"RESPONSE","reqId":"r10","payload":{"changed":true}}
      [CLIENT] AUTH_CHANGE_PASSWORD OK (<t> ms) payload={"changed":true}
      [State: AUTHENTICATED <SERVER_IP>:9090 | user=bob (id=2)]
      ```
    - **Server (`A0`):**
      ```text
-     [HH:mm:ss.SSS] [RX <-] [conn#2 /<MACHINE_B_IP>:<port> user=bob] len=123 type=0x00 json={"kind":"REQUEST","reqId":"r10","cmd":"AUTH_CHANGE_PASSWORD","payload":{"oldPassword":"bobpass2","newPassword":"bobpass"}}
+     [HH:mm:ss.SSS] [RX <-] [conn#2 /<MACHINE_B_IP>:<port> user=bob] len=123 type=0x00 json={"kind":"REQUEST","reqId":"r10","cmd":"AUTH_CHANGE_PASSWORD","payload":{"oldPassword":"[REDACTED]","newPassword":"[REDACTED]"}}
      [HH:mm:ss.SSS] [TX ->] [conn#2 /<MACHINE_B_IP>:<port> user=bob] len=61 type=0x00 json={"kind":"RESPONSE","reqId":"r10","payload":{"changed":true}}
      ```
    - **`db/audit.csv`:** `<ts>,2,bob,AUTH_CHANGE_PASSWORD,,0,OK,,`
@@ -333,7 +333,7 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
 3. **`A: login alice alicepass`**
    - **A (`T1`):** *(no replayed `[NOTIFICATION]` lines)*
      ```text
-     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=105 type=0x00 json={"kind":"REQUEST","reqId":"r9","cmd":"AUTH_LOGIN","payload":{"username":"alice","password":"alicepass"}}
+     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=105 type=0x00 json={"kind":"REQUEST","reqId":"r9","cmd":"AUTH_LOGIN","payload":{"username":"alice","password":"[REDACTED]"}}
      [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=101 type=0x00 json={"kind":"RESPONSE","reqId":"r9","payload":{"userId":1,"username":"alice","fullName":"Alice Nguyen"}}
      [CLIENT] AUTH_LOGIN OK (<t> ms) payload={"userId":1,"username":"alice","fullName":"Alice Nguyen"}
      [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=93 type=0x00 json={"kind":"REQUEST","reqId":"r10","cmd":"EVENT_SYNC","payload":{"afterEventId":0,"limit":100}}
@@ -342,7 +342,7 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
      ```
    - **Server (`A0`):**
      ```text
-     [HH:mm:ss.SSS] [RX <-] [conn#1 /<MACHINE_B_IP>:<port>] len=105 type=0x00 json={"kind":"REQUEST","reqId":"r9","cmd":"AUTH_LOGIN","payload":{"username":"alice","password":"alicepass"}}
+     [HH:mm:ss.SSS] [RX <-] [conn#1 /<MACHINE_B_IP>:<port>] len=105 type=0x00 json={"kind":"REQUEST","reqId":"r9","cmd":"AUTH_LOGIN","payload":{"username":"alice","password":"[REDACTED]"}}
      [HH:mm:ss.SSS] [TX ->] [conn#1 /<MACHINE_B_IP>:<port> user=alice] len=101 type=0x00 json={"kind":"RESPONSE","reqId":"r9","payload":{"userId":1,"username":"alice","fullName":"Alice Nguyen"}}
      [HH:mm:ss.SSS] [RX <-] [conn#1 /<MACHINE_B_IP>:<port> user=alice] len=93 type=0x00 json={"kind":"REQUEST","reqId":"r10","cmd":"EVENT_SYNC","payload":{"afterEventId":0,"limit":100}}
      [HH:mm:ss.SSS] [TX ->] [conn#1 /<MACHINE_B_IP>:<port> user=alice] len=92 type=0x00 json={"kind":"RESPONSE","reqId":"r10","payload":{"events":[],"latestEventId":0,"hasMore":false}}
@@ -537,14 +537,14 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
      ```text
      [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=122 type=0x00 json={"kind":"REQUEST","reqId":"r19","cmd":"FILE_UPLOAD_INIT","payload":{"groupId":1,"path":"/notes/hello.txt","fileSize":30}}
      [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=116 type=0x00 json={"kind":"RESPONSE","reqId":"r19","payload":{"transferId":"<TRANSFER_ID>","chunkSize":32768}}
-     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=55 type=0x01 uuid=<TRANSFER_ID> offset=0 chunkLen=30 headHex=68656c6c6f2066726f6d204d61636869
+     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=55 type=0x01 transferId=<TRANSFER_ID> offset=0 chunkLen=30 headHex=68656c6c6f2066726f6d204d61636869
      [UPLOAD] [##########] 100% (30/30 bytes)
      [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=200 type=0x00 json={"kind":"REQUEST","reqId":"r20","cmd":"FILE_UPLOAD_FINISH","payload":{"transferId":"<TRANSFER_ID>","sha256":"<SHA256_HELLO>"}}
      [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=234 type=0x00 json={"kind":"RESPONSE","reqId":"r20","payload":{"groupId":1,"path":"/notes/hello.txt","size":30,"sha256":"<SHA256_HELLO>","author":"alice","modifiedAt":<ts>,"overwritten":false}}
      [CLIENT] UPLOAD OK (<t> ms) path=/notes/hello.txt size=30 chunks=1 overwritten=false sha256=<SHA256_HELLO>
      [State: AUTHENTICATED <SERVER_IP>:9090 | user=alice (id=1) | group=#1 dir=/]
      ```
-   - **Server (`A0`):** `[RX <-] [conn#1 ... user=alice] len=122 FILE_UPLOAD_INIT` → `[TX ->] len=116 FILE_UPLOAD_INIT` → `[RX <-] len=55 type=0x01 uuid=<TRANSFER_ID> offset=0 chunkLen=30` → `[RX <-] len=200 FILE_UPLOAD_FINISH` → `[TX ->] len=234 FILE_UPLOAD_FINISH`
+   - **Server (`A0`):** `[RX <-] [conn#1 ... user=alice] len=122 FILE_UPLOAD_INIT` → `[TX ->] len=116 FILE_UPLOAD_INIT` → `[RX <-] len=55 type=0x01 transferId=<TRANSFER_ID> offset=0 chunkLen=30` → `[RX <-] len=200 FILE_UPLOAD_FINISH` → `[TX ->] len=234 FILE_UPLOAD_FINISH`
    - **`db/audit.csv`:**
      ```csv
      <ts>,1,alice,FILE_UPLOAD_INIT,/notes/hello.txt,1,OK,,
@@ -556,14 +556,14 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
      ```text
      [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=123 type=0x00 json={"kind":"REQUEST","reqId":"r21","cmd":"FILE_UPLOAD_INIT","payload":{"groupId":1,"path":"/notes/README.txt","fileSize":10}}
      [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=116 type=0x00 json={"kind":"RESPONSE","reqId":"r21","payload":{"transferId":"<TRANSFER_ID>","chunkSize":32768}}
-     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=35 type=0x01 uuid=<TRANSFER_ID> offset=0 chunkLen=10 headHex=726561646d652076310a
+     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=35 type=0x01 transferId=<TRANSFER_ID> offset=0 chunkLen=10 headHex=726561646d652076310a
      [UPLOAD] [##########] 100% (10/10 bytes)
      [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=200 type=0x00 json={"kind":"REQUEST","reqId":"r22","cmd":"FILE_UPLOAD_FINISH","payload":{"transferId":"<TRANSFER_ID>","sha256":"<SHA256_README>"}}
      [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=235 type=0x00 json={"kind":"RESPONSE","reqId":"r22","payload":{"groupId":1,"path":"/notes/README.txt","size":10,"sha256":"<SHA256_README>","author":"alice","modifiedAt":<ts>,"overwritten":false}}
      [CLIENT] UPLOAD OK (<t> ms) path=/notes/README.txt size=10 chunks=1 overwritten=false sha256=<SHA256_README>
      [State: AUTHENTICATED <SERVER_IP>:9090 | user=alice (id=1) | group=#1 dir=/]
      ```
-   - **Server (`A0`):** `[RX <-] [conn#1 ... user=alice] len=123 FILE_UPLOAD_INIT` → `[TX ->] len=116 FILE_UPLOAD_INIT` → `[RX <-] len=35 type=0x01 uuid=<TRANSFER_ID> offset=0 chunkLen=10` → `[RX <-] len=200 FILE_UPLOAD_FINISH` → `[TX ->] len=235 FILE_UPLOAD_FINISH`
+   - **Server (`A0`):** `[RX <-] [conn#1 ... user=alice] len=123 FILE_UPLOAD_INIT` → `[TX ->] len=116 FILE_UPLOAD_INIT` → `[RX <-] len=35 type=0x01 transferId=<TRANSFER_ID> offset=0 chunkLen=10` → `[RX <-] len=200 FILE_UPLOAD_FINISH` → `[TX ->] len=235 FILE_UPLOAD_FINISH`
    - **`db/audit.csv`:**
      ```csv
      <ts>,1,alice,FILE_UPLOAD_INIT,/notes/README.txt,1,OK,,
@@ -586,14 +586,14 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
      ```text
      [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=140 type=0x00 json={"kind":"REQUEST","reqId":"r24","cmd":"FILE_UPLOAD_INIT","payload":{"groupId":1,"path":"/notes/README.txt","fileSize":10,"overwrite":true}}
      [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=116 type=0x00 json={"kind":"RESPONSE","reqId":"r24","payload":{"transferId":"<TRANSFER_ID>","chunkSize":32768}}
-     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=35 type=0x01 uuid=<TRANSFER_ID> offset=0 chunkLen=10 headHex=726561646d652076310a
+     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=35 type=0x01 transferId=<TRANSFER_ID> offset=0 chunkLen=10 headHex=726561646d652076310a
      [UPLOAD] [##########] 100% (10/10 bytes)
      [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=200 type=0x00 json={"kind":"REQUEST","reqId":"r25","cmd":"FILE_UPLOAD_FINISH","payload":{"transferId":"<TRANSFER_ID>","sha256":"<SHA256_README>"}}
      [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=234 type=0x00 json={"kind":"RESPONSE","reqId":"r25","payload":{"groupId":1,"path":"/notes/README.txt","size":10,"sha256":"<SHA256_README>","author":"alice","modifiedAt":<ts>,"overwritten":true}}
      [CLIENT] UPLOAD OK (<t> ms) path=/notes/README.txt size=10 chunks=1 overwritten=true sha256=<SHA256_README>
      [State: AUTHENTICATED <SERVER_IP>:9090 | user=alice (id=1) | group=#1 dir=/]
      ```
-   - **Server (`A0`):** `[RX <-] [conn#1 ... user=alice] len=140 FILE_UPLOAD_INIT` → `[TX ->] len=116 FILE_UPLOAD_INIT` → `[RX <-] len=35 type=0x01 uuid=<TRANSFER_ID> offset=0 chunkLen=10` → `[RX <-] len=200 FILE_UPLOAD_FINISH` → `[TX ->] len=234 FILE_UPLOAD_FINISH`
+   - **Server (`A0`):** `[RX <-] [conn#1 ... user=alice] len=140 FILE_UPLOAD_INIT` → `[TX ->] len=116 FILE_UPLOAD_INIT` → `[RX <-] len=35 type=0x01 transferId=<TRANSFER_ID> offset=0 chunkLen=10` → `[RX <-] len=200 FILE_UPLOAD_FINISH` → `[TX ->] len=234 FILE_UPLOAD_FINISH`
    - **`db/audit.csv`:**
      ```csv
      <ts>,1,alice,FILE_UPLOAD_INIT,/notes/README.txt,1,OK,,
@@ -706,12 +706,12 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
      ```text
      [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=121 type=0x00 json={"kind":"REQUEST","reqId":"r30","cmd":"FILE_DOWNLOAD_INIT","payload":{"groupId":1,"path":"/notes/hello.txt","offset":0}}
      [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=199 type=0x00 json={"kind":"RESPONSE","reqId":"r30","payload":{"transferId":"<TRANSFER_ID>","fileSize":30,"sha256":"<SHA256_HELLO>","offset":0}}
-     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=55 type=0x01 uuid=<TRANSFER_ID> offset=0 chunkLen=30 headHex=68656c6c6f2066726f6d204d61636869
+     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=55 type=0x01 transferId=<TRANSFER_ID> offset=0 chunkLen=30 headHex=68656c6c6f2066726f6d204d61636869
      [DOWNLOAD] [##########] 100% (30/30 bytes)
      [CLIENT] DOWNLOAD VERIFIED OK (<t> ms) saved=<DEMO_TMP_B>/downloads/hello_down.txt size=30 resumedFrom=0 chunks=1 sha256=<SHA256_HELLO>
      [State: AUTHENTICATED <SERVER_IP>:9090 | user=alice (id=1) | group=#1 dir=/]
      ```
-   - **Server (`A0`):** `[RX <-] [conn#1 ... user=alice] len=121 FILE_DOWNLOAD_INIT` → `[TX ->] len=199 FILE_DOWNLOAD_INIT` → `[TX ->] len=55 type=0x01 uuid=<TRANSFER_ID> offset=0 chunkLen=30`
+   - **Server (`A0`):** `[RX <-] [conn#1 ... user=alice] len=121 FILE_DOWNLOAD_INIT` → `[TX ->] len=199 FILE_DOWNLOAD_INIT` → `[TX ->] len=55 type=0x01 transferId=<TRANSFER_ID> offset=0 chunkLen=30`
    - **`db/audit.csv`:** `<ts>,1,alice,FILE_DOWNLOAD_INIT,/notes/hello.txt,1,OK,,`
 
 2. **Machine B shell: `sha256sum "$DEMO_TMP_B/demo-files/hello.txt" "$DEMO_TMP_B/downloads/hello_down.txt"`**
@@ -1224,7 +1224,7 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
      ```text
      [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=125 type=0x00 json={"kind":"REQUEST","reqId":"r25","cmd":"FILE_UPLOAD_INIT","payload":{"groupId":1,"path":"/notes/bob-note.txt","fileSize":13}}
      [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=116 type=0x00 json={"kind":"RESPONSE","reqId":"r25","payload":{"transferId":"<TRANSFER_ID>","chunkSize":32768}}
-     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=38 type=0x01 uuid=<TRANSFER_ID> offset=0 chunkLen=13 headHex=626f622077617320686572650a
+     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=38 type=0x01 transferId=<TRANSFER_ID> offset=0 chunkLen=13 headHex=626f622077617320686572650a
      [UPLOAD] [##########] 100% (13/13 bytes)
      [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=200 type=0x00 json={"kind":"REQUEST","reqId":"r26","cmd":"FILE_UPLOAD_FINISH","payload":{"transferId":"<TRANSFER_ID>","sha256":"<SHA256_BOBNOTE>"}}
      [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=235 type=0x00 json={"kind":"RESPONSE","reqId":"r26","payload":{"groupId":1,"path":"/notes/bob-note.txt","size":13,"sha256":"<SHA256_BOBNOTE>","author":"bob","modifiedAt":<ts>,"overwritten":false}}
@@ -1239,7 +1239,7 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
      [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=85 type=0x00 json={"kind":"REQUEST","reqId":"r44","cmd":"DIR_LIST","payload":{"groupId":1,"path":"/"}}
      [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=370 type=0x00 json={"kind":"RESPONSE","reqId":"r44","payload":{"groupId":1,"path":"/","entries":[{"name":"archive","isDir":true,"size":0,"sha256":"","author":"alice","modifiedAt":<ts>},{"name":"notes","isDir":true,"size":0,"sha256":"","author":"alice","modifiedAt":<ts>},{"name":"reports","isDir":true,"size":0,"sha256":"","author":"alice","modifiedAt":<ts>}]}}
      ```
-   - **Server (`A0`):** `[RX <-] [conn#2 ... user=bob] len=125 FILE_UPLOAD_INIT` → `[TX ->] len=116 FILE_UPLOAD_INIT` → `[RX <-] len=38 type=0x01 uuid=<TRANSFER_ID> offset=0 chunkLen=13` → `[RX <-] len=200 FILE_UPLOAD_FINISH` → `[TX ->] len=235 FILE_UPLOAD_FINISH` → `[TX ->] [conn#1 ... user=alice] len=231 EVENT GROUP_FILE_ADDED` → `[RX <-] [conn#1 ... user=alice] len=85 DIR_LIST (auto cache refresh)` → `[TX ->] len=370 DIR_LIST`
+   - **Server (`A0`):** `[RX <-] [conn#2 ... user=bob] len=125 FILE_UPLOAD_INIT` → `[TX ->] len=116 FILE_UPLOAD_INIT` → `[RX <-] len=38 type=0x01 transferId=<TRANSFER_ID> offset=0 chunkLen=13` → `[RX <-] len=200 FILE_UPLOAD_FINISH` → `[TX ->] len=235 FILE_UPLOAD_FINISH` → `[TX ->] [conn#1 ... user=alice] len=231 EVENT GROUP_FILE_ADDED` → `[RX <-] [conn#1 ... user=alice] len=85 DIR_LIST (auto cache refresh)` → `[TX ->] len=370 DIR_LIST`
    - **`db/audit.csv`:**
      ```csv
      <ts>,2,bob,FILE_UPLOAD_INIT,/notes/bob-note.txt,1,OK,,
@@ -1317,9 +1317,9 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
      ```text
      [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=120 type=0x00 json={"kind":"REQUEST","reqId":"r45","cmd":"FILE_UPLOAD_INIT","payload":{"groupId":1,"path":"/big.bin","fileSize":67108864}}
      [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=116 type=0x00 json={"kind":"RESPONSE","reqId":"r45","payload":{"transferId":"<TRANSFER_ID>","chunkSize":32768}}
-     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=32793 type=0x01 uuid=<TRANSFER_ID> offset=0 chunkLen=32768 headHex=<32 hex chars>
+     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=32793 type=0x01 transferId=<TRANSFER_ID> offset=0 chunkLen=32768 headHex=<32 hex chars>
      [UPLOAD] [----------] 0% (32768/67108864 bytes)
-     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=32793 type=0x01 uuid=<TRANSFER_ID> offset=32768 chunkLen=32768 headHex=<32 hex chars>
+     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=32793 type=0x01 transferId=<TRANSFER_ID> offset=32768 chunkLen=32768 headHex=<32 hex chars>
      ... (510 total 0x01 chunks omitted)
      [UPLOAD] [##--------] 25% (16777216/67108864 bytes)
      ... (512 total 0x01 chunks omitted)
@@ -1327,8 +1327,8 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
      ... (512 total 0x01 chunks omitted)
      [UPLOAD] [#######---] 75% (50331648/67108864 bytes)
      ... (510 total 0x01 chunks omitted)
-     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=32793 type=0x01 uuid=<TRANSFER_ID> offset=67043328 chunkLen=32768 headHex=<32 hex chars>
-     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=32793 type=0x01 uuid=<TRANSFER_ID> offset=67076096 chunkLen=32768 headHex=<32 hex chars>
+     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=32793 type=0x01 transferId=<TRANSFER_ID> offset=67043328 chunkLen=32768 headHex=<32 hex chars>
+     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=32793 type=0x01 transferId=<TRANSFER_ID> offset=67076096 chunkLen=32768 headHex=<32 hex chars>
      [UPLOAD] [##########] 100% (67108864/67108864 bytes)
      [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=200 type=0x00 json={"kind":"REQUEST","reqId":"r46","cmd":"FILE_UPLOAD_FINISH","payload":{"transferId":"<TRANSFER_ID>","sha256":"<SHA256_BIG>"}}
      [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=232 type=0x00 json={"kind":"RESPONSE","reqId":"r46","payload":{"groupId":1,"path":"/big.bin","size":67108864,"sha256":"<SHA256_BIG>","author":"alice","modifiedAt":<ts>,"overwritten":false}}
@@ -1393,9 +1393,9 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
      ```text
      [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=113 type=0x00 json={"kind":"REQUEST","reqId":"r49","cmd":"FILE_DOWNLOAD_INIT","payload":{"groupId":1,"path":"/big.bin","offset":0}}
      [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=205 type=0x00 json={"kind":"RESPONSE","reqId":"r49","payload":{"transferId":"<TRANSFER_ID>","fileSize":67108864,"sha256":"<SHA256_BIG>","offset":0}}
-     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 uuid=<TRANSFER_ID> offset=0 chunkLen=32768 headHex=<32 hex chars>
+     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 transferId=<TRANSFER_ID> offset=0 chunkLen=32768 headHex=<32 hex chars>
      [DOWNLOAD] [----------] 0% (32768/67108864 bytes)
-     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 uuid=<TRANSFER_ID> offset=32768 chunkLen=32768 headHex=<32 hex chars>
+     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 transferId=<TRANSFER_ID> offset=32768 chunkLen=32768 headHex=<32 hex chars>
      ... (510 total 0x01 chunks omitted)
      [DOWNLOAD] [##--------] 25% (16777216/67108864 bytes)
      ... (512 total 0x01 chunks omitted)
@@ -1403,8 +1403,8 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
      ... (512 total 0x01 chunks omitted)
      [DOWNLOAD] [#######---] 75% (50331648/67108864 bytes)
      ... (510 total 0x01 chunks omitted)
-     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 uuid=<TRANSFER_ID> offset=67043328 chunkLen=32768 headHex=<32 hex chars>
-     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 uuid=<TRANSFER_ID> offset=67076096 chunkLen=32768 headHex=<32 hex chars>
+     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 transferId=<TRANSFER_ID> offset=67043328 chunkLen=32768 headHex=<32 hex chars>
+     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 transferId=<TRANSFER_ID> offset=67076096 chunkLen=32768 headHex=<32 hex chars>
      [DOWNLOAD] [##########] 100% (67108864/67108864 bytes)
      [CLIENT] DOWNLOAD VERIFIED OK (<t> ms) saved=<DEMO_TMP_B>/downloads/big_down_alice.bin size=67108864 resumedFrom=0 chunks=2048 sha256=<SHA256_BIG>
      [State: AUTHENTICATED <SERVER_IP>:9090 | user=alice (id=1) | group=#1 dir=/]
@@ -1417,9 +1417,9 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
      ```text
      [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=113 type=0x00 json={"kind":"REQUEST","reqId":"r33","cmd":"FILE_DOWNLOAD_INIT","payload":{"groupId":1,"path":"/big.bin","offset":0}}
      [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=205 type=0x00 json={"kind":"RESPONSE","reqId":"r33","payload":{"transferId":"<TRANSFER_ID>","fileSize":67108864,"sha256":"<SHA256_BIG>","offset":0}}
-     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 uuid=<TRANSFER_ID> offset=0 chunkLen=32768 headHex=<32 hex chars>
+     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 transferId=<TRANSFER_ID> offset=0 chunkLen=32768 headHex=<32 hex chars>
      [DOWNLOAD] [----------] 0% (32768/67108864 bytes)
-     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 uuid=<TRANSFER_ID> offset=32768 chunkLen=32768 headHex=<32 hex chars>
+     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 transferId=<TRANSFER_ID> offset=32768 chunkLen=32768 headHex=<32 hex chars>
      ... (510 total 0x01 chunks omitted)
      [DOWNLOAD] [##--------] 25% (16777216/67108864 bytes)
      ... (512 total 0x01 chunks omitted)
@@ -1427,8 +1427,8 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
      ... (512 total 0x01 chunks omitted)
      [DOWNLOAD] [#######---] 75% (50331648/67108864 bytes)
      ... (510 total 0x01 chunks omitted)
-     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 uuid=<TRANSFER_ID> offset=67043328 chunkLen=32768 headHex=<32 hex chars>
-     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 uuid=<TRANSFER_ID> offset=67076096 chunkLen=32768 headHex=<32 hex chars>
+     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 transferId=<TRANSFER_ID> offset=67043328 chunkLen=32768 headHex=<32 hex chars>
+     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 transferId=<TRANSFER_ID> offset=67076096 chunkLen=32768 headHex=<32 hex chars>
      [DOWNLOAD] [##########] 100% (67108864/67108864 bytes)
      [CLIENT] DOWNLOAD VERIFIED OK (<t> ms) saved=<DEMO_TMP_B>/downloads/big_down_bob.bin size=67108864 resumedFrom=0 chunks=2048 sha256=<SHA256_BIG>
      [State: AUTHENTICATED <SERVER_IP>:9090 | user=bob (id=2) | group=#1 dir=/]
@@ -1476,14 +1476,14 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
      [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=205 type=0x00 json={"kind":"RESPONSE","reqId":"r50","payload":{"transferId":"<TRANSFER_ID>","fileSize":67108864,"sha256":"<SHA256_BIG>","offset":0}}
      [CLIENT] Async download started transferId=<TRANSFER_ID> path=/big.bin dest=<DEMO_TMP_B>/downloads/big_abort.bin
      [State: AUTHENTICATED <SERVER_IP>:9090 | user=alice (id=1) | group=#1 dir=/]
-     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 uuid=<TRANSFER_ID> offset=0 chunkLen=32768 headHex=<32 hex chars>
+     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 transferId=<TRANSFER_ID> offset=0 chunkLen=32768 headHex=<32 hex chars>
      [DOWNLOAD] [----------] 0% (32768/67108864 bytes)
-     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 uuid=<TRANSFER_ID> offset=32768 chunkLen=32768 headHex=<32 hex chars>
+     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 transferId=<TRANSFER_ID> offset=32768 chunkLen=32768 headHex=<32 hex chars>
      ... (510 total 0x01 chunks omitted)
      [DOWNLOAD] [##--------] 25% (16777216/67108864 bytes)
      ... (2 total 0x01 chunks omitted)
-     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 uuid=<TRANSFER_ID> offset=16842752 chunkLen=32768 headHex=<32 hex chars>
-     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 uuid=<TRANSFER_ID> offset=16875520 chunkLen=32768 headHex=<32 hex chars>
+     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 transferId=<TRANSFER_ID> offset=16842752 chunkLen=32768 headHex=<32 hex chars>
+     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 transferId=<TRANSFER_ID> offset=16875520 chunkLen=32768 headHex=<32 hex chars>
      ```
    - **Server (`A0`):** `[RX <-]`/`[TX ->] [conn#1 ... user=alice]` `FILE_DOWNLOAD_INIT` + `0x01` stream (`[TX ->]`)
    - **`db/audit.csv`:** `<ts>,1,alice,FILE_DOWNLOAD_INIT,/big.bin,1,OK,,`
@@ -1506,16 +1506,16 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
      [RESUME] Found partial file (16908288 bytes), resuming download...
      [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=120 type=0x00 json={"kind":"REQUEST","reqId":"r52","cmd":"FILE_DOWNLOAD_INIT","payload":{"groupId":1,"path":"/big.bin","offset":16908288}}
      [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=212 type=0x00 json={"kind":"RESPONSE","reqId":"r52","payload":{"transferId":"<TRANSFER_ID>","fileSize":67108864,"sha256":"<SHA256_BIG>","offset":16908288}}
-     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 uuid=<TRANSFER_ID> offset=16908288 chunkLen=32768 headHex=<32 hex chars>
-     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 uuid=<TRANSFER_ID> offset=16941056 chunkLen=32768 headHex=<32 hex chars>
+     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 transferId=<TRANSFER_ID> offset=16908288 chunkLen=32768 headHex=<32 hex chars>
+     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 transferId=<TRANSFER_ID> offset=16941056 chunkLen=32768 headHex=<32 hex chars>
      [DOWNLOAD] [##--------] 25% (16908288/67108864 bytes)
      ... (506 total 0x01 chunks omitted)
      [DOWNLOAD] [#####-----] 50% (33554432/67108864 bytes)
      ... (512 total 0x01 chunks omitted)
      [DOWNLOAD] [#######---] 75% (50331648/67108864 bytes)
      ... (510 total 0x01 chunks omitted)
-     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 uuid=<TRANSFER_ID> offset=67043328 chunkLen=32768 headHex=<32 hex chars>
-     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 uuid=<TRANSFER_ID> offset=67076096 chunkLen=32768 headHex=<32 hex chars>
+     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 transferId=<TRANSFER_ID> offset=67043328 chunkLen=32768 headHex=<32 hex chars>
+     [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=32793 type=0x01 transferId=<TRANSFER_ID> offset=67076096 chunkLen=32768 headHex=<32 hex chars>
      [DOWNLOAD] [##########] 100% (67108864/67108864 bytes)
      [CLIENT] DOWNLOAD VERIFIED OK (<t> ms) saved=<DEMO_TMP_B>/downloads/big_abort.bin size=67108864 resumedFrom=16908288 chunks=1532 sha256=<SHA256_BIG>
      [State: AUTHENTICATED <SERVER_IP>:9090 | user=alice (id=1) | group=#1 dir=/]
@@ -2192,7 +2192,7 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
 4. **`A: login alice alicepass`**
    - **A (`T1`):** *(silent `EVENT_SYNC` resumes from the persisted `afterEventId=27` — empty replay, no `[NOTIFICATION]` reprints)*
      ```text
-     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=106 type=0x00 json={"kind":"REQUEST","reqId":"r68","cmd":"AUTH_LOGIN","payload":{"username":"alice","password":"alicepass"}}
+     [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=106 type=0x00 json={"kind":"REQUEST","reqId":"r68","cmd":"AUTH_LOGIN","payload":{"username":"alice","password":"[REDACTED]"}}
      [HH:mm:ss.SSS] [RX <-] [server <SERVER_IP>:9090] len=102 type=0x00 json={"kind":"RESPONSE","reqId":"r68","payload":{"userId":1,"username":"alice","fullName":"Alice Nguyen"}}
      [CLIENT] AUTH_LOGIN OK (<t> ms) payload={"userId":1,"username":"alice","fullName":"Alice Nguyen"}
      [HH:mm:ss.SSS] [TX ->] [server <SERVER_IP>:9090] len=94 type=0x00 json={"kind":"REQUEST","reqId":"r69","cmd":"EVENT_SYNC","payload":{"afterEventId":27,"limit":100}}
@@ -2201,7 +2201,7 @@ Execute stages **strictly in order D1 → D9** on a fresh server (`D0` is observ
      ```
    - **Server (`A0`):** *(tag gains `user=alice` starting on the `AUTH_LOGIN` response)*
      ```text
-     [HH:mm:ss.SSS] [RX <-] [conn#1 /<MACHINE_B_IP>:<port>] len=106 type=0x00 json={"kind":"REQUEST","reqId":"r68","cmd":"AUTH_LOGIN","payload":{"username":"alice","password":"alicepass"}}
+     [HH:mm:ss.SSS] [RX <-] [conn#1 /<MACHINE_B_IP>:<port>] len=106 type=0x00 json={"kind":"REQUEST","reqId":"r68","cmd":"AUTH_LOGIN","payload":{"username":"alice","password":"[REDACTED]"}}
      [HH:mm:ss.SSS] [TX ->] [conn#1 /<MACHINE_B_IP>:<port> user=alice] len=102 type=0x00 json={"kind":"RESPONSE","reqId":"r68","payload":{"userId":1,"username":"alice","fullName":"Alice Nguyen"}}
      [HH:mm:ss.SSS] [RX <-] [conn#1 /<MACHINE_B_IP>:<port> user=alice] len=94 type=0x00 json={"kind":"REQUEST","reqId":"r69","cmd":"EVENT_SYNC","payload":{"afterEventId":27,"limit":100}}
      [HH:mm:ss.SSS] [TX ->] [conn#1 /<MACHINE_B_IP>:<port> user=alice] len=93 type=0x00 json={"kind":"RESPONSE","reqId":"r69","payload":{"events":[],"latestEventId":27,"hasMore":false}}

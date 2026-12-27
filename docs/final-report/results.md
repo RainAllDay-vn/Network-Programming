@@ -13,6 +13,12 @@ shown here (each client's `reqId` counter increments only for its own commands, 
 events are stored). Flow-structural identifiers (`joinRequestId`, `inviteId`) are aligned to the
 happy path (single join request #1, single invite #1).
 
+**Logger-format note (historical capture)** — the archived run predates the shared wire-log
+formatter ([docs/protocol-tracing.md](../protocol-tracing.md)). Current builds display binary
+chunk fields as `transferId=` (below shows the older `uuid=` name) and always redact
+`password`/`token`/`secret` JSON values as `[REDACTED]` (below shows clear text); frame
+lengths, framing, and behavior are unchanged.
+
 **Actors**
 
 | Actor | Terminal | Machine | Identity |
