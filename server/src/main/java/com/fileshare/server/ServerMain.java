@@ -42,7 +42,7 @@ public final class ServerMain {
     /**
      * One connectable local address plus the network interface it was found on.
      */
-    record AddressCandidate(InetAddress address, String interfaceName) {
+    public record AddressCandidate(InetAddress address, String interfaceName) {
     }
 
     /**
@@ -67,11 +67,24 @@ public final class ServerMain {
     }
 
     /**
+     * Returns the primary LAN endpoint string (e.g. {@code 192.168.1.42:9090}) for
+     * display in the server TUI banner, falling back to {@code 0.0.0.0:<port>} when
+     * no non-loopback candidate address is available.
+     */
+    public static String displayListenEndpoint(int actualPort) {
+        List<AddressCandidate> candidates = usableLanAddresses();
+        if (candidates.isEmpty()) {
+            return "0.0.0.0:" + actualPort;
+        }
+        return candidates.get(0).address().getHostAddress() + ":" + actualPort;
+    }
+
+    /**
      * Collects non-loopback, up-and-running interface addresses that a remote client
      * could target, excluding link-local, any-local and multicast addresses.
      * Site-local (RFC 1918 LAN) IPv4 addresses sort first; results are deterministic.
      */
-    static List<AddressCandidate> usableLanAddresses() {
+    public static List<AddressCandidate> usableLanAddresses() {
         List<AddressCandidate> candidates = new ArrayList<>();
         try {
             Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();

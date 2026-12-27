@@ -1,5 +1,6 @@
 package com.fileshare.server.tui;
 
+import com.fileshare.server.ServerMain;
 import com.fileshare.server.concurrency.PathLockManager;
 import com.fileshare.server.net.ClientSession;
 import com.fileshare.server.net.TcpServer;
@@ -194,9 +195,10 @@ public final class ServerTui {
     }
 
     private void printBannerLocked() {
+        String endpoint = ServerMain.displayListenEndpoint(server.actualPort());
         printlnCountedLocked(style.dim(BANNER_RULE));
         printlnCountedLocked(style.info(" File Sharing Server (TUI)")
-                + style.dim(" | Listening on ") + style.ok("0.0.0.0:" + server.actualPort()));
+                + style.dim(" | Listening on ") + style.ok(endpoint));
         printlnCountedLocked(style.dim(" Storage: " + storageRoot + " | Protocol: v2 LTV Framing over TCP"));
         printlnCountedLocked(style.dim(BANNER_RULE));
     }
@@ -217,7 +219,7 @@ public final class ServerTui {
         int uploads = uploadStagingManager == null ? 0 : uploadStagingManager.activeUploads().size();
         synchronized (WireLogger.CONSOLE_LOCK) {
             printTableHeaderLocked("Server Status");
-            printlnCountedLocked("   Port       : " + style.ok("0.0.0.0:" + server.actualPort()));
+            printlnCountedLocked("   Port       : " + style.ok(ServerMain.displayListenEndpoint(server.actualPort())));
             printlnCountedLocked("   Storage    : " + style.dim(storageRoot.toString()));
             printlnCountedLocked("   Counts     : sessions=" + sessions + ", locks=" + locks + ", uploads=" + uploads);
             printRuleLocked();
