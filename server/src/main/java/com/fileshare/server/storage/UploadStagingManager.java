@@ -47,6 +47,7 @@ public final class UploadStagingManager implements AutoCloseable {
     private final PathLockManager lockManager;
     private final long maxUploadBytes;
     private final long idleTimeoutMs;
+    private final long perChunkDelayMs;
     private final ScheduledExecutorService watchdogExecutor;
     private final int purgedStartupTempCount;
     private final ConcurrentHashMap<String, UploadSession> activeByConnId = new ConcurrentHashMap<>();
@@ -65,6 +66,7 @@ public final class UploadStagingManager implements AutoCloseable {
                 DEFAULT_MAX_UPLOAD_BYTES,
                 DEFAULT_IDLE_TIMEOUT_MS,
                 DEFAULT_WATCHDOG_INTERVAL_MS,
+                0L,
                 null);
     }
 
@@ -82,6 +84,7 @@ public final class UploadStagingManager implements AutoCloseable {
                 maxUploadBytes,
                 DEFAULT_IDLE_TIMEOUT_MS,
                 DEFAULT_WATCHDOG_INTERVAL_MS,
+                0L,
                 null);
     }
 
@@ -101,6 +104,7 @@ public final class UploadStagingManager implements AutoCloseable {
                 maxUploadBytes,
                 idleTimeoutMs,
                 watchdogIntervalMs,
+                0L,
                 null);
     }
 
@@ -113,6 +117,28 @@ public final class UploadStagingManager implements AutoCloseable {
             long idleTimeoutMs,
             long watchdogIntervalMs,
             BiConsumer<String, Envelope> sessionEventEmitter) throws IOException {
+        this(
+                storageRoot,
+                groupStore,
+                fileMetadataStore,
+                lockManager,
+                maxUploadBytes,
+                idleTimeoutMs,
+                watchdogIntervalMs,
+                0L,
+                sessionEventEmitter);
+    }
+
+    public UploadStagingManager(
+            Path storageRoot,
+            GroupStore groupStore,
+            FileMetadataStore fileMetadataStore,
+            PathLockManager lockManager,
+            long maxUploadBytes,
+            long idleTimeoutMs,
+            long watchdogIntervalMs,
+            long perChunkDelayMs,
+            BiConsumer<String, Envelope> sessionEventEmitter) throws IOException {
         Objects.requireNonNull(storageRoot, "storageRoot");
         this.groupStore = Objects.requireNonNull(groupStore, "groupStore");
         this.fileMetadataStore = Objects.requireNonNull(fileMetadataStore, "fileMetadataStore");
@@ -122,6 +148,7 @@ public final class UploadStagingManager implements AutoCloseable {
         }
         this.maxUploadBytes = maxUploadBytes;
         this.idleTimeoutMs = idleTimeoutMs;
+        this.perChunkDelayMs = Math.max(0L, perChunkDelayMs);
         this.sessionEventEmitter = sessionEventEmitter != null ? sessionEventEmitter : NOOP_EVENT_EMITTER;
 
         this.tmpDir = storageRoot.resolve(".tmp").toAbsolutePath().normalize();
@@ -408,6 +435,24 @@ public final class UploadStagingManager implements AutoCloseable {
             session.abortAndDelete();
             throw new FileMetadataStore.FileStoreException(
                     "INTERNAL_ERROR", "Failed writing staging chunk: " + e.getMessage());
+        }
+        paceIngestChunk();
+    }
+
+    /**
+     * Paces inbound upload chunks with the server-wide per-chunk delay
+     * (mirrors the outbound pacing in {@link DownloadStreamer#streamChunks}).
+     */
+    private void paceIngestChunk() throws FileMetadataStore.FileStoreException {
+        if (perChunkDelayMs <= 0) {
+            return;
+        }
+        try {
+            Thread.sleep(perChunkDelayMs);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new FileMetadataStore.FileStoreException(
+                    "INTERNAL_ERROR", "Upload chunk pacing interrupted.");
         }
     }
 

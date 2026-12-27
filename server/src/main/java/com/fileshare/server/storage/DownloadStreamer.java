@@ -140,7 +140,7 @@ public final class DownloadStreamer {
                     session.sendFrame(chunk);
                     currentOffset += toSend;
 
-                    if (perChunkDelayMs > 0 && currentOffset < prep.fileSize() && !abort.get()) {
+                    if (perChunkDelayMs > 0 && !abort.get()) {
                         try {
                             Thread.sleep(perChunkDelayMs);
                         } catch (InterruptedException ie) {

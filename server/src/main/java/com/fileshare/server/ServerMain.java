@@ -106,7 +106,7 @@ public final class ServerMain {
     public static void main(String[] args) throws IOException, InterruptedException {
         int port = parsePort(args);
         Path storageRoot = parseStorage(args).toAbsolutePath().normalize();
-        long downloadChunkDelayMs = parseDownloadChunkDelayMs(args);
+        long chunkDelayMs = parseChunkDelayMs(args);
         long uploadIdleTimeoutMs = parseUploadIdleTimeoutMs(args);
         long uploadWatchdogIntervalMs = parseUploadWatchdogIntervalMs(args);
         long maxUploadBytes = parseMaxUploadBytes(args);
@@ -125,7 +125,9 @@ public final class ServerMain {
                 lockManager,
                 maxUploadBytes,
                 uploadIdleTimeoutMs,
-                uploadWatchdogIntervalMs);
+                uploadWatchdogIntervalMs,
+                chunkDelayMs,
+                null);
         uploadStagingManager.setSessionEventEmitter((connId, event) ->
                 registry.findByConnId(connId).ifPresent(session -> {
                     try {
@@ -144,7 +146,7 @@ public final class ServerMain {
                     report.recoveredDiskEntries());
         }
         DownloadStreamer downloadStreamer = new DownloadStreamer(
-                fileMetadataStore, lockManager, uploadStagingManager, downloadChunkDelayMs);
+                fileMetadataStore, lockManager, uploadStagingManager, chunkDelayMs);
         AuditLogger auditLogger = new AuditLogger(storageRoot);
         RequestRouter router = new RequestRouter(
                 userStore,
@@ -204,8 +206,12 @@ public final class ServerMain {
         return Path.of(storage);
     }
 
-    static long parseDownloadChunkDelayMs(String[] args) {
-        return parseLongArg(args, "--download-chunk-delay-ms", 0L);
+    /**
+     * Per-chunk transfer pacing delay: {@code --chunk-delay-ms} (preferred) or the legacy
+     * {@code --download-chunk-delay-ms} alias; the alias value is used when the new flag is absent.
+     */
+    static long parseChunkDelayMs(String[] args) {
+        return parseLongArg(args, "--chunk-delay-ms", parseLongArg(args, "--download-chunk-delay-ms", 0L));
     }
 
     static long parseUploadIdleTimeoutMs(String[] args) {

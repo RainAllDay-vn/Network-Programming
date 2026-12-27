@@ -15,7 +15,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class ServerMainCliTest {
     @Test
     void defaultsMatchProductionConstants() {
-        assertEquals(0L, ServerMain.parseDownloadChunkDelayMs(new String[0]));
+        assertEquals(0L, ServerMain.parseChunkDelayMs(new String[0]));
         assertEquals(30_000L, ServerMain.parseUploadIdleTimeoutMs(new String[0]));
         assertEquals(5_000L, ServerMain.parseUploadWatchdogIntervalMs(new String[0]));
         assertEquals(104_857_600L, ServerMain.DEFAULT_MAX_UPLOAD_BYTES);
@@ -30,13 +30,23 @@ class ServerMainCliTest {
                 "--upload-watchdog-interval-ms", "50",
                 "--max-upload-bytes", "2048"
         };
-        assertEquals(75L, ServerMain.parseDownloadChunkDelayMs(args));
+        assertEquals(75L, ServerMain.parseChunkDelayMs(args));
         assertEquals(200L, ServerMain.parseUploadIdleTimeoutMs(args));
         assertEquals(50L, ServerMain.parseUploadWatchdogIntervalMs(args));
         assertEquals(2048L, ServerMain.parseMaxUploadBytes(args));
-        assertEquals(0L, ServerMain.parseDownloadChunkDelayMs(new String[]{"--download-chunk-delay-ms", "-5"}));
+        assertEquals(0L, ServerMain.parseChunkDelayMs(new String[]{"--download-chunk-delay-ms", "-5"}));
         assertEquals(0L, ServerMain.parseUploadIdleTimeoutMs(new String[]{"--upload-idle-timeout-ms", "-1"}));
         assertEquals(0L, ServerMain.parseMaxUploadBytes(new String[]{"--max-upload-bytes", "-10"}));
+    }
+
+    @Test
+    void chunkDelayAcceptsNewFlagAndLegacyAlias() {
+        assertEquals(3000L, ServerMain.parseChunkDelayMs(new String[]{"--chunk-delay-ms", "3000"}));
+        assertEquals(75L, ServerMain.parseChunkDelayMs(new String[]{"--download-chunk-delay-ms", "75"}));
+        assertEquals(3000L, ServerMain.parseChunkDelayMs(new String[]{
+                "--download-chunk-delay-ms", "75", "--chunk-delay-ms", "3000"}));
+        assertEquals(3000L, ServerMain.parseChunkDelayMs(new String[]{
+                "--chunk-delay-ms", "3000", "--download-chunk-delay-ms", "75"}));
     }
 
     @Test

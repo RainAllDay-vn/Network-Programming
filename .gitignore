@@ -120,6 +120,9 @@ build/
 server/storage/
 client/downloads/
 
+# Demo scratch space (created by ./init-demo.sh)
+/.tmp/
+
 .idea/
 
 # Superpowers planning & design artifacts
