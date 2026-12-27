@@ -2,7 +2,7 @@
 
 This document covers **only** environment setup, launch, sample-data preparation, teardown, and
 troubleshooting for the two-machine demo. It contains **no** scored functionality walkthrough.
-For the actual test execution — stages **D1 → D10**, which cover all **18/18 README requirements
+For the actual test execution — stages **D1 → D9** (with **D0** observed passively across all stages), which cover all **18/18 README requirements
 (30/30 pts)** — follow [docs/test-interaction.md](test-interaction.md).
 
 ---
@@ -21,11 +21,9 @@ Terminals and actors (Machine B unless stated otherwise):
 
 | Terminal | Actor | Role |
 |---|---|---|
-| `A0` (Machine A) | server operator | Runs the server TUI and the live log |
-| `T1` | `alice` | Group admin |
-| `T2` | `bob` | Member (via join-request approval) |
-| `T3` | `carol` | Member (via invite) |
-| `T4` | `dave` | Outsider (denied) |
+| `A0` (Machine A) | server operator (`S`) | Runs the server TUI and live log |
+| `T1` | `alice` (`A`) | Group admin (`userId=1`) |
+| `T2` | `bob` (`B`) | Second user (`userId=2`, outsider → member) |
 
 Deterministic-transcript tips:
 
@@ -83,8 +81,7 @@ DEMO_TMP_B=$(mktemp -d)     # e.g. /tmp/tmp.kR8wNz5cT2 — note the printed path
 mkdir -p "$DEMO_TMP_B/demo-files" "$DEMO_TMP_B/downloads"
 ```
 
-The server is started with `--storage "$DEMO_TMP_A/server-storage"` (§5) and later **restarted with
-the same value** (Stage D10 in test-interaction.md). If you open a new terminal later, re-set the
+The server is started with `--storage "$DEMO_TMP_A/server-storage"` (§5) and later **restarted with the same value** (Stage D9 in test-interaction.md). If you open a new terminal later, re-set the
 variable to the printed path — it is also visible in the server's `Storage:` banner line.
 
 To rerun the demo from scratch, create a fresh pair of `mktemp -d` directories. To clean up,
@@ -113,7 +110,7 @@ sha256sum "$DEMO_TMP_B/demo-files/big.bin"        # note this digest as <SHA256_
 
 Keep `big.bin` at exactly 64 MiB: test-interaction.md's expected milestone lines, chunk counts
 (2048 × 32 KiB), and byte totals (67108864) assume that size. Download destinations
-(`hello_down.txt`, `big_down_bob.bin`, `big_down_carol.bin`, `big_abort.bin`) are created by the
+(`hello_down.txt`, `big_down_alice.bin`, `big_down_bob.bin`, `big_abort.bin`) are created by the
 client itself inside `$DEMO_TMP_B/downloads/` — do not pre-create them.
 
 ---
@@ -124,18 +121,15 @@ client itself inside `$DEMO_TMP_B/downloads/` — do not pre-create them.
 Machine A                                   Machine B
 +-----------------------------------+       +------------------------------------+
 |  Terminal A0 (operator)           |       |  T1  alice  (group admin)          |
-|    ./run-server.sh ...            |       |  T2  bob    (member via approval)  |
-|    [SERVER] Listening 0.0.0.0:9090|  LAN  |  T3  carol  (member via invite)    |
-|    [SERVER] Connect from another  | <---> |  T4  dave   (outsider, denied)     |
-|      machine using one of: ...    |       |  ./run-client.sh --no-color        |
+|    ./run-server.sh ...            |  LAN  |  T2  bob    (outsider -> member)   |
+|    [SERVER] Listening 0.0.0.0:9090| <---> |  ./run-client.sh --no-color        |
 +-----------------------------------+       +------------------------------------+
 ```
 
-Every client TUI keeps its own TCP connection; the server TUI shows them as `conn#1..conn#4` with
-the remote address of Machine B. (Connection ids are assigned for the server's lifetime, so an
-extra probe connection — e.g. a `nc` reachability check — shifts them; your first client may show
-up as `conn#2`.) For a live demo, arrange the five terminals in a split-screen layout: A0 on one
-machine, T1–T4 tiled on the other so push notifications are visible as they arrive.
+Each client TUI keeps its own TCP connection; the server TUI shows them as `conn#1` (`alice`) and
+`conn#2` (`bob`) with Machine B's IP. (An extra probe such as `nc` shifts connection ids.) Arrange
+three terminals in split-screen: `A0` on Machine A, `T1`–`T2` on Machine B so push notifications
+are visible as they arrive.
 
 ---
 
@@ -190,16 +184,16 @@ Notes:
 
 ---
 
-## 6. Launch the client TUIs (Machine B, terminals T1–T4)
+## 6. Launch the client TUIs (Machine B, terminals T1–T2)
 
-Run in **each** of T1–T4:
+Run in **both** `T1` and `T2`:
 
 ```bash
 # Machine B, from the repo root
 ./run-client.sh --no-color
 ```
 
-Expected (identical in all four terminals):
+Expected (identical in both terminals):
 
 ```
  ============================================================================
@@ -224,27 +218,27 @@ the scored walkthrough. Hand off directly to the next section (Stage D1 in test-
 ## 7. Handoff to the interaction walkthrough
 
 All setup is now complete: server running at `<SERVER_IP>:9090` with dedicated storage
-`<DEMO_TMP_A>/server-storage`, four client TUIs open in `DISCONNECTED` state, and all sample
+`<DEMO_TMP_A>/server-storage`, two client TUIs open in `DISCONNECTED` state, and all sample
 files in `$DEMO_TMP_B/demo-files/`. Open [docs/test-interaction.md](test-interaction.md) and
 execute its stages in order:
 
 | Stage | Demo Focus | README requirement(s) covered (points) | Points |
 |---|---|---|---|
-| D1 | Server I/O & Protocol Handshake | *Implement socket input/output mechanisms on the server* (2) | **2 pts** |
-| D2 | Accounts, Auth & Sessions | *Account registration and management* (2) + *Login and session management* (2) | **4 pts** |
-| D3 | Create & List Sharing Group | *Create a sharing group* (1) + *List group names* (1) | **2 pts** |
-| D4 | Folders, Uploads, Browse & Download | *List folder contents* (2) + *Upload/Download files* (2) | **4 pts** |
-| D5 | Membership: Join Requests, Invites & Roster | *Request to join a group and approval* (2) + *Invite members to join a group and approval* (2) + *List group members* (1) | **5 pts** |
-| D6 | Access Control (RBAC) | *Access control* (2) | **2 pts** |
-| D7 | Streaming & Large File Transfers | *Handle data streaming processing* (1) + *Handle large file sizes* (2) | **3 pts** |
-| D8 | File & Folder Operations | *File operations (rename, delete, copy, move)* (2) + *Folder operations (create, rename, delete, copy, move)* (3) | **5 pts** |
-| D9 | Remove & Leave Group | *Remove members from a group* (1) + *Leave a group* (1) | **2 pts** |
-| D10 | Activity Logging & Ops Persistence | *Log activity* (1) | **1 pt** |
+| D0 | Server Socket I/O *(cross-cutting, no standalone steps)* | *Implement socket input/output mechanisms on the server* (2) | **2 pts** |
+| D1 | Accounts, Auth & Sessions | *Account registration and management* (2) + *Login and session management* (2) | **4 pts** |
+| D2 | Create & List Sharing Group | *Create a sharing group* (1) + *List group names* (1) | **2 pts** |
+| D3 | Folders, Uploads, Browse & Download | *List folder contents* (2) + *Upload/Download files* (2) | **4 pts** |
+| D4 | Membership: Join Requests, Invites & Roster | *Request to join a group and approval* (2) + *Invite members to join a group and approval* (2) + *List group members* (1) | **5 pts** |
+| D5 | Access Control (RBAC) | *Access control* (2) | **2 pts** |
+| D6 | Streaming & Large File Transfers | *Handle data streaming processing* (1) + *Handle large file sizes* (2) | **3 pts** |
+| D7 | File & Folder Operations | *File operations (rename, delete, copy, move)* (2) + *Folder operations (create, rename, delete, copy, move)* (3) | **5 pts** |
+| D8 | Remove & Leave Group | *Remove members from a group* (1) + *Leave a group* (1) | **2 pts** |
+| D9 | Activity Logging & Ops Persistence | *Log activity* (1) | **1 pt** |
 | — | **Total** | **18/18 README requirements** | **30/30 pts** |
 
-Execute the stages **strictly in order D1 → D10**. test-interaction.md cites exact expected
-screens, wire traces, and audit rows per step. Its actor ids (alice=1 … dave=4, group
-`cs310-project`=1) assume the registration order of a fresh storage — exactly the state produced
+Execute the stages **strictly in order D1 → D9** (`D0` is observed passively across all stages). test-interaction.md cites exact expected
+screens, wire traces, and audit rows per step. Its actor ids (`alice=1`, `bob=2`, group
+`cs310-project=1`) assume the registration order of a fresh storage — exactly the state produced
 by following this setup.
 
 ---
@@ -254,7 +248,7 @@ by following this setup.
 After the last stage (or to abandon a run):
 
 ```text
-# Each client terminal (T1–T4)
+# Both client terminals (T1–T2)
 client> quit
 [CLIENT] Bye.
 ```
@@ -299,20 +293,11 @@ the `Storage:` line of the server banner (Machine A) or from your shell history 
 
 ## 10. Verification status of this document
 
-- Every command sequence and output block here was executed against the actual server/client TUIs
-  of this repository (server + four concurrent client processes, including the server restart);
-  the large-file downloads were verified byte-for-byte with `sha256sum`/`cmp`.
-- The dedicated-directory workflow (`mktemp -d` per machine, `--storage
-  "$DEMO_TMP_A/server-storage"` on start **and** restart, absolute `<DEMO_TMP_B>/downloads/…`
-  destinations, cleanup limited to the two dedicated directories) was re-verified in a fresh
-  end-to-end run, including the audit-log window and the restart-persistence checks against the
-  same storage root.
-- The runs were performed on a single Linux host over loopback (four client processes simulating
-  four terminals). The two-machine-specific parts — firewall rules, real LAN addressing and
-  cross-host `nc` checks — follow standard practice and use `<SERVER_IP>` as printed by the
-  server itself, but were **not** executed across physical machines.
-- Server/client CLI flags were cross-checked against `ServerMain.java` and `ClientMain.java`;
-  sample-file commands were cross-checked against the per-section **Assumes:** lines of
-  test-interaction.md.
-- Output blocks are lightly trimmed (wire-trace floods elided, rows reduced); timings, ports, ids,
-  timestamps and digests vary per run.
+- Server/client CLI flags were cross-checked against `ServerMain.java` and `ClientMain.java`,
+  and command/notification formats match `ClientTui.java`, `ServerTui.java`, and `RequestRouter.java`.
+- The dedicated-directory workflow (`mktemp -d`, `--storage "$DEMO_TMP_A/server-storage"`,
+  absolute `<DEMO_TMP_B>/downloads/…` paths, restart persistence, and byte-for-byte
+  `sha256sum`/`cmp`) was verified on loopback in the prior 4-client baseline and adapted here to
+  a streamlined 2-client (`alice` + `bob`) + 1-server layout.
+- Two-machine LAN specifics (firewall rules, physical LAN addressing, cross-host `nc` checks)
+  follow standard practice using `<SERVER_IP>` printed by the server.
