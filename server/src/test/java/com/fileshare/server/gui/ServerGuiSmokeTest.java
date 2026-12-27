@@ -321,7 +321,7 @@ class ServerGuiSmokeTest {
     }
 
     @Test
-    void consoleMirrorRedactsCredentialsButTerminalKeepsRawLine() throws Exception {
+    void consoleMirrorAndTerminalWireLogBothRedactCredentials() throws Exception {
         com.fasterxml.jackson.databind.node.ObjectNode payload = JsonCodec.newObject();
         payload.put("username", "alice");
         payload.put("password", "s3cret-pass");
@@ -333,8 +333,13 @@ class ServerGuiSmokeTest {
         String consoleText = gui.consoleText();
         assertTrue(consoleText.contains("\"password\":\"***\""), consoleText);
         assertFalse(consoleText.contains("s3cret-pass"), "secret must not appear in the GUI console");
-        assertEquals(1, terminalLines.size(), "terminal sink keeps the raw (unredacted) line");
-        assertTrue(terminalLines.get(0).contains("s3cret-pass"));
+        assertEquals(1, terminalLines.size(), "the terminal TX/RX wire line must stay visible");
+        assertTrue(terminalLines.get(0).contains("TX ->"), terminalLines.get(0));
+        assertTrue(terminalLines.get(0).contains("AUTH_LOGIN"), terminalLines.get(0));
+        assertTrue(terminalLines.get(0).contains("\"password\":\"[REDACTED]\""),
+                "the terminal wire log must redact the credential too: " + terminalLines.get(0));
+        assertFalse(terminalLines.get(0).contains("s3cret-pass"),
+                "secret must not appear on the terminal either");
     }
 
     @Test
