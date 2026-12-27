@@ -112,7 +112,7 @@ class ServerTuiTest {
         assertEquals(0L, stopLatch.getCount());
 
         String output = captured.toString(StandardCharsets.UTF_8);
-        assertTrue(output.contains("Listening on 0.0.0.0:" + port));
+        assertBannerShowsListeningEndpoint(output, port);
         assertTrue(output.contains("Protocol: v2 LTV Framing over TCP"));
         assertTrue(output.contains("Operator Commands:"));
         assertTrue(output.contains("Active Sessions (0)"));
@@ -213,7 +213,7 @@ class ServerTuiTest {
                 Thread.sleep(15L);
             }
 
-            assertTrue(output.contains("Listening on 0.0.0.0:" + port));
+            assertBannerShowsListeningEndpoint(output, port);
             assertTrue(output.contains("Stdin closed; server continues running until shutdown signal."));
             assertTrue(tuiThread.isAlive());
             assertTrue(server.isRunning());
@@ -264,5 +264,14 @@ class ServerTuiTest {
         for (String wireLine : observedWireLines) {
             assertFalse(wireLine.contains("\u001B["), "Wire log must stay default color: " + wireLine);
         }
+    }
+
+    /**
+     * Banner must show the effective listening endpoint ("&lt;host&gt;:&lt;port&gt;") with the
+     * actual bound port, whether the host renders as 0.0.0.0 or a LAN address.
+     */
+    private static void assertBannerShowsListeningEndpoint(String output, int port) {
+        boolean found = Pattern.compile("Listening on \\S*:" + port + "(\\D|$)").matcher(output).find();
+        assertTrue(found, "Banner must show effective endpoint with actual port " + port + "\n" + output);
     }
 }
