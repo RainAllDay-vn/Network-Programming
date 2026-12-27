@@ -186,12 +186,18 @@ public final class ServerMain {
 
         if (parseGuiFlag(args)) {
             if (java.awt.GraphicsEnvironment.isHeadless()) {
-                System.out.println(
-                        "[SERVER] --gui requested but no display is available; falling back to terminal TUI.");
+                printGuiFallbackNotice();
             } else {
-                runGuiOperatorConsole(server, storageRoot, lockManager, uploadStagingManager, stopLatch);
-                uploadStagingManager.close();
-                return;
+                try {
+                    runGuiOperatorConsole(server, storageRoot, lockManager, uploadStagingManager, stopLatch);
+                    uploadStagingManager.close();
+                    return;
+                } catch (RuntimeException | Error e) {
+                    if (!isDisplayUnavailable(e)) {
+                        throw e;
+                    }
+                    printGuiFallbackNotice();
+                }
             }
         }
 
@@ -209,6 +215,29 @@ public final class ServerMain {
                 style);
         tui.run();
         uploadStagingManager.close();
+    }
+
+    /**
+     * Returns {@code true} when the GUI startup failure was caused by an unusable display
+     * (no X11 display, unreachable X server, or missing headful support), so the caller can
+     * fall back to the terminal TUI instead of crashing. Any other failure returns {@code false}.
+     */
+    static boolean isDisplayUnavailable(Throwable failure) {
+        for (Throwable t = failure; t != null; t = t.getCause() == t ? null : t.getCause()) {
+            if (t instanceof java.awt.HeadlessException || t instanceof java.awt.AWTError) {
+                return true;
+            }
+            if (t instanceof InternalError && t.getMessage() != null
+                    && t.getMessage().contains("X11 window server")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void printGuiFallbackNotice() {
+        System.out.println(
+                "[SERVER] --gui requested but no display is available; falling back to terminal TUI.");
     }
 
     /**
@@ -232,12 +261,12 @@ public final class ServerMain {
                         stopLatch,
                         ServerGui.DEFAULT_REFRESH_INTERVAL_MS);
                 gui.show();
+                gui.startAutoRefresh();
                 holder[0] = gui;
             });
         } catch (java.lang.reflect.InvocationTargetException e) {
             throw new IllegalStateException("Failed to start the operator GUI: " + e.getCause(), e);
         }
-        holder[0].startAutoRefresh();
         stopLatch.await();
     }
 

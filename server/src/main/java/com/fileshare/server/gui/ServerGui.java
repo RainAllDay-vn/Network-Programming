@@ -75,6 +75,8 @@ public final class ServerGui {
     private final ServerGuiConsole console;
     private final CountDownLatch shutdownLatch = new CountDownLatch(1);
     private final Timer refreshTimer;
+    private final java.util.concurrent.atomic.AtomicInteger refreshGeneration =
+            new java.util.concurrent.atomic.AtomicInteger();
 
     private JFrame frame;
     private JLabel bannerEndpointLabel;
@@ -97,6 +99,18 @@ public final class ServerGui {
             UploadStagingManager uploadStagingManager,
             CountDownLatch stopLatch,
             int refreshIntervalMs) {
+        this(server, storageRoot, pathLockManager, uploadStagingManager, stopLatch, refreshIntervalMs,
+                new ServerGuiData(server, storageRoot, pathLockManager, uploadStagingManager));
+    }
+
+    ServerGui(
+            TcpServer server,
+            Path storageRoot,
+            PathLockManager pathLockManager,
+            UploadStagingManager uploadStagingManager,
+            CountDownLatch stopLatch,
+            int refreshIntervalMs,
+            ServerGuiData data) {
         if (!SwingUtilities.isEventDispatchThread()) {
             throw new IllegalStateException("ServerGui must be constructed on the EDT");
         }
@@ -104,7 +118,7 @@ public final class ServerGui {
         this.storageRoot = Objects.requireNonNull(storageRoot, "storageRoot");
         this.uploadStagingManager = uploadStagingManager;
         this.stopLatch = Objects.requireNonNull(stopLatch, "stopLatch");
-        this.data = new ServerGuiData(server, storageRoot, pathLockManager, uploadStagingManager);
+        this.data = Objects.requireNonNull(data, "data");
         this.console = new ServerGuiConsole(CONSOLE_MAX_LINES);
         this.refreshTimer = new Timer(refreshIntervalMs, e -> {
             refreshAsync();
@@ -218,9 +232,14 @@ public final class ServerGui {
     }
 
     /**
-     * Fetches one consistent snapshot off the EDT and applies it on the EDT.
-     * The audit limit field is parsed first; a TUI-parity validation error is
-     * surfaced in the status bar and no fetch is started.
+     * Fetches one consistent snapshot off the EDT and applies it on the EDT. The audit
+     * limit field is parsed and validated on the EDT and the parsed limit is captured for
+     * the background fetch, so later field edits cannot corrupt an in-flight refresh. A
+     * TUI-parity validation error is surfaced in the status bar and no fetch is started.
+     *
+     * <p>When several refreshes overlap (manual click plus the auto-refresh timer), only
+     * the most recently initiated one may apply its snapshot; results of superseded
+     * fetches are discarded so a stale snapshot never overwrites newer data.
      */
     public void refreshAsync() {
         ServerGuiData.AuditLimit limit = ServerGuiData.parseAuditLimit(auditLimitField.getText());
@@ -228,14 +247,19 @@ public final class ServerGui {
             messageLabel.setText(limit.error());
             return;
         }
+        final int auditLimit = limit.value();
+        final int generation = refreshGeneration.incrementAndGet();
         new SwingWorker<ServerGuiData.Snapshot, Void>() {
             @Override
             protected ServerGuiData.Snapshot doInBackground() {
-                return fetchSnapshot();
+                return fetchSnapshot(auditLimit);
             }
 
             @Override
             protected void done() {
+                if (generation != refreshGeneration.get()) {
+                    return;
+                }
                 try {
                     applySnapshot(get());
                 } catch (Exception e) {
@@ -245,9 +269,8 @@ public final class ServerGui {
         }.execute();
     }
 
-    ServerGuiData.Snapshot fetchSnapshot() {
-        ServerGuiData.AuditLimit limit = ServerGuiData.parseAuditLimit(auditLimitField.getText());
-        return data.fetchAll(limit.value());
+    ServerGuiData.Snapshot fetchSnapshot(int auditLimit) {
+        return data.fetchAll(auditLimit);
     }
 
     void applySnapshot(ServerGuiData.Snapshot snapshot) {
@@ -272,8 +295,27 @@ public final class ServerGui {
         bannerStorageLabel.setText("Storage: " + s.storage() + " | " + PROTOCOL_TEXT);
         statusTextLabel.setText(String.format(
                 "<html><br>Port       : %s<br>Storage    : %s<br>Counts     : sessions=%d, locks=%d, uploads=%d</html>",
-                s.endpoint(), s.storage(), s.sessions(), s.locks(), s.uploads()));
+                escapeHtml(s.endpoint()), escapeHtml(s.storage()), s.sessions(), s.locks(), s.uploads()));
         messageLabel.setText(" ");
+    }
+
+    /**
+     * Escapes HTML metacharacters so arbitrary dynamic values (e.g. the operator-supplied
+     * storage path) cannot inject markup into the HTML-rendered Status label.
+     */
+    static String escapeHtml(String value) {
+        StringBuilder sb = new StringBuilder(value.length() + 16);
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            switch (c) {
+                case '<' -> sb.append("&lt;");
+                case '>' -> sb.append("&gt;");
+                case '&' -> sb.append("&amp;");
+                case '"' -> sb.append("&quot;");
+                default -> sb.append(c);
+            }
+        }
+        return sb.toString();
     }
 
     private static String shortId(java.util.UUID id) {
@@ -325,6 +367,9 @@ public final class ServerGui {
     }
 
     public void startAutoRefresh() {
+        if (!SwingUtilities.isEventDispatchThread()) {
+            throw new IllegalStateException("ServerGui.startAutoRefresh must be called on the EDT");
+        }
         refreshAsync();
         drainConsole();
         refreshTimer.start();
@@ -349,8 +394,8 @@ public final class ServerGui {
                     uploadStagingManager.close();
                 }
             } finally {
-                shutdownLatch.countDown();
                 stopLatch.countDown();
+                shutdownLatch.countDown();
             }
         }, "server-gui-shutdown");
         shutdown.start();

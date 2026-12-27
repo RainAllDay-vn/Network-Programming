@@ -98,6 +98,19 @@ class ServerGuiConsoleTest {
     }
 
     @Test
+    void redactCredentialsMasksValuesContainingEscapedQuotes() {
+        assertEquals(
+                "{\"password\":\"***\"}",
+                ServerGuiConsole.redactCredentials("{\"password\":\"say \\\"hi\\\" now\"}"));
+        assertEquals(
+                "{\"password\":\"***\"}",
+                ServerGuiConsole.redactCredentials("{\"password\":\"a\\\\b\\\"c\\\"d\"}"));
+        assertEquals(
+                "{\"userPassword\":\"***\"}",
+                ServerGuiConsole.redactCredentials("{\"userPassword\":\"x\\\"y\"}"));
+    }
+
+    @Test
     void redactCredentialsMasksPasswordWithWhitespaceVariants() {
         assertEquals(
                 "{\"username\":\"a\",\"password\":\"***\"}",

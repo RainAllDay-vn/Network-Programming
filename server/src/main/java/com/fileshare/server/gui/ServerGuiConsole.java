@@ -20,7 +20,7 @@ import java.util.regex.Pattern;
 public final class ServerGuiConsole implements AutoCloseable {
 
     private static final Pattern CREDENTIAL_FIELD = Pattern.compile(
-            "(?i)(\"[^\"]*password\"\\s*:\\s*\")[^\"]*(\")");
+            "(?i)(\"(?:[^\"\\\\]|\\\\.)*password\"\\s*:\\s*\")(?:[^\"\\\\]|\\\\.)*(\")");
     private static final String REDACTED = "$1***$2";
 
     private final int maxLines;

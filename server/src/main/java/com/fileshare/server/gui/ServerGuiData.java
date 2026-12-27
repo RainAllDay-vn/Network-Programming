@@ -23,7 +23,7 @@ import java.util.UUID;
  * derivation rules (user labels, actor labels, endpoint, counts, audit limit parsing)
  * so the GUI and the TUI always show the same operator-visible data.
  */
-public final class ServerGuiData {
+public class ServerGuiData {
 
     /** One row of the active-sessions table. */
     public record SessionRow(

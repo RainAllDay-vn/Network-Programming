@@ -32,6 +32,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -147,7 +148,7 @@ class ServerGuiSmokeTest {
                     "conn-x", uploadStagingManager.activeUploads().get(0).transferId(), 0L, new byte[512]);
             new AuditLogger(tempDir).record(42L, "seeduser", "SEED_ACTION", "seed-target", 7L, "OK", "", "");
 
-            SwingUtilities.invokeAndWait(() -> gui.applySnapshot(gui.fetchSnapshot()));
+            SwingUtilities.invokeAndWait(() -> gui.applySnapshot(gui.fetchSnapshot(20)));
             pumpEdt();
 
             assertEquals(1, gui.sessionsTable().getModel().getRowCount());
@@ -176,6 +177,142 @@ class ServerGuiSmokeTest {
     }
 
     @Test
+    void statusViewEscapesArbitraryStoragePathCharacters() throws Exception {
+        Path hostileStorage = tempDir.resolve("store<b>&\"x");
+        java.nio.file.Files.createDirectories(hostileStorage);
+        CountDownLatch localStopLatch = new CountDownLatch(1);
+        ServerGui[] hostileHolder = new ServerGui[1];
+        SwingUtilities.invokeAndWait(() -> hostileHolder[0] = new ServerGui(
+                server, hostileStorage, lockManager, uploadStagingManager, localStopLatch, 50_000));
+        ServerGui hostileGui = hostileHolder[0];
+
+        SwingUtilities.invokeAndWait(() -> hostileGui.applySnapshot(hostileGui.fetchSnapshot(20)));
+        pumpEdt();
+
+        String status = hostileGui.statusText().getText();
+        assertTrue(status.contains("Storage"), status);
+        assertFalse(status.contains("<b>"), "raw HTML from the storage path must not reach the status label: " + status);
+        assertTrue(status.contains("&lt;b&gt;&amp;"), status);
+        SwingUtilities.invokeAndWait(hostileGui::requestQuit);
+        hostileGui.awaitShutdown(5_000L);
+    }
+
+    @Test
+    void refreshCapturesValidAuditLimitOnEdtAndIgnoresLaterFieldEdits() throws Exception {
+        AuditLogger auditLogger = new AuditLogger(tempDir);
+        auditLogger.record(1L, "u1", "A_ONE", "t1", 1L, "OK", "", "");
+        auditLogger.record(2L, "u2", "A_TWO", "t2", 1L, "OK", "", "");
+        auditLogger.record(3L, "u3", "A_THREE", "t3", 1L, "OK", "", "");
+        GatedAuditLimitDocument gatedDoc = new GatedAuditLimitDocument();
+        SwingUtilities.invokeAndWait(() -> {
+            gui.auditLimitField().setDocument(gatedDoc);
+            try {
+                gatedDoc.insertString(0, "2", null);
+            } catch (javax.swing.text.BadLocationException e) {
+                throw new IllegalStateException(e);
+            }
+            gui.refreshAsync();
+        });
+        boolean workerRereadField = gatedDoc.backgroundReadArrived.await(1, java.util.concurrent.TimeUnit.SECONDS);
+        SwingUtilities.invokeAndWait(() -> gui.auditLimitField().setText("garbage"));
+        if (workerRereadField) {
+            gatedDoc.releaseBackgroundRead.countDown();
+        }
+        pumpUntil(() -> gui.auditTable().getModel().getRowCount() > 0
+                || gui.messageLabel().getText().startsWith("Refresh failed"), 2_000L);
+
+        assertEquals(2, gui.auditTable().getModel().getRowCount(),
+                "background fetch must use the limit captured on the EDT while the field was valid");
+        assertFalse(gui.messageLabel().getText().startsWith("Refresh failed"),
+                "a later invalid field edit must not break the in-flight refresh: " + gui.messageLabel().getText());
+    }
+
+    /**
+     * Test utility: parks the second getText() call (the background worker's re-read in the
+     * buggy implementation) until released, so the field can be poisoned deterministically
+     * in between. The first read (EDT validation) is never gated.
+     */
+    private static final class GatedAuditLimitDocument extends javax.swing.text.PlainDocument {
+        final java.util.concurrent.CountDownLatch backgroundReadArrived = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch releaseBackgroundRead = new java.util.concurrent.CountDownLatch(1);
+        private final java.util.concurrent.atomic.AtomicInteger reads = new java.util.concurrent.atomic.AtomicInteger();
+
+        @Override
+        public String getText(int offs, int len) throws javax.swing.text.BadLocationException {
+            if (reads.incrementAndGet() == 2) {
+                backgroundReadArrived.countDown();
+                try {
+                    releaseBackgroundRead.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new javax.swing.text.BadLocationException("interrupted while gated", offs);
+                }
+            }
+            return super.getText(offs, len);
+        }
+    }
+
+    @Test
+    void staleSnapshotMustNotOverwriteNewerRefresh() throws Exception {
+        GatedServerGuiData gatedData =
+                new GatedServerGuiData(server, tempDir, lockManager, uploadStagingManager);
+        CountDownLatch localStopLatch = new CountDownLatch(1);
+        ServerGui[] holder = new ServerGui[1];
+        SwingUtilities.invokeAndWait(() -> holder[0] = new ServerGui(
+                server, tempDir, lockManager, uploadStagingManager, localStopLatch, 50_000, gatedData));
+        ServerGui gatedGui = holder[0];
+
+        SwingUtilities.invokeAndWait(gatedGui::refreshAsync);
+        assertTrue(gatedData.firstFetchArrived.await(2, java.util.concurrent.TimeUnit.SECONDS),
+                "first refresh must be parked inside the fetch");
+        try (Socket client = new Socket("127.0.0.1", server.actualPort())) {
+            awaitRegisteredSession();
+            SwingUtilities.invokeAndWait(gatedGui::refreshAsync);
+            pumpUntil(() -> gatedGui.sessionsTable().getModel().getRowCount() == 1, 2_000L);
+            assertEquals(1, gatedGui.sessionsTable().getModel().getRowCount(),
+                    "newer refresh (with the client session) must be applied first");
+
+            gatedData.releaseFirstFetch.countDown();
+            pumpUntil(() -> gatedGui.sessionsTable().getModel().getRowCount() == 0, 1_500L);
+
+            assertEquals(1, gatedGui.sessionsTable().getModel().getRowCount(),
+                    "the stale pre-client snapshot must not overwrite the newer refresh");
+        }
+        SwingUtilities.invokeAndWait(gatedGui::requestQuit);
+        gatedGui.awaitShutdown(5_000L);
+    }
+
+    /**
+     * Test utility: parks the first {@code fetchAll} after the snapshot data was captured
+     * but before it is returned, so its completion can be delayed behind a newer refresh.
+     */
+    private static final class GatedServerGuiData extends ServerGuiData {
+        final java.util.concurrent.CountDownLatch firstFetchArrived = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch releaseFirstFetch = new java.util.concurrent.CountDownLatch(1);
+        private final java.util.concurrent.atomic.AtomicInteger fetches = new java.util.concurrent.atomic.AtomicInteger();
+
+        GatedServerGuiData(TcpServer server, Path storageRoot, PathLockManager locks,
+                           UploadStagingManager staging) {
+            super(server, storageRoot, locks, staging);
+        }
+
+        @Override
+        public ServerGuiData.Snapshot fetchAll(int auditLimit) {
+            ServerGuiData.Snapshot snapshot = super.fetchAll(auditLimit);
+            if (fetches.incrementAndGet() == 1) {
+                firstFetchArrived.countDown();
+                try {
+                    releaseFirstFetch.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("interrupted while gated", e);
+                }
+            }
+            return snapshot;
+        }
+    }
+
+    @Test
     void auditLimitFieldValidationSurfacesTuiParityError() throws Exception {
         SwingUtilities.invokeAndWait(() -> gui.auditLimitField().setText("notanumber"));
         SwingUtilities.invokeLater(gui::refreshAsync);
@@ -198,6 +335,24 @@ class ServerGuiSmokeTest {
         assertFalse(consoleText.contains("s3cret-pass"), "secret must not appear in the GUI console");
         assertEquals(1, terminalLines.size(), "terminal sink keeps the raw (unredacted) line");
         assertTrue(terminalLines.get(0).contains("s3cret-pass"));
+    }
+
+    @Test
+    void startAutoRefreshMustRunOnEventDispatchThread() throws Exception {
+        java.util.concurrent.atomic.AtomicReference<Throwable> thrown =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        Thread offEdt = new Thread(() -> {
+            try {
+                gui.startAutoRefresh();
+            } catch (Throwable t) {
+                thrown.set(t);
+            }
+        }, "off-edt-start-auto-refresh");
+        offEdt.start();
+        offEdt.join(2_000L);
+        assertFalse(offEdt.isAlive());
+        assertInstanceOf(IllegalStateException.class, thrown.get(),
+                "startAutoRefresh must refuse to run off the EDT");
     }
 
     @Test
