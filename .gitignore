@@ -125,3 +125,7 @@ client/downloads/
 # Superpowers planning & design artifacts
 docs/superpowers/
 .superpowers/
+
+# Agent plans & review artifacts
+docs/plans/
+docs/reviews/

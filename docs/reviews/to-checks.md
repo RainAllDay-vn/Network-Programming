@@ -1,2 +1,0 @@
-- Consitent error code / error message
-- Redundant protocol. Each protocol should have a role, a reason as to why it should be written and why it should be write that way.
