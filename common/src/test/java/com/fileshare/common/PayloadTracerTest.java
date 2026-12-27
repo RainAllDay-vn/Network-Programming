@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -194,17 +195,20 @@ class PayloadTracerTest {
     }
 
     @Test
-    void malformedJsonShownAsEscapedRawWithMarkerWithoutThrowing() {
+    void malformedJsonEmitsPlaceholderWithoutRawContent() {
         captureOutput();
         PayloadTracer.configure(PayloadTraceConfig.defaults());
-        byte[] payload = "{\"kind\":\"REQU\nEST\"".getBytes(StandardCharsets.UTF_8);
+        byte[] payload = "{\"kind\":\"REQU\nEST\",\"password\":\"hunter2\"".getBytes(StandardCharsets.UTF_8);
 
         PayloadTracer.traceRx("server", LtvProtocol.TYPE_JSON, payload);
 
         assertEquals(1, lines.size());
         String line = lines.get(0);
-        assertTrue(line.contains("json-raw={\\\"kind\\\":\\\"REQU\\nEST\\\""), line);
+        assertTrue(line.contains("json-raw=<unparseable: 39 bytes>"), line);
+        assertFalse(line.contains("REQU"), line);
+        assertFalse(line.contains("hunter2"), line);
         assertFalse(line.contains("\n"), line);
+        assertFalse(line.contains("{"), line);
     }
 
     @Test
@@ -220,6 +224,71 @@ class PayloadTracerTest {
         assertTrue(line.contains("type=0x7F"), line);
         assertTrue(line.contains("len=5"), line);
         assertTrue(line.contains("rawHeadHex=01020304"), line);
+    }
+
+    @Test
+    void controlCharsInJsonValuesAreEscapedOnDisplay() {
+        captureOutput();
+        PayloadTracer.configure(PayloadTraceConfig.defaults());
+        String rawC1 = String.valueOf((char) 0x85);
+        String json = "{\"note\":\"before" + rawC1 + "after\"}";
+
+        PayloadTracer.traceTx("server", LtvProtocol.TYPE_JSON, json.getBytes(StandardCharsets.UTF_8));
+
+        assertEquals(1, lines.size());
+        String line = lines.get(0);
+        assertTrue(line.contains("json={\"note\":\"before\\u0085after\"}"), line);
+        assertFalse(line.contains(rawC1), line);
+    }
+
+    @Test
+    void controlCharsEscapedAlsoInRedactedJsonOutput() {
+        captureOutput();
+        PayloadTracer.configure(PayloadTraceConfig.defaults());
+        String rawC1 = String.valueOf((char) 0x9B);
+        String json = "{\"password\":\"hunter2\",\"note\":\"a" + rawC1 + "b\"}";
+
+        PayloadTracer.traceTx("server", LtvProtocol.TYPE_JSON, json.getBytes(StandardCharsets.UTF_8));
+
+        assertEquals(1, lines.size());
+        String line = lines.get(0);
+        assertTrue(line.contains("json={\"password\":\"[REDACTED]\",\"note\":\"a\\u009Bb\"}"), line);
+        assertFalse(line.contains(rawC1), line);
+        assertFalse(line.contains("hunter2"), line);
+    }
+
+    @Test
+    void throwingSinkDoesNotPropagateToTransport() {
+        PayloadTracer.setSink(line -> {
+            throw new IllegalStateException("sink exploded");
+        });
+        PayloadTracer.configure(PayloadTraceConfig.defaults());
+        byte[] payload = "{\"cmd\":\"LIST_GROUPS\"}".getBytes(StandardCharsets.UTF_8);
+
+        assertDoesNotThrow(() -> PayloadTracer.traceTx("server", LtvProtocol.TYPE_JSON, payload));
+        assertDoesNotThrow(() -> PayloadTracer.traceRx("server", LtvProtocol.TYPE_JSON, payload));
+    }
+
+    @Test
+    void sharedFormattersProduceTheSamePayloadSectionsAsTraceLines() {
+        PayloadTraceConfig defaults = PayloadTraceConfig.defaults();
+        String json = "{\"cmd\":\"AUTH_LOGIN\",\"payload\":{\"password\":\"hunter2\"}}";
+        assertEquals("json={\"cmd\":\"AUTH_LOGIN\",\"payload\":{\"password\":\"[REDACTED]\"}}",
+                PayloadTracer.formatJsonPayload(json.getBytes(StandardCharsets.UTF_8), defaults));
+
+        assertEquals("json-raw=<unparseable: 4 bytes>",
+                PayloadTracer.formatJsonPayload("{bad".getBytes(StandardCharsets.UTF_8), defaults));
+
+        UUID transferId = new UUID(0x123456789ABCDEF0L, 0x0FEDCBA987654321L);
+        byte[] data = new byte[] {0x0A, (byte) 0xBC, 0x12};
+        assertEquals("transferId=12345678-9abc-def0-0fed-cba987654321 offset=512 chunkLen=3 headHex=0abc12",
+                PayloadTracer.formatBinaryPayload(binaryPayload(transferId, 512L, data), defaults));
+
+        assertEquals("rawHeadHex=01020304",
+                PayloadTracer.formatUnknownPayload(new byte[] {1, 2, 3, 4}, defaults));
+
+        // Shared formatters stay usable while tracing is globally disabled.
+        assertFalse(PayloadTracer.isEnabled());
     }
 
     @Test

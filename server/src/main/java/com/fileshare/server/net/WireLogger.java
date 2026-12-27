@@ -1,5 +1,7 @@
 package com.fileshare.server.net;
 
+import com.fileshare.common.PayloadTracer;
+
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Objects;
@@ -9,13 +11,17 @@ import java.util.function.Consumer;
  * Mandatory wire-level tracer for all outgoing (TX) and incoming (RX) LTV frames.
  *
  * <p>Every sender logs before flushing bytes to the socket and every receiver logs
- * immediately after decoding a frame.
+ * immediately after decoding a frame. Exactly one line is emitted per frame: the payload
+ * section is rendered by {@link PayloadTracer}'s shared formatters, so secrets are redacted,
+ * control characters are escaped, and JSON display is bounded even in default logs. When
+ * payload tracing is enabled (JVM property {@code fileshare.trace.payload} or
+ * {@link PayloadTracer#configure}), the same single line additionally carries the configured
+ * detail (e.g. complete chunk hex dumps). Sink failures never propagate to the transport.
  */
 public final class WireLogger {
 
     public static final Object CONSOLE_LOCK = new Object();
     private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("HH:mm:ss.SSS");
-    private static final int BINARY_HEAD_PREVIEW_BYTES = 16;
 
     private static volatile Consumer<String> sink = WireLogger::defaultPrint;
 
@@ -62,16 +68,9 @@ public final class WireLogger {
         StringBuilder sb = new StringBuilder(160);
         sb.append('[').append(ts).append("] [").append(direction).append("] [").append(peer).append("] ")
                 .append("len=").append(frame.length())
-                .append(" type=0x").append(String.format("%02X", frame.type()));
-
-        if (frame.isJson()) {
-            sb.append(" json=").append(frame.jsonText());
-        } else if (frame.isBinaryChunk()) {
-            sb.append(" uuid=").append(frame.transferId())
-                    .append(" offset=").append(frame.offset())
-                    .append(" chunkLen=").append(frame.chunkLen())
-                    .append(" headHex=").append(frame.chunkHeadHex(BINARY_HEAD_PREVIEW_BYTES));
-        }
+                .append(" type=0x").append(String.format("%02X", frame.type()))
+                .append(' ').append(PayloadTracer.formatPayloadSection(
+                        frame.type(), frame.rawPayload(), PayloadTracer.activeConfig()));
         return sb.toString();
     }
 
@@ -80,7 +79,11 @@ public final class WireLogger {
     }
 
     private static void emit(String line) {
-        sink.accept(line);
+        try {
+            sink.accept(line);
+        } catch (RuntimeException ignored) {
+            // A broken log sink must never break the frame send/receive path.
+        }
     }
 
     private static void defaultPrint(String line) {

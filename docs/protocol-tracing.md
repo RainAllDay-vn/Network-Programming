@@ -1,134 +1,157 @@
-# Opt-in Protocol Payload Tracing (`common` module)
+# Protocol Payload Tracing (`common` module)
 
-Opt-in, UI-agnostic payload-level tracing of LTV protocol frames for all client/server UI
-modes (existing terminal TUI/CLI and the Swing GUI modes). Shared implementation lives in the
-new `common` Maven module (`com.fileshare.common`); client and server keep their existing
-`WireLogger` summary lines untouched.
+Payload-level tracing of LTV protocol frames for every entry mode: client `--ping` CLI, client
+and server terminal TUIs, and the Swing GUI modes. All of these share the same transport
+(`ServerConnection` / `ClientSession`), which emits **exactly one log line per frame** through
+its module's `WireLogger` — the frame TX/RX log points are unchanged and no caller duplicates
+them. The formatting of that line's payload section lives in the shared `common` module
+(`com.fileshare.common.PayloadTracer`), so both sides redact, escape, and truncate identically.
 
 - **No protocol changes.** Tracing only formats what is already on the wire; frame bytes,
   framing rules, and behavior are unchanged.
-- **No default overhead.** Tracing is off by default. Disabled cost is one volatile read per
-  call site guard; no formatting, no copying, no allocation.
-- **Secrets redacted.** See "Redaction" below.
+- **Off by default.** Tracing knobs only take effect with `-Dfileshare.trace.payload=true`
+  (or a programmatic `PayloadTracer.configure(...)`). Default frame logging keeps its
+  existing one-line `[HH:mm:ss.SSS] [TX ->] [peer]` header and the 16-byte binary `headHex`
+  summary.
+- **Secrets redacted even from default logs.** `password` / `token` / `secret` JSON values
+  never appear in any log line, tracing enabled or not.
 
-## Enabling (after integration)
+## Enabling (verified invocation — no code or CLI-flag changes needed)
 
-| Mode | Flags / mechanism |
-|------|-------------------|
-| Client TUI/CLI | proposed CLI flags `--trace-payload`, `--trace-binary-bytes` |
-| Server TUI/CLI | proposed CLI flags `--trace-payload`, `--trace-binary-bytes` |
-| Swing modes | call `PayloadTracer.configure(...)` from a settings/menu action; no CLI needed |
+| Mode | Mechanism |
+|------|-----------|
+| Client TUI/CLI, server TUI/CLI | JVM properties on launch, e.g. `JAVA_TOOL_OPTIONS="-Dfileshare.trace.payload=true" ./run-client.sh` / `./run-server.sh`, or `java -Dfileshare.trace.payload=true -cp ... <MainClass>` |
+| Swing GUI | Same JVM properties (the GUI runs the same transport), or `PayloadTracer.configure(...)` from GUI code |
+| Tests | `PayloadTracer.configure(PayloadTraceConfig...)` / `PayloadTracer.disable()` |
 
-`--trace-payload` enables tracing; `--trace-binary-bytes` additionally replaces the 16-byte
-`headHex` summary of binary chunks with a full hex dump (`hexdump -C` style, capped).
+JVM properties (parsed by `PayloadTracer.configureFromSystemProperties()`, which also runs at
+class initialization; invalid values fall back to defaults and never fail startup):
+
+| Property | Meaning | Default |
+|----------|---------|---------|
+| `fileshare.trace.payload` | `true` enables payload tracing | off |
+| `fileshare.trace.payload.hexdump` | `true` replaces the binary chunk `headHex` summary with a hex dump (`hexdump -C` style) | off |
+| `fileshare.trace.payload.max-dump-bytes` | Cap on dumped chunk bytes; `-1` = complete dump of every chunk | 256 |
+| `fileshare.trace.payload.max-json-chars` | Cap on displayed JSON characters | 2048 |
+
+Example — complete payload logging including full chunk dumps:
+
+```bash
+JAVA_TOOL_OPTIONS="-Dfileshare.trace.payload=true \
+  -Dfileshare.trace.payload.hexdump=true \
+  -Dfileshare.trace.payload.max-dump-bytes=-1" ./run-server.sh --port 9090
+```
 
 ## Output format
 
-One sink call per frame (hex dumps are embedded newlines, so a sink that appends lines stays
-consistent):
+One sink call per frame, so hex dumps (embedded newlines) stay attached to their frame and
+TUI prompt-safe rendering is preserved. The existing one-line header is kept; `len` is the LTV
+frame length N (1 type byte + payload):
 
 ```
-[23:38:29.090] [PAYLOAD TX ->] [server 127.0.0.1:9090] type=0x00 len=103 json={"kind":"REQUEST","reqId":"r1","cmd":"AUTH_LOGIN","payload":{"username":"alice","password":"[REDACTED]"}}
-[23:38:29.091] [PAYLOAD RX <-] [server 127.0.0.1:9090] type=0x01 len=54 transferId=12345678-9abc-def0-0fed-cba987654321 offset=1024 chunkLen=29 headHex=68656c6c6f2062696e61727920636875
-[23:38:29.092] [PAYLOAD RX <-] [server 127.0.0.1:9090] type=0x01 len=54 transferId=... offset=1024 chunkLen=29
+[23:59:39.306] [TX ->] [server 127.0.0.1:9090] len=93 type=0x00 json={"kind":"REQUEST","reqId":"r2","cmd":"HEARTBEAT_PING","payload":{"timestamp":1798390779305}}
+[23:59:39.308] [RX <-] [server 127.0.0.1:9090] len=110 type=0x00 json={"kind":"RESPONSE","reqId":"r2","payload":{"pong":true,...}}
+[00:12:01.001] [TX ->] [conn#1 /127.0.0.1:51000 user=alice] len=54 type=0x01 transferId=12345678-9abc-def0-0fed-cba987654321 offset=1024 chunkLen=29
   00000000  68 65 6c 6c 6f 20 62 69  6e 61 72 79 20 63 68 75  |hello binary chu|
   00000010  6e 6b 20 64 61 74 61 20  68 65 72 65 21           |nk data here!   |
 ```
 
-- `len` is the LTV frame length N (1 type byte + payload), matching `WireLogger`.
-- JSON payloads show the exact wire text; values are truncated per config.
-- Binary chunks show `transferId`, `offset`, `chunkLen`; with `--trace-binary-bytes` a hex
-  dump of the chunk data with an ASCII gutter (non-printables rendered as `.`).
+- JSON payloads show `json=` with the (redacted) payload text; binary chunks show
+  `transferId=` (the wire log previously used `uuid=`; the name now matches the shared
+  formatter), `offset=`, `chunkLen=`, then either `headHex=` (16-byte summary, default) or a
+  full hex dump with an ASCII gutter (non-printables rendered as `.`).
+- The frame direction (`TX ->` / `RX <-`) is in the line header, so dumped bytes are always
+  attributable to a direction even when several connections log concurrently.
+- For direct callers (tests, GUI rendering its own capture) `PayloadTracer.traceTx` /
+  `traceRx` emit a standalone `[PAYLOAD TX ->]` / `[PAYLOAD RX <-]` line through
+  `PayloadTracer`'s own sink; the client/server transports do **not** use this path, which is
+  why no duplicate frame log can occur.
 
 ## Redaction
 
 JSON payloads are parsed before display. If any key anywhere in the tree matches
 (case-insensitive substring) `password`, `token`, or `secret`, the whole payload is
 re-serialized with every matching value replaced by `[REDACTED]` (keys stay visible).
-`AUTH_LOGIN`/`AUTH_REGISTER`/`AUTH_CHANGE_PASSWORD` payloads therefore never display
-credential values. Payloads without secret-like keys are shown as the exact wire text.
+`AUTH_LOGIN` / `AUTH_REGISTER` / `AUTH_CHANGE_PASSWORD` payloads therefore never display
+credential values — in default logs as well as traced logs. Payloads without secret-like keys
+are shown as the exact wire text.
 
 ## Limits (all documented behaviors, none accidental)
 
 1. **Binary chunk data is not redacted** — it is file content; secret scanning applies to
    JSON payloads only. Byte representation (headHex / hex dump) of chunk data is only shown
-   when tracing (and, for full dumps, `--trace-binary-bytes`) is explicitly enabled.
-2. **Unparseable JSON** (`json-raw=` prefix) is shown control-char-escaped and truncated;
-   redaction cannot be applied because there is no parseable tree. Well-formed protocol
-   messages always parse; only malformed/attacker-controlled input hits this path.
-3. **Truncation caps**: JSON display is capped at `maxJsonChars` (default 2048) with a
-   `...( +N chars truncated)` marker; hex dumps at `maxBinaryDumpBytes` (default 256) with a
-   `...( +N bytes truncated)` marker. A 1 MiB JSON frame or 32 KiB chunk never floods the
-   terminal by default.
-4. **Re-serialized redacted JSON** preserves key order but is not guaranteed byte-identical
+   beyond the default summary when tracing (`hexdump=true`) is explicitly enabled.
+2. **Unparseable JSON is never shown.** Malformed JSON cannot be scanned for secrets, so its
+   content is suppressed entirely: the line carries `json-raw=<unparseable: N bytes>`. Only
+   malformed/attacker-controlled input hits this path; well-formed protocol messages always
+   parse.
+3. **Control characters are escaped** in displayed JSON text (C0, DEL, and C1 render as
+   `\n`, `\r`, `\t`, or `\uXXXX`), so a malicious payload cannot inject terminal escapes or
+   forge log lines. Truncation is applied before escaping, so escape sequences never split.
+4. **Truncation caps**: JSON display is capped at `max-json-chars` (default 2048, also in
+   default logs — previously unbounded) with a `...( +N chars truncated)` marker; hex dumps at
+   `max-dump-bytes` (default 256) with a `...( +N bytes truncated)` marker; `-1` lifts the
+   dump cap entirely. A 1 MiB JSON frame or 32 KiB chunk never floods the terminal unless the
+   operator explicitly raises the caps.
+5. **Re-serialized redacted JSON** preserves key order but is not guaranteed byte-identical
    to the wire text (duplicate JSON keys collapse to the last value). Clean payloads show the
    exact wire text.
-5. **Redaction key list is substring-based** on `password`, `token`, `secret` (case-insensitive).
+6. **Redaction key list is substring-based** on `password`, `token`, `secret` (case-insensitive).
    A payload storing a credential under an unrelated key name (e.g. `pwd`) would not be
    redacted; extend `PayloadTracer.isSecretKey` if new fields appear.
-6. **Timestamps are wall-clock** (`HH:mm:ss.SSS`), like `WireLogger`; not monotonic, may
-   reorder across processes.
-7. **Sink thread-safety**: the default sink synchronizes on `PayloadTracer.CONSOLE_LOCK`;
-   custom sinks (Swing) must handle threading themselves (e.g. `invokeLater`).
+7. **Timestamps are wall-clock** (`HH:mm:ss.SSS`); not monotonic, may reorder across processes.
+8. **Sink failures are isolated**: a throwing log sink (TUI, GUI, or test capture) is swallowed
+   by `WireLogger` and `PayloadTracer` and can never break frame send/receive.
+9. **Sink thread-safety**: the default sinks synchronize on the module `WireLogger.CONSOLE_LOCK`
+   (the same lock the TUIs, audit log, and staging manager print under); custom sinks (Swing)
+   must handle threading themselves (e.g. `invokeLater`).
 
 ## Public API (`com.fileshare.common`)
 
 - `LtvProtocol` — shared LTV constants (`TYPE_JSON`, `TYPE_BINARY_CHUNK`, `BINARY_SUBHEADER_BYTES`).
 - `PayloadTraceConfig` — immutable config record (`defaults()`, `withBinaryHexDump(bool)`,
   `withMaxBinaryDumpBytes(int)`, `withMaxJsonChars(int)`).
-- `PayloadTracer` — `isEnabled()`, `configure(config)`, `disable()`, `setSink(Consumer<String>)`,
-  `resetSink()`, `traceTx(peer, frameType, payload)`, `traceRx(peer, frameType, payload)`.
-  `payload` is the N-1 payload bytes (without the 4-byte length and 1-byte type).
+- `PayloadTracer` — `isEnabled()`, `activeConfig()`, `configure(config)`, `disable()`,
+  `configureFromSystemProperties()` (also run at class init), `setSink(Consumer<String>)`,
+  `resetSink()`, `traceTx(peer, frameType, payload)` / `traceRx(peer, frameType, payload)`
+  (standalone `[PAYLOAD ...]` lines), and the shared formatters `formatPayloadSection`,
+  `formatJsonPayload`, `formatBinaryPayload`, `formatUnknownPayload`. `payload` is the N-1
+  payload bytes (without the 4-byte length and 1-byte type).
+- Property name constants: `PayloadTracer.PROP_ENABLED`, `PROP_HEX_DUMP`, `PROP_MAX_DUMP_BYTES`,
+  `PROP_MAX_JSON_CHARS`.
 
-## Integration hooks (require client/server module edits — not done here)
+## Wiring (what actually ships)
 
-1. **Module dependency** (client and server `pom.xml`):
-   ```xml
-   <dependency>
-       <groupId>com.fileshare</groupId>
-       <artifactId>common</artifactId>
-       <version>1.0.0-SNAPSHOT</version>
-   </dependency>
-   ```
-2. **Client TX** — `client/src/main/java/com/fileshare/client/net/ServerConnection.java`,
-   in `sendFrame(LtvFrame)` immediately after `WireLogger.logTx(peerLabel, frame);` (~line 304):
-   ```java
-   if (PayloadTracer.isEnabled()) {
-       PayloadTracer.traceTx(peerLabel, frame.type(), frame.payloadCopy());
-   }
-   ```
-3. **Client RX** — same file, `readerLoop()`, immediately after `WireLogger.logRx(peerLabel, frame);`
-   (~line 328): same two lines with `traceRx`.
-4. **Server TX** — `server/src/main/java/com/fileshare/server/net/ClientSession.java`,
-   in `sendFrame(LtvFrame)` after `WireLogger.logTx(peerLabel(), frame);` (~line 299):
-   same pattern with `peerLabel()`.
-5. **Server RX** — same file, `run()` loop after `WireLogger.logRx(peerLabel(), frame);`
-   (~line 338): same pattern with `traceRx`.
-6. **Client CLI** — `client/src/main/java/com/fileshare/client/ClientMain.java`, argument loop
-   (~lines 29–41): accept `--trace-payload` and `--trace-binary-bytes`; before
-   `new ServerConnection()`:
-   ```java
-   if (tracePayload) {
-       PayloadTracer.configure(PayloadTraceConfig.defaults().withBinaryHexDump(traceBinaryBytes));
-   }
-   ```
-7. **Server CLI** — `server/src/main/java/com/fileshare/server/ServerMain.java`: same flags in
-   `parseArgs`/flag handling (~lines 205–258), `PayloadTracer.configure(...)` before the
-   accept loop / TUI start.
-8. **Swing modes** — after constructing the Swing shell:
-   ```java
-   PayloadTracer.setSink(line -> javax.swing.SwingUtilities.invokeLater(
-           () -> tracePane.append(line + System.lineSeparator())));
-   PayloadTracer.configure(PayloadTraceConfig.defaults().withBinaryHexDump(includeBytes));
-   ```
-   The tracer is UI-agnostic; Swing decides enable/disable and rendering.
-
-The `if (PayloadTracer.isEnabled())` guard keeps the disabled path allocation-free
-(`payloadCopy()` is only evaluated when tracing is on).
+- `client/pom.xml` and `server/pom.xml` depend on `com.fileshare:common`; `run-client.sh` /
+  `run-server.sh` put `common/target/classes` on the classpath (and build it if missing).
+- The four transport log points are the only frame emitters (unchanged call sites):
+  - client TX `ServerConnection.sendFrame` → `WireLogger.logTx`
+  - client RX `ServerConnection.readerLoop` → `WireLogger.logRx`
+  - server TX `ClientSession.sendFrame` → `WireLogger.logTx`
+  - server RX `ClientSession.run` → `WireLogger.logRx`
+- Both `WireLogger` classes build the one-line header themselves and delegate the payload
+  section to `PayloadTracer.formatPayloadSection(..., PayloadTracer.activeConfig())` — with
+  tracing disabled this uses `PayloadTraceConfig.defaults()` (redacted, bounded JSON, binary
+  headHex summary); with tracing enabled it follows the configured knobs.
+- TUI prompt safety comes for free: `ClientTui` / `ServerTui` already wrap
+  `WireLogger.setSink(...)` with `CONSOLE_LOCK` + prompt re-printing, and traced multi-line hex
+  dumps arrive as a single sink call. A GUI that wants the lines in its own pane can use the
+  same `WireLogger.setSink(...)` hook.
 
 ## Tests
 
-`common/src/test/java/com/fileshare/common/PayloadTracerTest.java` — 12 tests covering:
-disabled-by-default, TX/RX direction + exact JSON payload, flat/nested/case-insensitive
-redaction, malformed-JSON fallback, binary summary + opt-in hex dump, both truncation caps,
-unknown frame types, disable toggle, and config validation.
+- `common/src/test/java/com/fileshare/common/PayloadTracerTest.java` — redaction
+  (flat/nested/case-insensitive), control-char escaping (clean and redacted paths), malformed
+  JSON suppression, binary summary vs hex dump, truncation caps, unknown frame types,
+  disable toggle, shared formatter outputs, throwing-sink isolation.
+- `common/src/test/java/com/fileshare/common/PayloadTracerPropertiesTest.java` — property
+  parsing: master switch, hexdump knob, `-1` complete-dump sentinel, capped dumps, JSON cap,
+  invalid-value fallbacks, knobs ignored while disabled.
+- `client/src/test/java/com/fileshare/client/net/WireLoggerPayloadTest.java` — default-log
+  redaction and bounding, `transferId=` naming, single traced line with complete dump,
+  throwing sink, plus an end-to-end loopback run of `ServerConnection` (TX login redacted,
+  RX chunk dumped, exactly one line per frame).
+- `server/src/test/java/com/fileshare/server/net/ServerWireLoggerPayloadTest.java` — server
+  mirror: RX login redaction, TX chunk hex dump, bounded JSON, sink isolation.
+- A manual smoke test (`JAVA_TOOL_OPTIONS=-Dfileshare.trace.payload=true ./run-server.sh` +
+  `./run-client.sh --ping`) shows the lines above on both processes.

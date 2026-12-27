@@ -24,6 +24,15 @@ import java.util.function.Consumer;
  * there is no default overhead. Call sites should additionally guard with
  * {@link #isEnabled()} to avoid extracting payload bytes when tracing is off.
  *
+ * <p><b>Enabling via JVM properties:</b> at class initialization and via
+ * {@link #configureFromSystemProperties()}, tracing is enabled when
+ * {@code -Dfileshare.trace.payload=true} is set; the {@link #PROP_HEX_DUMP},
+ * {@link #PROP_MAX_DUMP_BYTES} ({@code -1} = complete dump) and {@link #PROP_MAX_JSON_CHARS}
+ * knobs tune the detail level. Invalid values fall back to defaults. The client/server
+ * {@code WireLogger}s reuse {@link #formatPayloadSection} with {@link #activeConfig()}, so the
+ * same redaction/escaping/caps apply to the single per-frame wire log even when this tracer's
+ * own {@code traceTx}/{@code traceRx} lines are not used.
+ *
  * <p><b>Output format</b> (one sink call per frame; hex dumps are embedded newlines):
  * <pre>
  * [HH:mm:ss.SSS] [PAYLOAD TX -&gt;] [peer] type=0x00 len=42 json={"kind":"REQUEST",...}
@@ -61,6 +70,72 @@ public final class PayloadTracer {
      */
     public static boolean isEnabled() {
         return config != null;
+    }
+
+    /**
+     * Returns the active configuration; {@link PayloadTraceConfig#defaults()} while tracing is
+     * disabled, so shared formatters always have valid limits.
+     */
+    public static PayloadTraceConfig activeConfig() {
+        PayloadTraceConfig current = config;
+        return current != null ? current : PayloadTraceConfig.defaults();
+    }
+
+    /** Master switch: {@code -Dfileshare.trace.payload=true} enables payload tracing. */
+    public static final String PROP_ENABLED = "fileshare.trace.payload";
+    /** {@code -Dfileshare.trace.payload.hexdump=true} replaces the chunk headHex with a hex dump. */
+    public static final String PROP_HEX_DUMP = "fileshare.trace.payload.hexdump";
+    /**
+     * {@code -Dfileshare.trace.payload.max-dump-bytes=N} caps dumped chunk bytes;
+     * {@code -1} means a complete dump of every chunk.
+     */
+    public static final String PROP_MAX_DUMP_BYTES = "fileshare.trace.payload.max-dump-bytes";
+    /** {@code -Dfileshare.trace.payload.max-json-chars=N} caps displayed JSON characters. */
+    public static final String PROP_MAX_JSON_CHARS = "fileshare.trace.payload.max-json-chars";
+
+    static {
+        configureFromSystemProperties();
+    }
+
+    /**
+     * Configures the tracer from JVM system properties, so terminal and GUI entry modes can
+     * enable payload tracing without code or launcher changes: {@code java
+     * -Dfileshare.trace.payload=true ...}. Invalid or out-of-range knob values fall back to
+     * their defaults instead of failing application startup.
+     */
+    public static void configureFromSystemProperties() {
+        if (Boolean.parseBoolean(System.getProperty(PROP_ENABLED, "false"))) {
+            configure(configFromSystemProperties());
+        } else {
+            disable();
+        }
+    }
+
+    private static PayloadTraceConfig configFromSystemProperties() {
+        boolean hexDump = Boolean.parseBoolean(System.getProperty(PROP_HEX_DUMP, "false"));
+        int maxDumpBytes = parseIntProp(PROP_MAX_DUMP_BYTES, 256);
+        if (maxDumpBytes == -1) {
+            maxDumpBytes = Integer.MAX_VALUE;
+        } else if (maxDumpBytes < 0) {
+            maxDumpBytes = 256;
+        }
+        int maxJsonChars = parseIntProp(PROP_MAX_JSON_CHARS, 2048);
+        if (maxJsonChars < 1) {
+            maxJsonChars = 2048;
+        }
+        return new PayloadTraceConfig(hexDump, maxDumpBytes, maxJsonChars);
+    }
+
+    private static int parseIntProp(String key, int defaultValue) {
+        String raw = System.getProperty(key);
+        if (raw == null || raw.isBlank()) {
+            return defaultValue;
+        }
+        try {
+            return Integer.parseInt(raw.trim());
+        } catch (NumberFormatException e) {
+            return defaultValue;
+        }
     }
 
     /**
@@ -110,8 +185,20 @@ public final class PayloadTracer {
         if (current == null) {
             return;
         }
-        String line = formatLine(direction, peer, frameType, payload, current);
-        sink.accept(line);
+        byte[] safePayload = payload != null ? payload : new byte[0];
+        String line;
+        try {
+            line = formatLine(direction, peer, frameType, safePayload, current);
+        } catch (RuntimeException e) {
+            line = "[" + LocalTime.now().format(TIME_FMT) + "] [PAYLOAD " + direction + "] ["
+                    + normalizePeer(peer) + "] type=0x" + String.format("%02X", frameType)
+                    + " len=" + (1 + safePayload.length) + " <trace-format-error>";
+        }
+        try {
+            sink.accept(line);
+        } catch (RuntimeException ignored) {
+            // A broken log sink must never break the frame send/receive path.
+        }
     }
 
     private static String formatLine(
@@ -121,44 +208,54 @@ public final class PayloadTracer {
                 .append("] [").append(normalizePeer(peer)).append("] ")
                 .append("type=0x").append(String.format("%02X", frameType))
                 .append(" len=").append(1 + payload.length);
-        if (frameType == LtvProtocol.TYPE_JSON) {
-            appendJsonPayload(sb, payload, cfg);
-        } else if (frameType == LtvProtocol.TYPE_BINARY_CHUNK) {
-            appendBinarySummary(sb, payload, cfg);
-        } else {
-            int head = Math.min(16, payload.length);
-            sb.append(" rawHeadHex=").append(hex(payload, 0, head));
-        }
+        sb.append(' ').append(formatPayloadSection(frameType, payload, cfg));
         return sb.toString();
     }
 
-    private static void appendJsonPayload(StringBuilder sb, byte[] payload, PayloadTraceConfig cfg) {
+    /**
+     * Formats the payload section of one frame log line (no leading space). Shared by
+     * {@code traceTx}/{@code traceRx} and the client/server {@code WireLogger}s so every
+     * renderer redacts, escapes, and truncates identically.
+     */
+    public static String formatPayloadSection(byte frameType, byte[] payload, PayloadTraceConfig cfg) {
+        if (frameType == LtvProtocol.TYPE_JSON) {
+            return formatJsonPayload(payload, cfg);
+        }
+        if (frameType == LtvProtocol.TYPE_BINARY_CHUNK) {
+            return formatBinaryPayload(payload, cfg);
+        }
+        return formatUnknownPayload(payload, cfg);
+    }
+
+    /**
+     * Formats a Type 0x00 payload as {@code json=...} (secret values redacted, control
+     * characters escaped, truncated to the configured cap). Unparseable JSON never shows
+     * content: {@code json-raw=<unparseable: N bytes>}.
+     */
+    public static String formatJsonPayload(byte[] payload, PayloadTraceConfig cfg) {
         String raw = new String(payload, StandardCharsets.UTF_8);
         JsonNode tree;
         try {
             tree = JSON_MAPPER.readTree(raw);
         } catch (JsonProcessingException e) {
-            sb.append(" json-raw=").append(truncateChars(escapeControlChars(raw), cfg.maxJsonChars()));
-            return;
+            // Unparseable JSON cannot be scanned for secrets, so its content is never shown.
+            return "json-raw=<unparseable: " + payload.length + " bytes>";
         }
         if (containsSecretKey(tree)) {
             redactSecrets(tree);
-            sb.append(" json=").append(truncateChars(tree.toString(), cfg.maxJsonChars()));
-        } else {
-            sb.append(" json=").append(truncateChars(raw, cfg.maxJsonChars()));
+            raw = tree.toString();
         }
+        return "json=" + escapeControlChars(truncateChars(raw, cfg.maxJsonChars()));
     }
 
-    private static String truncateChars(String text, int maxChars) {
-        if (text.length() <= maxChars) {
-            return text;
-        }
-        return text.substring(0, maxChars) + "...(+" + (text.length() - maxChars) + " chars truncated)";
-    }
-
-    private static void appendBinarySummary(StringBuilder sb, byte[] payload, PayloadTraceConfig cfg) {
+    /**
+     * Formats a Type 0x01 payload as {@code transferId=... offset=... chunkLen=...} plus either
+     * a 16-byte {@code headHex=} summary or a full hex dump (config-dependent). Returns an empty
+     * string for payloads too short to contain the binary subheader.
+     */
+    public static String formatBinaryPayload(byte[] payload, PayloadTraceConfig cfg) {
         if (payload.length < LtvProtocol.BINARY_SUBHEADER_BYTES) {
-            return;
+            return "";
         }
         ByteBuffer buf = ByteBuffer.wrap(payload);
         long msb = buf.getLong();
@@ -166,7 +263,8 @@ public final class PayloadTracer {
         long offset = buf.getLong();
         int chunkLen = payload.length - LtvProtocol.BINARY_SUBHEADER_BYTES;
         UUID transferId = new UUID(msb, lsb);
-        sb.append(" transferId=").append(transferId)
+        StringBuilder sb = new StringBuilder(96);
+        sb.append("transferId=").append(transferId)
                 .append(" offset=").append(offset)
                 .append(" chunkLen=").append(chunkLen);
         if (cfg.includeBinaryHexDump()) {
@@ -175,6 +273,22 @@ public final class PayloadTracer {
             int head = Math.min(16, chunkLen);
             sb.append(" headHex=").append(hex(payload, LtvProtocol.BINARY_SUBHEADER_BYTES, head));
         }
+        return sb.toString();
+    }
+
+    /**
+     * Formats an unknown frame type payload as {@code rawHeadHex=...} (first 16 bytes).
+     */
+    public static String formatUnknownPayload(byte[] payload, PayloadTraceConfig cfg) {
+        int head = Math.min(16, payload.length);
+        return "rawHeadHex=" + hex(payload, 0, head);
+    }
+
+    private static String truncateChars(String text, int maxChars) {
+        if (text.length() <= maxChars) {
+            return text;
+        }
+        return text.substring(0, maxChars) + "...(+" + (text.length() - maxChars) + " chars truncated)";
     }
 
     private static void appendHexDump(StringBuilder sb, byte[] payload, int chunkLen, PayloadTraceConfig cfg) {
@@ -224,12 +338,16 @@ public final class PayloadTracer {
         for (int i = 0; i < text.length(); i++) {
             char c = text.charAt(i);
             switch (c) {
-                case '\\' -> sb.append("\\\\");
-                case '"' -> sb.append("\\\"");
                 case '\n' -> sb.append("\\n");
                 case '\r' -> sb.append("\\r");
                 case '\t' -> sb.append("\\t");
-                default -> sb.append(c);
+                default -> {
+                    if (c < 0x20 || (c >= 0x7F && c <= 0x9F)) {
+                        sb.append(String.format("\\u%04X", (int) c));
+                    } else {
+                        sb.append(c);
+                    }
+                }
             }
         }
         return sb.toString();
