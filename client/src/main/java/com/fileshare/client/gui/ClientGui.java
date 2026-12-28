@@ -1261,6 +1261,7 @@ public final class ClientGui extends JFrame {
 
     private void addRow(JPanel panel, int row, List<JComponent> cells) {
         GridBagConstraints gc = new GridBagConstraints();
+        gc.gridx = 0;
         gc.gridy = row;
         gc.insets = new Insets(2, 4, 2, 4);
         gc.anchor = GridBagConstraints.LINE_START;
