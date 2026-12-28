@@ -11,6 +11,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_DIR="$(dirname "$SCRIPT_DIR")"
 DATA_DIR="${DEMO_DATA_DIR:-$HOME/netprog-demo}"
 PORT="${DEMO_PORT:-9090}"
+# The app default (1.5) squeezes the login fields to nothing at this window size.
+FONT_SCALE="${DEMO_FONT_SCALE:-1.2}"
 ROLE="${1:-}"
 
 case "$ROLE" in
@@ -42,5 +44,6 @@ printf '\033]0;LOG %s\007' "$NAME"
 MAC_OPTS=()
 [[ "$(uname)" == Darwin ]] && MAC_OPTS=("-Xdock:name=$NAME")
 
-exec java ${MAC_OPTS[@]+"${MAC_OPTS[@]}"} -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -cp "$CP" "$SCRIPT_DIR/DemoSplit.java" \
+exec java ${MAC_OPTS[@]+"${MAC_OPTS[@]}"} "-Dfileshare.gui.fontScale=$FONT_SCALE" \
+    -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -cp "$CP" "$SCRIPT_DIR/DemoSplit.java" \
     "$ROLE" "$NAME" "$SLOT" "${ARGS[@]}"
