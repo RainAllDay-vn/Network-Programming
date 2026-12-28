@@ -21,7 +21,8 @@ import java.util.UUID;
  *
  * <p>Each accessor mirrors one {@code ServerTui} operator table with the exact same
  * derivation rules (user labels, actor labels, endpoint, counts, audit limit parsing)
- * so the GUI and the TUI always show the same operator-visible data.
+ * so the GUI and the TUI show the same operator-visible data. The one addition is that
+ * the transfers table also lists running downloads, which the TUI does not.
  */
 public class ServerGuiData {
 
@@ -38,16 +39,23 @@ public class ServerGuiData {
     public record LockRow(long groupId, String path, int activeReaders, boolean writeLocked) {
     }
 
-    /** One row of the active staged-uploads table. */
+    public enum TransferDirection { UPLOAD, DOWNLOAD }
+
+    /** One row of the active-transfers table; bytes are received (upload) or sent (download). */
     public record TransferRow(
+            TransferDirection direction,
             UUID transferId,
             String connId,
             String username,
             long groupId,
             String relativePath,
-            long receivedBytes,
-            long declaredFileSize,
+            long transferredBytes,
+            long fileSize,
             long idleMs) {
+
+        public int percent() {
+            return fileSize <= 0 ? 100 : (int) (transferredBytes * 100 / fileSize);
+        }
     }
 
     /** Aggregated server summary, mirroring the TUI {@code status} output. */
@@ -125,6 +133,7 @@ public class ServerGuiData {
         if (uploadStagingManager != null) {
             for (UploadStagingManager.ActiveUploadSummary u : uploadStagingManager.activeUploads()) {
                 rows.add(new TransferRow(
+                        TransferDirection.UPLOAD,
                         u.transferId(),
                         u.connId(),
                         u.username(),
@@ -133,6 +142,22 @@ public class ServerGuiData {
                         u.receivedBytes(),
                         u.declaredFileSize(),
                         u.idleMs()));
+            }
+        }
+        long now = System.currentTimeMillis();
+        for (ClientSession s : server.registry().snapshot()) {
+            ClientSession.DownloadProgress d = s.downloadProgress();
+            if (d != null) {
+                rows.add(new TransferRow(
+                        TransferDirection.DOWNLOAD,
+                        d.transferId(),
+                        s.connId(),
+                        s.username(),
+                        d.groupId(),
+                        d.relativePath(),
+                        d.sentBytes(),
+                        d.fileSize(),
+                        Math.max(0L, now - d.lastActivityMillis())));
             }
         }
         return rows;

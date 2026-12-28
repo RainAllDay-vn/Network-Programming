@@ -50,6 +50,7 @@ public final class ClientSession implements Runnable, AutoCloseable {
     private volatile OutputStream out;
     private volatile ActiveDownload activeDownload;
     private DownloadHandle activeDownloadHandle;
+    private volatile DownloadProgress downloadProgress;
 
     public ClientSession(
             String connId,
@@ -147,6 +148,16 @@ public final class ClientSession implements Runnable, AutoCloseable {
                     ? ConnectionState.CONNECTED
                     : ConnectionState.NEGOTIATED;
         }
+    }
+
+    /** Progress of the download being streamed, or {@code null} when there is none. */
+    public DownloadProgress downloadProgress() {
+        return downloadProgress;
+    }
+
+    /** Published by the download streamer after every chunk; {@code null} when it ends. */
+    public void reportDownloadProgress(DownloadProgress progress) {
+        this.downloadProgress = progress;
     }
 
     public boolean hasActiveDownload() {
@@ -406,6 +417,15 @@ public final class ClientSession implements Runnable, AutoCloseable {
             long groupId,
             AtomicBoolean aborted,
             Future<?> future) {
+    }
+
+    public record DownloadProgress(
+            UUID transferId,
+            long groupId,
+            String relativePath,
+            long sentBytes,
+            long fileSize,
+            long lastActivityMillis) {
     }
 
     private record DownloadHandle(

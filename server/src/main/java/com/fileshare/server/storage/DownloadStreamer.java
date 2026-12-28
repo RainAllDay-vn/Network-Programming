@@ -120,6 +120,7 @@ public final class DownloadStreamer {
             if (currentOffset >= prep.fileSize()) {
                 return; // 0 chunks for 0-byte file or offset == fileSize
             }
+            reportProgress(session, prep, currentOffset);
 
             byte[] buf = new byte[CHUNK_SIZE];
             ByteBuffer bb = ByteBuffer.wrap(buf);
@@ -139,6 +140,7 @@ public final class DownloadStreamer {
                     LtvFrame chunk = LtvFrame.binaryChunk(prep.transferId(), currentOffset, buf, 0, toSend);
                     session.sendFrame(chunk);
                     currentOffset += toSend;
+                    reportProgress(session, prep, currentOffset);
 
                     if (perChunkDelayMs > 0 && !abort.get()) {
                         try {
@@ -153,7 +155,19 @@ public final class DownloadStreamer {
                     }
                 }
             }
+        } finally {
+            session.reportDownloadProgress(null);
         }
+    }
+
+    private static void reportProgress(ClientSession session, PreparedDownload prep, long sentBytes) {
+        session.reportDownloadProgress(new ClientSession.DownloadProgress(
+                prep.transferId(),
+                prep.groupId(),
+                prep.relativePath(),
+                sentBytes,
+                prep.fileSize(),
+                System.currentTimeMillis()));
     }
 
     public record PreparedDownload(

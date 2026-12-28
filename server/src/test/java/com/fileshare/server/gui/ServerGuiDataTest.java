@@ -154,14 +154,38 @@ class ServerGuiDataTest {
 
         assertEquals(1, rows.size());
         ServerGuiData.TransferRow row = rows.get(0);
+        assertEquals(ServerGuiData.TransferDirection.UPLOAD, row.direction());
+        assertEquals(41, row.percent());
         assertEquals("conn-x", row.connId());
         assertEquals("alice", row.username());
         assertEquals(group.groupId(), row.groupId());
         assertEquals("/report.bin", row.relativePath());
-        assertEquals(512L, row.receivedBytes());
-        assertEquals(1234L, row.declaredFileSize());
+        assertEquals(512L, row.transferredBytes());
+        assertEquals(1234L, row.fileSize());
         assertTrue(row.idleMs() >= 0L);
         assertNotNull(row.transferId(), "transfer id must mirror the staged upload");
+    }
+
+    @Test
+    void transferRowsIncludeRunningDownloadsUntilTheyEnd() throws Exception {
+        try (Socket client = new Socket("127.0.0.1", server.actualPort())) {
+            awaitRegisteredSession(2_000L);
+            var session = server.registry().snapshot().get(0);
+            java.util.UUID transferId = java.util.UUID.randomUUID();
+            session.reportDownloadProgress(new com.fileshare.server.net.ClientSession.DownloadProgress(
+                    transferId, group.groupId(), "/big.bin", 50L, 200L, System.currentTimeMillis()));
+
+            ServerGuiData data = new ServerGuiData(server, tempDir, lockManager, uploadStagingManager);
+            List<ServerGuiData.TransferRow> rows = data.transferRows();
+            assertEquals(1, rows.size());
+            assertEquals(ServerGuiData.TransferDirection.DOWNLOAD, rows.get(0).direction());
+            assertEquals(transferId, rows.get(0).transferId());
+            assertEquals("/big.bin", rows.get(0).relativePath());
+            assertEquals(25, rows.get(0).percent());
+
+            session.reportDownloadProgress(null);
+            assertTrue(data.transferRows().isEmpty());
+        }
     }
 
     @Test

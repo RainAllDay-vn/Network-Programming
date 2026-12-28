@@ -47,7 +47,7 @@ import java.util.concurrent.TimeUnit;
  */
 public final class ServerGui {
 
-    public static final int DEFAULT_REFRESH_INTERVAL_MS = 2_000;
+    public static final int DEFAULT_REFRESH_INTERVAL_MS = 1_000;
     public static final int CONSOLE_MAX_LINES = 2_000;
 
     private static final DateTimeFormatter TS_FMT =
@@ -178,7 +178,7 @@ public final class ServerGui {
         tabs.addTab("Locks", new JScrollPane(table(locksModel = model(
                 "GROUP_ID", "PATH", "READERS", "WRITE_LOCKED"))));
         tabs.addTab("Transfers", new JScrollPane(table(transfersModel = model(
-                "TRANSFER_ID", "CONN_ID", "USER", "GROUP", "PATH", "PROGRESS", "IDLE_MS"))));
+                "DIRECTION", "PROGRESS", "USER", "PATH", "GROUP", "CONN_ID", "TRANSFER_ID", "IDLE_MS"))));
         auditModel = model("TIME", "ACTOR", "ACTION", "TARGET", "GROUP", "OUTCOME", "CODE", "DETAIL");
         JPanel auditPanel = new JPanel(new BorderLayout(4, 4));
         JPanel auditControls = new JPanel();
@@ -282,10 +282,11 @@ public final class ServerGui {
         fillModel(locksModel, snapshot.locks(), row -> new Object[]{
                 row.groupId(), row.path(), row.activeReaders(), row.writeLocked()});
         fillModel(transfersModel, snapshot.transfers(), row -> new Object[]{
-                shortId(row.transferId()), row.connId(), row.username(), row.groupId(),
-                row.relativePath(),
-                TuiStyle.formatBytes(row.receivedBytes()) + "/" + TuiStyle.formatBytes(row.declaredFileSize()),
-                row.idleMs()});
+                row.direction(),
+                row.percent() + "% (" + TuiStyle.formatBytes(row.transferredBytes()) + "/"
+                        + TuiStyle.formatBytes(row.fileSize()) + ")",
+                row.username(), row.relativePath(), row.groupId(), row.connId(),
+                shortId(row.transferId()), row.idleMs()});
         fillModel(auditModel, snapshot.audit(), row -> new Object[]{
                 TS_FMT.format(ZonedDateTime.ofInstant(
                         java.time.Instant.ofEpochMilli(row.timestamp()), ZoneId.systemDefault())),

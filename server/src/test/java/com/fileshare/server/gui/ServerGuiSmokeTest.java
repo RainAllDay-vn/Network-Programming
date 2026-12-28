@@ -162,7 +162,7 @@ class ServerGuiSmokeTest {
             assertEquals(1, gui.transfersTable().getModel().getRowCount());
             TableModel transfers = gui.transfersTable().getModel();
             assertEquals("alice", transfers.getValueAt(0, 2));
-            assertEquals("512 B/1.2 KB", transfers.getValueAt(0, 5));
+            assertEquals("41% (512 B/1.2 KB)", transfers.getValueAt(0, 1));
 
             TableModel audit = gui.auditTable().getModel();
             assertEquals(1, audit.getRowCount());
