@@ -24,6 +24,7 @@ public final class ClientMain {
         String host = DEFAULT_HOST;
         int port = DEFAULT_PORT;
         boolean oneShotPing = false;
+        boolean guiRequested = false;
         Boolean forceColor = null;
 
         for (int i = 0; i < args.length; i++) {
@@ -33,11 +34,18 @@ public final class ClientMain {
                 port = Integer.parseInt(args[++i]);
             } else if ("--ping".equals(args[i])) {
                 oneShotPing = true;
+            } else if ("--gui".equals(args[i])) {
+                guiRequested = true;
             } else if ("--no-color".equals(args[i])) {
                 forceColor = Boolean.FALSE;
             } else if ("--color".equals(args[i])) {
                 forceColor = Boolean.TRUE;
             }
+        }
+
+        if (guiRequested) {
+            com.fileshare.client.gui.GuiLauncher.launch(host, port);
+            return;
         }
 
         try (ServerConnection connection = new ServerConnection()) {

@@ -378,16 +378,16 @@ public final class TransferManager {
         Objects.requireNonNull(connection, "connection");
         Objects.requireNonNull(transferId, "transferId");
 
+        // Cancel the local receive loop first: the blocked pollChunk must wake up
+        // right away, without waiting for the server's abort round-trip.
+        ServerConnection.BinaryChunkInbox inbox = activeDownloads.get(transferId);
+        if (inbox != null) {
+            inbox.pushAborted(transferId, "TRANSFER_ABORTED", "Download aborted by client.");
+        }
+
         ObjectNode payload = JsonCodec.newObject();
         payload.put("transferId", transferId.toString());
-        Envelope resp = connection.sendRequest("FILE_DOWNLOAD_ABORT", payload);
-        if (resp.isOk()) {
-            ServerConnection.BinaryChunkInbox inbox = activeDownloads.get(transferId);
-            if (inbox != null) {
-                inbox.pushAborted(transferId, "TRANSFER_ABORTED", "Download aborted by client.");
-            }
-        }
-        return resp;
+        return connection.sendRequest("FILE_DOWNLOAD_ABORT", payload);
     }
 
     private DownloadResult downloadAttempt(

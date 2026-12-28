@@ -31,8 +31,9 @@ Deterministic-transcript tips:
   `[##--------] 25% (16777216/67108864 bytes)` milestone lines instead of redrawing one colored
   line, and table headers stay plain text.
 - Passwords typed at interactive prompts (e.g. `login` with the password omitted) are not echoed
-  at all (JDK console `readPassword`). They appear in the TUI wire logs only as JSON — fine for a
-  closed lab net.
+  at all (JDK console `readPassword`). Wire logs never display credential values either —
+  `password`/`token`/`secret` JSON fields always show as `[REDACTED]`
+  ([docs/protocol-tracing.md](protocol-tracing.md)).
 - Client commands are case-insensitive keywords; every command also has a numeric shortcut
   (type `help` inside the client to see all 40 commands).
 

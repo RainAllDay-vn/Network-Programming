@@ -166,7 +166,7 @@ class LtvFramingAndCodecTest {
         String line = WireLogger.formatFrame("TX ->", "conn#1", frame);
         assertTrue(line.contains("len=28"));
         assertTrue(line.contains("type=0x01"));
-        assertTrue(line.contains("uuid=" + transferId));
+        assertTrue(line.contains("transferId=" + transferId));
         assertTrue(line.contains("offset=512"));
         assertTrue(line.contains("chunkLen=3"));
         assertTrue(line.contains("headHex=0abc12"));
