@@ -1,0 +1,73 @@
+\chapter{Key Mechanisms}
+
+\section{Accounts and access control}
+
+Passwords are never stored. The server keeps a SHA-256~\cite{sha} hash of the password combined with a random
+value, the \emph{salt}, that differs for each user, so two users with the same password have
+different hashes. Passwords are also hidden in all log output.
+
+All permission checks run on the server. The client disables some actions for
+convenience, but the server does not rely on that: a modified client gains nothing. Membership is
+checked again when an upload completes, so a user removed from the group during an upload cannot
+still add the file.
+
+Paths sent by clients are checked too. A path that tries to leave the group's folder, for
+example by using ``\texttt{..}'', is rejected. This keeps groups separate from each other and
+protects the rest of the server's disk.
+
+\section{Large files}
+
+A file is read, sent and written one 32~KiB chunk at a time, so memory use does not grow with file
+size. The upload limit is 100~MiB by default and can be changed by the operator.
+
+An upload first goes to a temporary area that users cannot see, and the file is moved into the
+group folder in one step after verification. Other members therefore see either the
+complete file or nothing. An upload that stays silent for 30 seconds is discarded, so
+abandoned transfers do not accumulate.
+
+\section{Conflicting operations}\label{sec:locks}
+
+Problems arise when users act on the same content simultaneously, for example when the admin deletes
+a folder while a member is downloading from it. The server prevents this with locks on paths: reading takes
+a \emph{shared} lock, which many users can hold together, and changing takes an \emph{exclusive}
+lock. Locks respect the folder hierarchy, so a folder cannot be deleted while a file anywhere inside it
+is being downloaded. Table~\ref{tab:locks} gives examples.
+
+\begin{table}[H]
+\centering\small
+\caption[Effect of a running download on other operations]{Effect of a running download of \texttt{/docs/a.pdf} on other operations.}\label{tab:locks}
+\begin{tabularx}{\textwidth}{@{}Y L{2.2cm} L{5.2cm}@{}}
+\toprule
+Another user wants to \dots & Result & Reason\\
+\midrule
+download the same file & Allowed & Shared locks are compatible\\
+list the folder \texttt{/docs} & Allowed & Reading only\\
+upload \texttt{/docs/b.pdf} & Allowed & Different path\\
+rename, move or delete \texttt{/docs/a.pdf} & Refused & File is in use\\
+delete the folder \texttt{/docs} & Refused & Contains a file in use\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+An operation that cannot get its lock fails immediately with a clear error instead of waiting. The user can
+try again, and since no operation ever waits for a lock, deadlock is impossible. An
+upload needs its exclusive lock only for the short final step. If that step meets a
+conflict, the server keeps the uploaded data for a short time, so the protocol allows a client to repeat only the last
+request. Our own client does not do this yet; the user has to upload again.
+
+The price of this approach is an occasional refusal of a harmless request. Listing a folder, for
+instance, can fail if something inside it is being changed at that very moment; repeating the request succeeds.
+
+\section{Notifications}
+
+When something changes in a group, the server sends an event to the affected users who are online.
+Events cover membership, invitations, and changes to files and folders. They are also stored, each with an increasing number. After login the client asks for
+everything after the last number it has seen, so users learn what happened while they were away. The
+server keeps the 1\,000 most recent events in total.
+
+\section{Activity log}
+
+The server records each request with its time, user, action, target and result. Refused and
+failed requests are logged as well, because these matter most when investigating a problem. Only the
+handshake and connection checks are left out, as they carry no user activity. The operator can read the log in
+the server console.

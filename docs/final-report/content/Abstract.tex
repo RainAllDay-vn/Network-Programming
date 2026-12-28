@@ -1,0 +1,21 @@
+\chapter*{Abstract}
+\markboth{Abstract}{Abstract}
+
+Small teams often share files through chat applications or open network folders. Files get scattered,
+anyone with access can overwrite someone else's work, and a transfer that breaks halfway may leave a
+damaged file behind.
+
+This report presents a file sharing system organised around groups. Each group has its own folders on
+a central server. Members browse, upload and download, while one group admin decides who joins and is
+the only person who can change or remove existing files. Client and server communicate through an
+application protocol that we designed directly on TCP sockets. A single connection carries commands,
+replies, notifications and file data.
+
+The system provides all 18 functions required by the course. Files are sent in small chunks and
+verified with a checksum, interrupted downloads can be resumed, and operations that conflict with each
+other are refused. Of 366 automated tests, 360 passed, two were skipped and four failed for reasons that
+lie in the tests themselves. The main limitation is that connections are not encrypted, so the system is
+meant for trusted networks.
+
+\medskip
+\textbf{Keywords}\quad Network programming, TCP sockets, application protocol, file sharing.

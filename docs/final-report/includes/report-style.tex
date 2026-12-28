@@ -1,0 +1,60 @@
+\usepackage{lmodern}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc}
+\definecolor{teal}{HTML}{007974}
+\definecolor{mist}{HTML}{EAF3F4}
+\definecolor{rust}{HTML}{AC462D}
+\definecolor{ink}{HTML}{17324D}
+\definecolor{grid}{HTML}{D6DFE6}
+\hypersetup{hidelinks}
+\setlength{\headheight}{20pt}
+\addtolength{\topmargin}{-8pt}
+\setlength{\parskip}{.44\baselineskip}
+\setlength{\parindent}{0pt}
+\setlength{\intextsep}{11pt plus 2pt minus 2pt}
+\setlength{\emergencystretch}{2em}
+\setcounter{tocdepth}{1}
+\setcounter{secnumdepth}{2}
+\renewcommand{\arraystretch}{1.23}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\captionsetup{font=small,labelfont={bf,color=ink},labelsep=period}
+\captionsetup[table]{position=top,skip=6pt}
+\titleformat{\chapter}[display]{\bfseries\color{ink}}
+  {\large\textcolor{teal}{\MakeUppercase{\chaptertitlename}\enspace\thechapter}}{5pt}
+  {\huge}[\vspace{4pt}\titlerule]
+\titlespacing*{\chapter}{0pt}{0pt}{12pt}
+\titleformat{\section}{\Large\bfseries\color{ink}}{\thesection}{.7em}{}
+\titleformat{\subsection}{\large\bfseries\color{teal}}{\thesubsection}{.6em}{}
+\titlespacing*{\section}{0pt}{12pt}{4pt}
+\renewcommand{\chaptermark}[1]{\markboth{#1}{}}
+\fancypagestyle{plain}{
+ \fancyhf{}
+ \fancyhead[LE,RO]{\small\color{ink}\nouppercase{\leftmark}}
+ \fancyhead[LO,RE]{\small\textcolor{teal}{\textbf{HUST}\enspace / \enspace SoICT}}
+ \fancyfoot[RO,LE]{\small\textbf{\thepage}}
+ \fancyfoot[LO,RE]{\small\coursetitle\enspace / \enspace \projecttitle}
+ \renewcommand{\headrulewidth}{.4pt}
+ \renewcommand{\footrulewidth}{.4pt}}
+\pagestyle{plain}
+\raggedbottom
+\tikzset{box/.style={draw=ink!40,rounded corners=3pt,fill=ink!4,
+ align=center,inner sep=7pt,font=\sffamily\small,text=ink},
+ focus/.style={box,draw=teal,fill=mist},
+ flow/.style={-{Stealth[length=5pt]},thick,ink!75},
+ tag/.style={font=\sffamily\footnotesize,text=ink,align=center}}
+\setlist{noitemsep,topsep=2pt}
+
+% Styles for the architecture, frame, state and sequence diagrams.
+\tikzset{>={Stealth[length=5pt]},
+ blk/.style={draw=ink!60,thick,rounded corners=3pt,fill=ink!4,align=center,
+  font=\sffamily\small,text=ink,inner sep=5pt},
+ grn/.style={blk,draw=teal,fill=mist},
+ cell/.style={draw=ink!60,thick,align=center,minimum height=1.05cm,
+  font=\sffamily\small,text=ink,inner sep=3pt},
+ part/.style={blk,font=\sffamily\small\bfseries,minimum width=2.7cm,minimum height=0.75cm},
+ life/.style={dashed,ink!35},
+ req/.style={->,thick,ink},
+ res/.style={->,thick,dashed,ink},
+ evt/.style={->,thick,color=rust},
+ lab/.style={midway,above,font=\sffamily\footnotesize,inner sep=2pt},
+ note/.style={draw=grid,fill=white,font=\sffamily\footnotesize,text=ink,align=center,inner sep=3pt}}

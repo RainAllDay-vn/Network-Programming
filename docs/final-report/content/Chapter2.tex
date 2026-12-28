@@ -1,0 +1,68 @@
+\chapter{Requirements}
+
+\section{Users and roles}
+
+A person's rights depend on whether they are logged in and on their role in the group they are
+working with. The same user can be the admin of one group and an ordinary member of another.
+Table~\ref{tab:roles} summarises the rights.
+
+\begin{table}[H]
+\centering\small
+\caption[What each role may do]{What each role may do.}\label{tab:roles}
+\begin{tabularx}{\textwidth}{@{}L{3.6cm}Y@{}}
+\toprule
+Role & Rights\\
+\midrule
+Guest (not logged in) & Register an account and log in.\\
+Logged-in user & See the list of groups, create a group, ask to join a group, answer invitations.\\
+Group member & Everything in the group that does not alter existing content: browse, search,
+download, create folders, upload new files, see the member list, leave.\\
+Group admin & All member rights except leaving. Also approve join requests, invite and remove members, rename, move,
+copy, delete and overwrite files and folders, hand the admin role to another member, delete the group.\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Each group has exactly one admin, initially the user who created it. The admin cannot simply leave,
+because the group would have nobody to manage it; the role must first be handed over.
+
+\section{Functional requirements}
+
+Table~\ref{tab:req} lists the 18 functions required by the course and how the system provides each.
+
+\begin{small}
+\begin{longtable}{@{}r L{5.0cm} r L{8.5cm}@{}}
+\caption[Course requirements and how they are met]{Course requirements and how they are met.}\label{tab:req}\\
+\toprule
+\# & Requirement & Pts & How it is met\\
+\midrule
+\endfirsthead
+\toprule
+\# & Requirement & Pts & How it is met\\
+\midrule
+\endhead
+\bottomrule
+\endlastfoot
+1 & Data streaming & 1 & Length-prefixed frames over TCP; files sent as a stream of chunks\\
+2 & Socket I/O on the server & 2 & A listening socket and one worker thread per connection\\
+3 & Account registration and management & 2 & Unique usernames, salted password hashes, password change\\
+4 & Login and session management & 2 & Each connection moves through defined states and is bound to one user\\
+5 & Access control & 2 & Login and group role checked on the server before each operation\\
+6 & Create a sharing group & 1 & The creator becomes the admin\\
+7 & List groups & 1 & All groups, or only the user's own, with the user's role\\
+8 & List group members & 1 & Member list with roles, visible to members\\
+9 & Join request and approval & 2 & The admin is notified and accepts or rejects\\
+10 & Invitation and approval & 2 & The invited user is notified and accepts or rejects\\
+11 & Leave a group & 1 & Access ends at once; running transfers are stopped\\
+12 & Remove a member & 1 & Admin only; the removed user and the others are notified\\
+13 & List folder contents & 2 & Type, size, author and modification time, plus search\\
+14 & Upload and download files & 2 & Verified with a SHA-256 checksum in both directions\\
+15 & Large files & 2 & 32~KiB chunks, progress display, resumable downloads\\
+16 & File operations & 2 & Rename, delete, copy, move\\
+17 & Folder operations & 3 & Create, rename, delete, copy, move, including all contents\\
+18 & Activity log & 1 & Permanent record of who did what, when, and with what result\\
+\end{longtable}
+\end{small}
+
+Beyond this list, the system also provides real-time notifications, replay of notifications missed
+while offline, file search, and an operator console for the server.

@@ -1,0 +1,36 @@
+\chapter{Conclusion and Future Work}
+
+\section{Achievements}
+
+The system provides all 18 functions required by the course. Its core is an application protocol
+designed for this project, which carries commands, notifications and file data over a single TCP connection.
+Files are verified in both directions, incomplete uploads never become visible, downloads can be
+resumed, and conflicting operations are refused rather than allowed to damage data.
+
+The project also taught us where the effort goes in network programming. Sending bytes was the easy
+part. Most of the work went into what happens when things go wrong: connections that break during a
+transfer, users who lose access halfway through an operation, and requests that arrive in an
+unexpected order.
+
+\section{Limitations}\label{sec:limits}
+
+\begin{itemize}
+  \item \textbf{No encryption.} Passwords and files cross the network in readable form, so the system
+        should only be used on a trusted network.
+  \item \textbf{Fast password hash.} Salted SHA-256 is quick to compute, which also helps an attacker who
+        obtains the stored hashes. Algorithms made for passwords are deliberately slow.
+  \item \textbf{A few errors end the connection.} A reply above 1~MiB, or a file name that the server's operating
+        system does not allow, closes the connection instead of returning an error (Section~\ref{sec:faults}).
+  \item \textbf{Uploads cannot be resumed.} An interrupted upload starts again from the beginning.
+  \item \textbf{Limited scale.} One thread per connection, CSV files that are rewritten on each change,
+        and a single server suit small groups, not a large organisation.
+  \item \textbf{One transfer at a time per connection.} A client cannot upload and download
+        simultaneously.
+\end{itemize}
+
+\section{Future work}
+
+The most important next step is to encrypt connections with TLS and adopt a dedicated password
+hashing algorithm such as Argon2~\cite{argon}. After that, resumable uploads could reuse the offset mechanism that
+downloads already have, and a database could replace the CSV files. Useful additions for users would
+be file version history, storage quotas and more than one admin per group.

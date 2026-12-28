@@ -1,0 +1,533 @@
+\chapter{Protocol Design}\label{sec:protocol}
+
+This chapter specifies the complete protocol. Sections~\ref{sec:framing} to \ref{sec:flows} explain how it works:
+frames, message schemas, connection states and the main message flows. The remaining sections list every request,
+event and error code, with the schema and all the ways it can fail.
+
+\section{Transport and framing}\label{sec:framing}
+
+The protocol runs on TCP~\cite{tcp}, because commands and file contents must arrive complete and in order. With
+UDP we would have had to rebuild retransmission, ordering and flow control ourselves.
+
+TCP delivers a stream of bytes, not messages. One read may return half a message or
+several at once. The protocol therefore wraps every message in a frame that states its own length
+(Figure~\ref{fig:frame}). The receiver reads the length, then reads exactly that many bytes, and is
+then positioned at the start of the next frame.
+
+\begin{figure}[htb]
+\centering
+\begin{tikzpicture}
+  \node[cell,minimum width=3.2cm,fill=ink!14] (a) at (0,0) {\textbf{Length}\\4 bytes};
+  \node[cell,minimum width=2.4cm,fill=ink!24,right=0pt of a] (b) {\textbf{Type}\\1 byte};
+  \node[cell,minimum width=8.0cm,fill=codebackground,right=0pt of b] (c) {\textbf{Payload}\\JSON message, or part of a file};
+  \node[font=\sffamily\small,anchor=west] at (-1.6,-1.15) {Payload when the type is \emph{file data}:};
+  \node[cell,minimum width=4.2cm,fill=teal!12] (d) at (0.5,-2.1) {\textbf{Transfer ID}\\16 bytes};
+  \node[cell,minimum width=3.2cm,fill=teal!12,right=0pt of d] (e) {\textbf{Offset}\\8 bytes};
+  \node[cell,minimum width=6.2cm,fill=codebackground,right=0pt of e] (f) {\textbf{File bytes}\\1 byte to 32~KiB};
+\end{tikzpicture}
+\caption[Frame layout]{Frame layout. The length counts the type byte and the payload; numbers are big-endian.}\label{fig:frame}
+\end{figure}
+
+There are two frame types. \textbf{Control frames} carry a JSON~\cite{json} message, which is easy to read and
+extend. \textbf{File data frames} carry raw bytes: putting file contents inside JSON would
+require a text encoding such as Base64, which adds about a third to the size. Each file data frame names
+its transfer and its position in the file, so the receiver can detect missing or misplaced data.
+
+A frame may not exceed 1~MiB. The limit stops a faulty or hostile client from announcing a huge
+length and exhausting the server's memory. A frame that breaks the rules ends the connection,
+because the receiver can no longer know where the next frame begins.
+
+\Needspace{12\baselineskip}
+Every message in either direction is one frame. All numbers are big-endian.
+
+\begin{biglist}{@{}L{2.6cm}L{2.0cm}L{\dimexpr\textwidth-4.6cm-4\tabcolsep\relax}@{}}
+\caption[Fields of a frame]{Fields of a frame.}\label{tab:p-frame}\\
+\toprule Field & Size & Meaning and limits\\\midrule\endfirsthead
+\toprule Field & Size & Meaning and limits\\\midrule\endhead
+\bottomrule\endfoot\bottomrule\endlastfoot
+Length $N$ & 4 bytes & Number of bytes after this field, so type and payload together. $1 \le N \le 1\,048\,576$\\
+Type & 1 byte & \f{0x00} control message, \f{0x01} file data. No other value is valid\\
+Payload, type \f{0x00} & $N-1$ bytes & One JSON object in UTF-8\\
+Payload, type \f{0x01} & $N-1$ bytes & Transfer ID (16-byte UUID), offset (8 bytes, $\ge 0$), then 1 to 32\,768 bytes of the file\\
+\end{biglist}
+
+For example, the five bytes \f{hello} at offset 0 of a transfer are sent as follows. The length is
+$1+16+8+5=30$, or \f{1E} in hexadecimal.
+
+\begin{lstlisting}[style=proto,columns=fixed,basewidth=0.5em]
+00 00 00 1E | 01   | 6E DB EB ... 54 90 F7  | 00 00 00 00 00 00 00 00 | 68 65 6C 6C 6F
+length      | type | transfer ID (16 bytes) | offset                  | file bytes
+\end{lstlisting}
+
+%=====================================================================
+\Needspace{16\baselineskip}
+\section{Message schemas}\label{sec:format}
+
+Control messages come in three kinds. A \textbf{request} is sent by the client and names a command. A
+\textbf{response} is the server's answer to one request and holds either a result or an error.
+An \textbf{event} is sent by the server on its own initiative, for example when a new file appears in a group.
+
+\begin{lstlisting}[style=proto]
+Request:   { "kind":"REQUEST",  "reqId":Text, "cmd":Text, "payload":Object }
+Success:   { "kind":"RESPONSE", "reqId":Text, "payload":Object }
+Error:     { "kind":"RESPONSE", "reqId":Text, "error":{ "code":Text, "message":Text } }
+Event:     { "kind":"EVENT", "event":Text, "eventId":Id, "payload":Object }
+\end{lstlisting}
+
+All fields are required, except that a request may leave out \f{payload}, and the event \msg{TRANSFER_FAILED} has no
+\f{eventId}. The client chooses \f{reqId}, and the server repeats it, so each response can be matched to its request even when events
+arrive in between. The error \f{code} is a fixed name for the program; the \f{message} explains the problem to people.
+The fields of \f{payload} depend on the command or event and use these types:
+
+\begin{itemize}
+  \item \textbf{Id}: positive integer given by the server. \textbf{Int}: integer. \textbf{Bool}: \f{true} or \f{false}.
+  \item \textbf{Time}: integer, milliseconds since 1 January 1970 (UTC).
+  \item \textbf{Text}: string. \textbf{Uuid}: string of 36 characters. \textbf{Sha256}: string of 64 hexadecimal digits.
+  \item \textbf{Path}: string such as \f{/docs/report.pdf}, starting at the group's root folder \f{/}. Each name has 1--128 characters.
+  \item \textbf{Role}: \f{ADMIN}, \f{MEMBER} or \f{NONE}. \textbf{Status}: \f{PENDING}, \f{ACCEPTED}, \f{REJECTED} or \f{CANCELLED}.
+\end{itemize}
+
+An optional field that is absent or \f{null} takes its default value. Unknown fields inside \f{payload} are ignored.
+
+%=====================================================================
+\section{Connection states}\label{sec:states}
+
+Every connection is in one of four states (Figure~\ref{fig:fsm}), and the state determines which
+commands the server accepts (Table~\ref{tab:p-states}).
+
+\begin{figure}[htb]
+\centering
+\begin{tikzpicture}[st/.style={blk,font=\sffamily\small\bfseries,minimum width=2.5cm,inner sep=3pt,minimum height=0.9cm}]
+  \node[st] (d) at (0,0) {Disconnected};
+  \node[st] (c) at (4.1,0) {Connected};
+  \node[st] (n) at (8.6,0) {Negotiated};
+  \node[st,draw=teal,fill=teal!10] (a) at (12.8,0) {Authenticated};
+  \draw[->,thick] (d)--(c) node[lab]{connect};
+  \draw[->,thick] (c)--(n) node[lab]{handshake};
+  \draw[->,thick] ([yshift=5pt]n.east)--([yshift=5pt]a.west) node[lab]{login};
+  \draw[->,thick] ([yshift=-5pt]a.west)--([yshift=-5pt]n.east) node[midway,below,font=\sffamily\footnotesize]{logout};
+  \draw[->,thick,gray] (a.south) -- ++(0,-0.75) -| (d.south);
+  \draw[thick,gray] (n.south) -- ++(0,-0.75);
+  \draw[thick,gray] (c.south) -- ++(0,-0.75);
+  \node[font=\sffamily\footnotesize,gray] at (6.3,-1.45) {connection closed or protocol error};
+\end{tikzpicture}
+\caption[States of a connection]{States of a connection.}\label{fig:fsm}
+\end{figure}
+
+\begin{biglist}{@{}L{4.0cm}L{3.5cm}L{3.0cm}L{\dimexpr\textwidth-10.5cm-6\tabcolsep\relax}@{}}
+\caption[What the server accepts in each state]{What the server accepts in each state. A refusal does not close the connection.}\label{tab:p-states}\\
+\toprule Message from the client & Connected & Negotiated & Authenticated\\\midrule\endfirsthead
+\toprule Message from the client & Connected & Negotiated & Authenticated\\\midrule\endhead
+\bottomrule\endfoot\bottomrule\endlastfoot
+\msg{HELLO}, \msg{HEARTBEAT_PING} & Accepted & Accepted & Accepted\\
+\msg{AUTH_REGISTER}, \msg{AUTH_LOGIN} & \f{HANDSHAKE_REQUIRED} & Accepted & \f{ALREADY_AUTHENTICATED}\\
+The other 34 commands & \f{HANDSHAKE_REQUIRED} & \f{UNAUTHENTICATED} & Accepted\\
+Unknown command & \f{UNKNOWN_COMMAND} & \f{UNKNOWN_COMMAND} & \f{UNKNOWN_COMMAND}\\
+File data & \multicolumn{2}{L{6.9cm}}{Event \msg{TRANSFER_FAILED} with code \f{UNAUTHENTICATED}} & Accepted\\
+\end{biglist}
+
+Registering only creates the account; logging in is a separate step. A successful login binds
+the user to the connection, so later requests carry no credentials, and the client cannot
+claim to be somebody else. When the connection closes, the server cancels its transfers and discards
+unfinished uploads.
+
+%=====================================================================
+\Needspace{14\baselineskip}
+\section{Main message flows}\label{sec:flows}
+
+In the figures, solid lines are requests and file data, dashed lines are responses, and red marks errors and events.
+
+\subsection{Connecting and logging in}
+
+The first request must be \msg{HELLO}, in which both sides confirm the protocol version. A failed step does not cost
+the connection: the client can correct the input and try again (Figure~\ref{fig:login}).
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+  \node[part] at (0,0) {Client};
+  \node[part] at (9,0) {Server};
+  \draw[life] (0,-0.42)--(0,-10.04);
+  \draw[life] (9,-0.42)--(9,-10.04);
+  \draw[req] (0,-1.19)--(9,-1.19) node[lab]{\msg{HELLO} (version 1)};
+  \draw[res,color=rust] (9,-1.83)--(0,-1.83) node[lab]{\msg{UNSUPPORTED_VERSION}; the connection stays open};
+  \draw[req] (0,-2.47)--(9,-2.47) node[lab]{\msg{HELLO} (version 2)};
+  \draw[res] (9,-3.11)--(0,-3.11) node[lab]{version 2, size limits};
+  \node[note] at (9,-3.72) {state: Negotiated};
+  \draw[req] (0,-4.48)--(9,-4.48) node[lab]{\msg{GROUP_LIST}};
+  \draw[res,color=rust] (9,-5.12)--(0,-5.12) node[lab]{\msg{UNAUTHENTICATED}};
+  \draw[req] (0,-5.76)--(9,-5.76) node[lab]{\msg{AUTH_LOGIN} (wrong password)};
+  \draw[res,color=rust] (9,-6.40)--(0,-6.40) node[lab]{\msg{INVALID_CREDENTIALS}};
+  \draw[req] (0,-7.04)--(9,-7.04) node[lab]{\msg{AUTH_LOGIN} (correct password)};
+  \draw[res] (9,-7.68)--(0,-7.68) node[lab]{user ID and name};
+  \node[note] at (9,-8.29) {state: Authenticated};
+  \draw[req] (0,-9.05)--(9,-9.05) node[lab]{\msg{EVENT_SYNC} (last event seen)};
+  \draw[res] (9,-9.69)--(0,-9.69) node[lab]{missed events};
+\end{tikzpicture}
+\caption[Connecting and logging in, with failures]{Connecting and logging in, with a failure at each step. Red dashed lines are error responses.}\label{fig:login}
+\end{figure}
+
+
+\subsection{Joining a group}
+
+Alice is told about the request, and Bob about the decision, as soon as it happens (Figure~\ref{fig:join}). A request can
+be decided only once; a second review is refused. Invitations work the same way with the roles reversed.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[y=0.84cm]
+  \node[part] at (0,0) {Bob}; \node[part] at (6.2,0) {Server}; \node[part] at (12.4,0) {Alice (admin)};
+  \foreach \x in {0,6.2,12.4} \draw[life] (\x,-0.42)--(\x,-5.9);
+  \draw[req] (0,-1.1)--(6.2,-1.1) node[lab]{\msg{GROUP_JOIN_REQ}};
+  \draw[res] (6.2,-1.9)--(0,-1.9) node[lab]{response: pending};
+  \draw[evt] (6.2,-2.3)--(12.4,-2.3) node[lab]{event: join requested};
+  \draw[req] (12.4,-3.4)--(6.2,-3.4) node[lab]{\msg{GROUP_JOIN_REVIEW} (accept)};
+  \draw[res] (6.2,-4.3)--(12.4,-4.3) node[lab]{response: accepted};
+  \draw[evt] (6.2,-4.7)--(0,-4.7) node[lab]{event: join accepted};
+  \draw[evt] (6.2,-5.5)--(12.4,-5.5) node[lab]{event: member joined};
+\end{tikzpicture}
+\caption[Join request and approval]{Join request and approval. Other online members also receive the last event.}\label{fig:join}
+\end{figure}
+
+\subsection{Uploading a file}
+
+The client first announces the file, so the server can refuse early. It then streams the chunks without waiting for a
+reply to each one, and finally sends the checksum of the whole file (Figure~\ref{fig:upload}). The
+server publishes the file only if size and checksum match.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[y=0.84cm]
+  \node[part] at (0,0) {Uploader}; \node[part] at (6.2,0) {Server}; \node[part] at (12.4,0) {Other members};
+  \foreach \x in {0,6.2,12.4} \draw[life] (\x,-0.42)--(\x,-7.6);
+  \draw[req] (0,-1.1)--(6.2,-1.1) node[lab]{\msg{FILE_UPLOAD_INIT} (path, size)};
+  \node[note] at (6.2,-1.75) {check role, size and destination};
+  \draw[res] (6.2,-2.65)--(0,-2.65) node[lab]{transfer ID, chunk size};
+  \draw[req,color=teal] (0,-3.4)--(6.2,-3.4) node[lab]{file data, offset 0};
+  \draw[req,color=teal] (0,-4.0)--(6.2,-4.0) node[lab]{file data, offset 32\,768, \dots};
+  \draw[req] (0,-4.9)--(6.2,-4.9) node[lab]{\msg{FILE_UPLOAD_FINISH} (checksum)};
+  \node[note] at (6.2,-5.6) {compare size and checksum, then publish};
+  \draw[res] (6.2,-6.6)--(0,-6.6) node[lab]{response: stored};
+  \draw[evt] (6.2,-7.2)--(12.4,-7.2) node[lab]{event: file added};
+\end{tikzpicture}
+\caption[Uploading a file]{Uploading a file.}\label{fig:upload}
+\end{figure}
+
+Each phase can fail in its own way (Figure~\ref{fig:upfail}). File data has no response, so an error in the middle
+phase is reported by the event \msg{TRANSFER_FAILED}. In no case do other members see an incomplete file.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[y=0.84cm]
+  \node[part] at (0,0) {Client};
+  \node[part] at (9,0) {Server};
+  \draw[life] (0,-0.42)--(0,-10.55);
+  \draw[life] (9,-0.42)--(9,-10.55);
+  \draw[req] (0,-1.19)--(9,-1.19) node[lab]{\msg{FILE_UPLOAD_INIT} (name in use)};
+  \draw[res,color=rust] (9,-1.83)--(0,-1.83) node[lab]{\msg{ALREADY_EXISTS}; no data was sent};
+  \draw[req] (0,-2.77)--(9,-2.77) node[lab]{\msg{FILE_UPLOAD_INIT} (free name)};
+  \draw[res] (9,-3.41)--(0,-3.41) node[lab]{transfer ID, chunk size};
+  \draw[req,color=teal] (0,-4.05)--(9,-4.05) node[lab]{file data with a wrong offset};
+  \draw[evt] (9,-4.69)--(0,-4.69) node[lab]{event: \msg{TRANSFER_FAILED} (\msg{INVALID_OFFSET})};
+  \node[note] at (9,-5.30) {close the upload, delete its data};
+  \draw[req] (0,-6.06)--(9,-6.06) node[lab]{\msg{FILE_UPLOAD_FINISH}};
+  \draw[res,color=rust] (9,-6.70)--(0,-6.70) node[lab]{\msg{INVALID_TRANSFER}};
+  \draw[req] (0,-7.64)--(9,-7.64) node[lab]{\msg{FILE_UPLOAD_INIT} (start again)};
+  \draw[res] (9,-8.28)--(0,-8.28) node[lab]{new transfer ID, chunk size};
+  \draw[req,color=teal] (0,-8.92)--(9,-8.92) node[lab]{all file data};
+  \draw[req] (0,-9.56)--(9,-9.56) node[lab]{\msg{FILE_UPLOAD_FINISH} (checksum)};
+  \draw[res,color=rust] (9,-10.20)--(0,-10.20) node[lab]{\msg{HASH_MISMATCH}; the file is not published};
+\end{tikzpicture}
+\caption[An upload that fails in three ways]{An upload that is refused at the start, interrupted by wrong data, and rejected at the end.}\label{fig:upfail}
+\end{figure}
+
+
+\subsection{Downloading and resuming}
+
+The client sends the path and a starting offset, so an interrupted download can continue where it stopped
+(Figure~\ref{fig:download}). At the end the client computes the checksum over the \emph{complete} file. If the file on the
+server changed in the meantime, the checksum differs and the client starts again from offset 0.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[y=0.84cm]
+  \node[part] at (0,0) {Client}; \node[part] at (8,0) {Server};
+  \foreach \x in {0,8} \draw[life] (\x,-0.42)--(\x,-6.1);
+  \draw[req] (0,-1.1)--(8,-1.1) node[lab]{\msg{FILE_DOWNLOAD_INIT} (path, offset 0)};
+  \draw[res] (8,-1.8)--(0,-1.8) node[lab]{transfer ID, file size, checksum};
+  \draw[req,color=teal] (8,-2.4)--(0,-2.4) node[lab]{file data \dots};
+  \node[note] at (4,-3.05) {interrupted after $n$ bytes; client keeps the partial file};
+  \draw[req] (0,-4.0)--(8,-4.0) node[lab]{\msg{FILE_DOWNLOAD_INIT} (path, offset $n$)};
+  \draw[req,color=teal] (8,-4.7)--(0,-4.7) node[lab]{remaining file data};
+  \node[note] at (0,-5.5) {verify whole file, then save};
+\end{tikzpicture}
+\caption[A download that is interrupted and then resumed]{A download that is interrupted and then resumed.}\label{fig:download}
+\end{figure}
+
+%=====================================================================
+\Needspace{14\baselineskip}
+\section{Requests}\label{sec:requests}
+
+The protocol has 38 requests, R1 to R38. Each description gives the fields of \f{payload} in the request and in the reply,
+the events the request causes, and its failures, grouped by error code. Failures shared by many requests are listed once
+in Table~\ref{tab:p-common}; the line \emph{Common} names the ones that apply. The server checks S1 to S3 first, then G1
+to G4, then the rest, and reports only the first failure it finds.
+
+\begin{biglist}{@{}L{0.7cm}L{6.6cm}L{\dimexpr\textwidth-7.3cm-4\tabcolsep\relax}@{}}
+\caption[Common failures]{Common failures. Words in italics are filled in by the server.}\label{tab:p-common}\\
+\toprule ID & Scenario & Error code and message\\\midrule\endfirsthead
+\toprule ID & Scenario & Error code and message\\\midrule\endhead
+\bottomrule\endfoot\bottomrule\endlastfoot
+S1 & The handshake has not been completed & \errcode{HANDSHAKE\_\allowbreak{}REQUIRED}\newline \errtext{HELLO handshake required before calling \textit{command}.}\\
+S2 & Not logged in & \errcode{UNAUTHENTICATED}\newline \errtext{Authentication required before calling \textit{command}.}\\
+S3 & Already logged in on this connection & \errcode{ALREADY\_\allowbreak{}AUTHENTICATED}\newline \errtext{Already logged in as \textquotesingle{}\textit{username}\textquotesingle{}. Logout first.}\\
+G1 & \texttt{groupId} missing, not an integer, zero or negative & \errcode{BAD\_\allowbreak{}REQUEST}\newline \errtext{\textit{command} requires positive numeric \textquotesingle{}groupId\textquotesingle{}.}\\
+G2 & The group does not exist, or was deleted & \errcode{NOT\_\allowbreak{}FOUND}\newline \errtext{Group not found: \textit{groupId}}\\
+G3 & The user is not a member & \errcode{FORBIDDEN\_\allowbreak{}NOT\_\allowbreak{}MEMBER}\newline \errtext{Only approved members of group \textit{groupId} can perform \textit{command}.}\\
+G4 & The user is not the admin, whether a member or an outsider & \errcode{FORBIDDEN\_\allowbreak{}NOT\_\allowbreak{}ADMIN}\newline \errtext{Only Group Admin can perform \textit{command}.}\\
+P & A path has a part named \f{.} or \f{..}, contains a backslash or a zero character, or would leave the group's folder in another way & \errcode{INVALID\_PATH}\newline\errtext{Path traversal segment is not allowed: \textit{part}}\newline\errtext{Path contains illegal characters.}\newline\errtext{Path escapes group workspace root.}\\
+D & The server cannot read or write its storage & \errcode{INTERNAL\_ERROR}\newline\errtext{\textit{reason}}\\
+\end{biglist}
+
+We checked the descriptions by sending raw frames, valid and invalid, to a running server and comparing the answers. A
+dagger~(\dag) marks failures taken from the program logic only, because they need exact timing or damaged storage. For
+most requests, D was not provoked either.
+
+\input{content/Chapter4-Requests}
+
+%=====================================================================
+\Needspace{14\baselineskip}
+\section{File data}\label{sec:data}
+
+File data frames have no request number and are not confirmed one by one. During an upload the client sends
+them after the reply to \msg{FILE_UPLOAD_INIT}; during a download the server sends them after the reply to
+\msg{FILE_DOWNLOAD_INIT}. Offsets must be consecutive, starting at 0 or at the resume offset. If something goes wrong, the server sends
+the event \msg{TRANSFER_FAILED} with one of the codes below.
+
+\begin{biglist}{@{}L{\dimexpr\textwidth-9.9cm-4\tabcolsep\relax}L{4.1cm}L{5.8cm}@{}}
+\caption[All cases for file data]{All cases for file data.}\label{tab:p-data}\\
+\toprule Situation & \msg{TRANSFER_FAILED} code & Effect\\\midrule\endfirsthead
+\toprule Situation & \msg{TRANSFER_FAILED} code & Effect\\\midrule\endhead
+\bottomrule\endfoot\bottomrule\endlastfoot
+\multicolumn{3}{@{}l}{\textbf{Upload: client to server}}\\
+Expected offset, within the announced size & None & Data stored; no answer is sent\\
+Sender is not logged in & \err{UNAUTHENTICATED} & Data ignored\\
+Unknown transfer ID: no upload open, already ended, or opened on another connection & \err{INVALID_TRANSFER} & Data ignored; an upload that is open continues\\
+Offset is not the next one expected: gap, repetition or wrong order & \err{INVALID_OFFSET} & Upload closed, data deleted\\
+More bytes than announced & \err{SIZE_MISMATCH} & Upload closed, data deleted\\
+Server cannot store the data\,\dag & \err{INTERNAL_ERROR} & Upload closed, data deleted\\
+No data for 30 seconds & \err{TRANSFER_TIMEOUT} & Upload closed, data deleted. The server looks for such uploads every 5 seconds\\
+User logs out, leaves the group or is removed from it & \err{TRANSFER_ABORTED} & Upload closed, data deleted\\
+More data arrives after the upload was closed & \err{INVALID_TRANSFER} & One event for each late frame\\
+Connection lost & None & Upload closed, data deleted; nobody is told\\
+\midrule
+\multicolumn{3}{@{}l}{\textbf{Download: server to client}}\\
+Normal & None & Frames until the end of the file. There is no end message: the client counts bytes against \f{fileSize}\\
+User logs out, leaves the group or is removed from it & \err{TRANSFER_ABORTED} & Sending stops, lock released\\
+Server cannot read the file\,\dag & \err{INTERNAL_ERROR} & Sending stops, lock released\\
+Connection lost & None & Sending stops, lock released. The client keeps the partial file and can resume\\
+\end{biglist}
+
+A client can send other requests while a download is running, since the server sends the file in the background. Replies
+and events then arrive between file data frames, but each frame is always complete.
+
+After a download the client compares size and checksum. If the checksum differs after a \emph{resumed} download, it deletes
+the partial file and downloads once more from the start. If the server refuses the resume offset
+(\f{INVALID_OFFSET}) because the file has become shorter, it does the same. If a complete download does not match, it
+reports \f{HASH_MISMATCH} to the user.
+
+%=====================================================================
+\Needspace{14\baselineskip}
+\section{Events}\label{sec:events}
+
+Only the server sends events, and the client does not answer them. An event is stored first and then sent to every
+connection of the recipient. A user who was offline fetches missed events with \msg{EVENT_SYNC} after the next login. The
+server keeps the latest 1\,000 events of all users together. \msg{TRANSFER_FAILED} is never stored, because it is meaningless once the
+connection is gone. All fields in Table~\ref{tab:p-events} are always present.
+
+\begin{lstlisting}[style=proto]
+server: {"kind":"EVENT","event":"JOIN_ACCEPTED","eventId":6,
+          "payload":{"joinRequestId":3,"groupId":1,"groupName":"Network Team"}}
+server: {"kind":"EVENT","event":"TRANSFER_FAILED",
+          "payload":{"transferId":"6840d89b-...","direction":"UPLOAD","code":"INVALID_OFFSET",
+                     "message":"Expected offset 0, got 3."}}
+\end{lstlisting}
+
+\begin{biglist}{@{}L{0.7cm}L{5.0cm}L{3.5cm}L{\dimexpr\textwidth-9.2cm-6\tabcolsep\relax}@{}}
+\caption[All 21 events]{All 21 events. Below each name is the request that causes it.}\label{tab:p-events}\\
+\toprule No. & Event and cause & Sent to & Payload\\\midrule\endfirsthead
+\toprule No. & Event and cause & Sent to & Payload\\\midrule\endhead
+\bottomrule\endfoot\bottomrule\endlastfoot
+\multicolumn{4}{@{}l}{\textbf{Groups and members}}\\*
+E1 & \texttt{GROUP\_\allowbreak{}UPDATED}\newline \texttt{GROUP\_\allowbreak{}UPDATE} & All other members of the group & \texttt{groupId} Id, \texttt{groupName} Text, \texttt{description} Text, \texttt{byUser} Text\\
+E2 & \texttt{GROUP\_\allowbreak{}DELETED}\newline \texttt{GROUP\_\allowbreak{}DELETE} & All other members the group had & \texttt{groupId} Id, \texttt{groupName} Text, \texttt{byUser} Text\\
+E3 & \texttt{GROUP\_\allowbreak{}MEMBER\_\allowbreak{}JOINED}\newline \texttt{GROUP\_\allowbreak{}JOIN\_\allowbreak{}REVIEW} or \texttt{GROUP\_\allowbreak{}INVITE\_\allowbreak{}RESPOND} with \texttt{ACCEPT} & All members except the new one, including the admin & \texttt{groupId} Id, \texttt{groupName} Text, \texttt{userId} Id, \texttt{username} Text, \texttt{byUser} Text\\
+E4 & \texttt{GROUP\_\allowbreak{}MEMBER\_\allowbreak{}LEFT}\newline \texttt{GROUP\_\allowbreak{}LEAVE} & The remaining members & \texttt{groupId} Id, \texttt{groupName} Text, \texttt{userId} Id, \texttt{username} Text\\
+E5 & \texttt{GROUP\_\allowbreak{}MEMBER\_\allowbreak{}REMOVED}\newline \texttt{GROUP\_\allowbreak{}KICK} & The removed user and all remaining members, including the admin & \texttt{groupId} Id, \texttt{groupName} Text, \texttt{userId} Id, \texttt{username} Text, \texttt{byUser} Text\\
+E6 & \texttt{GROUP\_\allowbreak{}ADMIN\_\allowbreak{}TRANSFERRED}\newline \texttt{GROUP\_\allowbreak{}TRANSFER\_\allowbreak{}ADMIN} & All members, including the old admin & \texttt{groupId} Id, \texttt{groupName} Text, \texttt{previousAdminUserId} Id, \texttt{newAdminUserId} Id, \texttt{newAdminUsername} Text\\
+\addlinespace
+\multicolumn{4}{@{}l}{\textbf{Join requests}}\\*
+E7 & \texttt{JOIN\_\allowbreak{}REQUESTED}\newline \texttt{GROUP\_\allowbreak{}JOIN\_\allowbreak{}REQ} & The admin & \texttt{joinRequestId} Id, \texttt{groupId} Id, \texttt{groupName} Text, \texttt{applicantUserId} Id, \texttt{applicantUsername} Text, \texttt{message} Text\\
+E8 & \texttt{JOIN\_\allowbreak{}CANCELLED}\newline \texttt{GROUP\_\allowbreak{}JOIN\_\allowbreak{}CANCEL} & The admin & \texttt{joinRequestId} Id, \texttt{groupId} Id, \texttt{groupName} Text, \texttt{applicantUserId} Id, \texttt{applicantUsername} Text\\
+E9 & \texttt{JOIN\_\allowbreak{}ACCEPTED}\newline \texttt{GROUP\_\allowbreak{}JOIN\_\allowbreak{}REVIEW} with \texttt{ACCEPT} & The applicant & \texttt{joinRequestId} Id, \texttt{groupId} Id, \texttt{groupName} Text\\
+E10 & \texttt{JOIN\_\allowbreak{}REJECTED}\newline \texttt{GROUP\_\allowbreak{}JOIN\_\allowbreak{}REVIEW} with \texttt{REJECT} & The applicant & \texttt{joinRequestId} Id, \texttt{groupId} Id, \texttt{groupName} Text\\
+\addlinespace
+\multicolumn{4}{@{}l}{\textbf{Invitations}}\\*
+E11 & \texttt{INVITE\_\allowbreak{}RECEIVED}\newline \texttt{GROUP\_\allowbreak{}INVITE} & The invited user & \texttt{inviteId} Id, \texttt{groupId} Id, \texttt{groupName} Text, \texttt{inviterUsername} Text, \texttt{message} Text\\
+E12 & \texttt{INVITE\_\allowbreak{}ACCEPTED}\newline \texttt{GROUP\_\allowbreak{}INVITE\_\allowbreak{}RESPOND} with \texttt{ACCEPT} & The admin & \texttt{inviteId} Id, \texttt{groupId} Id, \texttt{groupName} Text, \texttt{inviteeUserId} Id, \texttt{inviteeUsername} Text\\
+E13 & \texttt{INVITE\_\allowbreak{}REJECTED}\newline \texttt{GROUP\_\allowbreak{}INVITE\_\allowbreak{}RESPOND} with \texttt{REJECT} & The admin & \texttt{inviteId} Id, \texttt{groupId} Id, \texttt{groupName} Text, \texttt{inviteeUserId} Id, \texttt{inviteeUsername} Text\\
+E14 & \texttt{INVITE\_\allowbreak{}CANCELLED}\newline \texttt{GROUP\_\allowbreak{}INVITE\_\allowbreak{}CANCEL} & The invited user & \texttt{inviteId} Id, \texttt{groupId} Id, \texttt{groupName} Text\\
+\addlinespace
+\multicolumn{4}{@{}l}{\textbf{Files and folders}}\\*
+E15 & \texttt{GROUP\_\allowbreak{}DIR\_\allowbreak{}CREATED}\newline \texttt{DIR\_\allowbreak{}CREATE}, once for each folder & All other members of the group & \texttt{groupId} Id, \texttt{path} Path, \texttt{byUser} Text\\
+E16 & \texttt{GROUP\_\allowbreak{}FILE\_\allowbreak{}ADDED}\newline \texttt{FILE\_\allowbreak{}UPLOAD\_\allowbreak{}FINISH} & All other members of the group & \texttt{groupId} Id, \texttt{path} Path, \texttt{byUser} Text, \texttt{size} Int, \texttt{sha256} Sha256, \texttt{overwritten} Bool\\
+E17 & \texttt{GROUP\_\allowbreak{}ENTRY\_\allowbreak{}RENAMED}\newline \texttt{ENTRY\_\allowbreak{}RENAME} & All other members of the group & \texttt{groupId} Id, \texttt{oldPath} Path, \texttt{newPath} Path, \texttt{isDir} Bool, \texttt{byUser} Text\\
+E18 & \texttt{GROUP\_\allowbreak{}ENTRY\_\allowbreak{}MOVED}\newline \texttt{ENTRY\_\allowbreak{}MOVE} & All other members of the group & \texttt{groupId} Id, \texttt{oldPath} Path, \texttt{newPath} Path, \texttt{isDir} Bool, \texttt{byUser} Text\\
+E19 & \texttt{GROUP\_\allowbreak{}ENTRY\_\allowbreak{}COPIED}\newline \texttt{ENTRY\_\allowbreak{}COPY} & All other members of the group & \texttt{groupId} Id, \texttt{srcPath} Path, \texttt{destPath} Path, \texttt{isDir} Bool, \texttt{size} Int, \texttt{sha256} Sha256, \texttt{byUser} Text\\
+E20 & \texttt{GROUP\_\allowbreak{}ENTRY\_\allowbreak{}DELETED}\newline \texttt{ENTRY\_\allowbreak{}DELETE} & All other members of the group & \texttt{groupId} Id, \texttt{path} Path, \texttt{isDir} Bool, \texttt{recursive} Bool, \texttt{removedEntries} Int, \texttt{byUser} Text\\
+\addlinespace
+\multicolumn{4}{@{}l}{\textbf{Transfers}}\\*
+E21 & \texttt{TRANSFER\_\allowbreak{}FAILED}\newline See Section~\ref{sec:data} & Only the connection that runs the transfer & \texttt{transferId} Uuid, \texttt{direction} Text (\texttt{UPLOAD} or \texttt{DOWNLOAD}), \texttt{code} Text, \texttt{message} Text\\
+\end{biglist}
+
+%=====================================================================
+\Needspace{14\baselineskip}
+\section{Error codes}\label{sec:errors}
+
+\begin{biglist}{@{}L{\codew}L{\dimexpr\textwidth-\codew-4.5cm-4\tabcolsep\relax}L{4.5cm}@{}}
+\caption[All 34 error codes]{All 34 error codes. The first 32 appear in responses, the last two only in \msg{TRANSFER_FAILED}.}\label{tab:p-errors}\\
+\toprule Code & Meaning & Requests\\\midrule\endfirsthead
+\toprule Code & Meaning & Requests\\\midrule\endhead
+\bottomrule\endfoot\bottomrule\endlastfoot
+\multicolumn{3}{@{}l}{\textbf{Format and session}}\\*
+\err{BAD_REQUEST} & A parameter is missing, has the wrong type or an illegal value & R1, R3--R5, R7--R38\\
+\err{UNKNOWN_COMMAND} & The command does not exist & Any other name\\
+\err{UNSUPPORTED_VERSION} & The client uses another protocol version & R1\\
+\err{HANDSHAKE_REQUIRED} & \msg{HELLO} must come first & R3--R38\\
+\err{ALREADY_AUTHENTICATED} & Log out before registering or logging in & R4, R5\\
+\err{UNAUTHENTICATED} & Login needed & R3, R6--R38, file data\\
+\err{INVALID_CREDENTIALS} & Wrong user name or password & R5, R7\\
+\addlinespace
+\multicolumn{3}{@{}l}{\textbf{Permission}}\\*
+\err{FORBIDDEN_NOT_MEMBER} & Only members may do this & R12, R13, R26--R31, R33\\
+\err{FORBIDDEN_NOT_ADMIN} & Only the admin may do this & R9, R10, R14, R15, R19--R21, R23, R25, R30, R31, R35--R38\\
+\err{FORBIDDEN_NOT_OWNER} & The join request belongs to somebody else & R18\\
+\err{FORBIDDEN_NOT_INVITEE} & The invitation is for somebody else & R24\\
+\addlinespace
+\multicolumn{3}{@{}l}{\textbf{Groups and members}}\\*
+\err{USERNAME_TAKEN} & User name in use & R4\\
+\err{ALREADY_MEMBER} & The user has already joined & R16, R21\\
+\err{JOIN_REQUEST_EXISTS} & A request is already pending & R16\\
+\err{JOIN_REQUEST_ALREADY_REVIEWED} & The request is no longer pending & R18, R20\\
+\err{INVITE_EXISTS} & An invitation is already pending & R21\\
+\err{INVITE_ALREADY_RESPONDED} & The invitation is no longer pending & R24, R25\\
+\err{ADMIN_CANNOT_LEAVE} & The admin must hand over the role first & R13\\
+\err{CANNOT_KICK_ADMIN} & The admin cannot be removed & R14\\
+\addlinespace
+\multicolumn{3}{@{}l}{\textbf{Files and folders}}\\*
+\err{NOT_FOUND} & User, group, request, invitation, file or folder not found & R7, R9, R10, R12--R16, R18--R21, R23--R31, R33, R35--R38\\
+\err{ALREADY_EXISTS} & Name or path in use & R8, R9, R27, R30, R31, R35--R37\\
+\err{INVALID_PATH} & Illegal path or name & R26--R28, R30, R33, R35--R38\\
+\err{TYPE_MISMATCH} & A file where a folder is needed, or the reverse & R26, R27, R30, R31, R33, R35--R37\\
+\err{DIR_NOT_EMPTY} & The folder has contents and \f{recursive} is false & R38\\
+\err{LOCK_CONFLICT} & Another operation is using the path; try again later & R10, R26--R28, R31, R33, R35--R38\\
+\addlinespace
+\multicolumn{3}{@{}l}{\textbf{Transfers}}\\*
+\err{FILE_TOO_LARGE} & The file exceeds the upload limit & R30\\
+\err{TRANSFER_IN_PROGRESS} & One transfer per connection & R30, R33\\
+\err{INVALID_TRANSFER} & No such transfer on this connection & R31, R32, R34, file data\\
+\err{INVALID_OFFSET} & Wrong position in the file & R33, file data\\
+\err{SIZE_MISMATCH} & Number of bytes differs from the announced size & R31, file data\\
+\err{HASH_MISMATCH} & Checksum differs & R31\\
+\addlinespace
+\multicolumn{3}{@{}l}{\textbf{Server}}\\*
+\err{INTERNAL_ERROR} & Storage failure on the server & R4, R7--R10, R13--R16, R18, R20, R21, R24--R28, R30, R31, R33, R35--R38, file data\\
+\addlinespace
+\multicolumn{3}{@{}l}{\textbf{Only in \msg{TRANSFER_FAILED}}}\\*
+\err{TRANSFER_TIMEOUT} & No file data for 30 seconds & File data\\
+\err{TRANSFER_ABORTED} & Logout, or the user left or was removed from the group & File data\\
+\end{biglist}
+
+An error response never closes the connection. With every code except \f{INTERNAL_ERROR}, the groups, members and files are unchanged. The client shows the
+message to the user, who can correct the input or try again.
+
+%=====================================================================
+\Needspace{14\baselineskip}
+\section{Faults that close the connection}\label{sec:faults}
+
+In the cases below the server can no longer trust the byte stream, or cannot produce a reply. It sends no error, writes the reason to its log,
+closes the connection, and cancels the transfers of that connection. Other clients are not affected.
+
+\begin{biglist}{@{}L{3.2cm}L{\dimexpr\textwidth-3.2cm-2\tabcolsep\relax}@{}}
+\caption[Faults that close the connection]{Faults that close the connection without a reply.}\label{tab:p-faults}\\
+\toprule Level & Fault\\\midrule\endfirsthead
+\toprule Level & Fault\\\midrule\endhead
+\bottomrule\endfoot\bottomrule\endlastfoot
+Length & 0, or more than 1\,048\,576. Checked before the payload is read, so a huge length cannot use up memory\\
+Type & Any value other than \f{0x00} and \f{0x01}\\
+Truncated frame & The client closes its side in the middle of a frame\\
+File data & Fewer than 25 bytes after the type (no file byte), a negative offset, or more than 32\,768 file bytes\\
+JSON & Empty or blank text, malformed JSON, or something other than an object\\
+Control message & Unknown field beside \f{payload}; \f{kind} missing or unknown\\
+Request & \f{reqId} or \f{cmd} missing or blank; \f{event}, \f{eventId} or \f{error} present\\
+Direction & A client sends a \f{RESPONSE} or an \f{EVENT}\\
+Reply too large & The reply would exceed 1~MiB, for example a list of several thousand files with long names\\
+Unusual path & A name that the server's operating system does not allow, for example one with \f{?} or \f{<} on Windows\\
+Internal fault & An unexpected failure while handling a request, for example when an event cannot be stored. The change itself may already be done, so the client should reload after connecting again\\
+\end{biglist}
+
+The last three are limitations of the current version rather than design decisions. An error reply, or a list divided into pages, would be better.
+
+If the client receives an invalid frame from the server, it also closes the connection. Requests that are waiting for a reply then fail with
+``connection closed''.
+
+%=====================================================================
+\Needspace{14\baselineskip}
+\section{Concurrent and abnormal situations}\label{sec:abnormal}
+
+\Needspace{14\baselineskip}
+\subsection{Operations on the same files}
+
+Operations take locks on paths and never wait. If a file or folder is in use, the request fails at once with \f{LOCK_CONFLICT}, and the user can try
+again later. Table~\ref{tab:locks} in the next chapter shows which operations conflict.
+
+\Needspace{14\baselineskip}
+\subsection{Requests that cross each other}
+
+\begin{biglist}{@{}L{\dimexpr0.47\textwidth-\tabcolsep\relax}L{\dimexpr0.53\textwidth-\tabcolsep\relax}@{}}
+\caption[Requests that cross each other]{Requests that cross each other.}\label{tab:p-races}\\
+\toprule Situation & Result\\\midrule\endfirsthead
+\toprule Situation & Result\\\midrule\endhead
+\bottomrule\endfoot\bottomrule\endlastfoot
+Several requests sent on one connection without waiting & Handled one after another; replies come in the same order\\
+Two users register the same name, or create groups with the same name & The first succeeds; the second gets \f{USERNAME_TAKEN} or \f{ALREADY_EXISTS}\\
+Two users upload the same new file & Both can send their data. The first to finish succeeds; the second gets \f{ALREADY_EXISTS}\\
+Admin replaces a file while a member downloads it & The admin gets \f{LOCK_CONFLICT} at the end of the upload and may finish again when the download is over\\
+Admin deletes the destination folder during an upload & The deletion succeeds; the upload ends with \f{NOT_FOUND}\\
+Admin deletes the group during a transfer & The deletion gets \f{LOCK_CONFLICT}\\
+Member is removed, or leaves, during a transfer & The transfer ends with \msg{TRANSFER_FAILED}\\
+Admin role is transferred during an overwriting upload & The upload ends with \f{FORBIDDEN_NOT_ADMIN}\\
+Applicant cancels while the admin reviews & The first wins; the other gets \f{JOIN_REQUEST_ALREADY_REVIEWED}\\
+Admin cancels an invitation while the user answers & The first wins; the other gets \f{INVITE_ALREADY_RESPONDED}\\
+A user has both a join request and an invitation & Both can be accepted; the user joins once\\
+Group is deleted while requests or invitations are pending & They are deleted too; later answers get \f{NOT_FOUND}\\
+\end{biglist}
+
+\Needspace{14\baselineskip}
+\subsection{Network and server failures}
+
+\begin{biglist}{@{}L{\dimexpr0.36\textwidth-\tabcolsep\relax}L{\dimexpr0.64\textwidth-\tabcolsep\relax}@{}}
+\caption[Network and server failures]{Network and server failures.}\label{tab:p-failures}\\
+\toprule Situation & Result\\\midrule\endfirsthead
+\toprule Situation & Result\\\midrule\endhead
+\bottomrule\endfoot\bottomrule\endlastfoot
+Server cannot be reached & The client gives up after 5 seconds and tells the user\\
+Handshake refused & The client closes the connection and shows the reason\\
+Client closes normally or crashes & The server cancels its transfers, deletes unfinished upload data, releases its locks and forgets the login\\
+Network link breaks silently\,\dag & Neither side notices until it next sends something. An open upload still ends after 30 seconds. The server does not close idle connections, and the client sends \msg{HEARTBEAT_PING} only when the user asks for it\\
+No reply\,\dag & The client stops waiting after 10 seconds and tells the user. A late reply is ignored. The request may have been carried out, so the user should check before repeating it\\
+No file data during a download\,\dag & The client stops after 15 seconds and keeps the partial file\\
+\msg{FILE_UPLOAD_FINISH} gets \f{LOCK_CONFLICT} & The protocol allows the request to be repeated. Our client does not do so yet: it reports the error, and the server deletes the data after 30 seconds. Until then, another upload on that connection gets \f{TRANSFER_IN_PROGRESS}\\
+Server stops & All connections are closed without a message. Clients show that they are disconnected\\
+Server starts again & Accounts, groups, files and events are still there. Unfinished uploads are deleted. Users connect and log in again, and \msg{EVENT_SYNC} returns what they missed\\
+\end{biglist}

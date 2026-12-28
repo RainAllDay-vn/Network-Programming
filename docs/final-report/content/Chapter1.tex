@@ -1,0 +1,26 @@
+\chapter{Introduction}
+
+Students and small teams often share files through chat applications or open network folders. Both
+work poorly for a group: files are scattered across conversations, anyone with access can delete or
+overwrite someone else's work, and a transfer that breaks halfway may leave a damaged file behind.
+
+This project builds a file sharing system organised around \emph{groups}. Each group has its own
+folder tree on a central server. Members can browse it, upload to it and download from it, while
+one group admin decides who joins and is the only person who can change or remove existing files.
+
+The project has a practical goal and a learning goal. The practical goal is a working application
+that covers all functions required by the course. The learning goal is to design an
+application protocol directly on TCP sockets, without a web framework or a ready-made
+file transfer library, and to handle the problems that come with it:
+
+\begin{itemize}
+  \item separating messages in a continuous byte stream;
+  \item serving many clients at the same time;
+  \item keeping track of who each connection belongs to and what they may do;
+  \item transferring large files without loading them into memory, and detecting corruption;
+  \item preventing conflicts when several users work on the same files.
+\end{itemize}
+
+The system consists of one server and any number of clients on a network where the server is
+reachable. Encrypted connections, direct client-to-client transfer and multiple cooperating servers
+are outside the scope. Section~\ref{sec:limits} discusses what this means in practice.

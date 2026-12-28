@@ -1,0 +1,82 @@
+\chapter{System Design}
+
+\section{Choice of architecture}
+
+The system uses a client--server architecture. We compared it with a peer-to-peer
+design early in the project (Table~\ref{tab:arch}). For a group workspace the deciding points were
+that files must stay available when their owner goes offline, and that access rights need one
+authority everybody trusts.
+
+\begin{table}[H]
+\centering\small
+\caption[Client--server compared with peer-to-peer for this application]{Client--server compared with peer-to-peer for this application.}\label{tab:arch}
+\begin{tabularx}{\textwidth}{@{}L{3.3cm}YY@{}}
+\toprule
+ & Client--server (chosen) & Peer-to-peer\\
+\midrule
+File availability & Available whenever the server runs & Only while a peer holding the file is online\\
+Access control & Enforced in one place & Every peer must be trusted to enforce it\\
+Conflicting changes & Server puts them in order & Peers must reach agreement\\
+Connectivity & Clients only open outgoing connections & Peers must reach each other through NAT and firewalls\\
+Main weakness & Server is a single point of failure and carries all traffic & Coordination is complex\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Structure}
+
+Figure~\ref{fig:arch} shows the main parts. Every client keeps one TCP connection to the server and
+uses it for everything: commands, replies, notifications and file data.
+
+\begin{figure}[htb]
+\centering
+\begin{tikzpicture}
+  \node[blk,minimum width=3.6cm,minimum height=1.0cm] (ui) at (0,0) {\textbf{User interface}\\graphical or terminal};
+  \node[blk,minimum width=3.6cm,minimum height=1.0cm] (tm) at (0,-2.0) {\textbf{Transfer handling}\\chunks, checksum, resume};
+  \node[blk,minimum width=3.6cm,minimum height=1.0cm] (cc) at (0,-4.0) {\textbf{Connection}\\framing, matching replies};
+  \draw[->,thick] (ui)--(tm); \draw[->,thick] (tm)--(cc);
+  \node[font=\sffamily\small\bfseries,color=ink] at (0,1.0) {Client (many)};
+  \draw[ink,rounded corners] (-2.4,1.4) rectangle (2.4,-5.15);
+
+  \node[blk,minimum width=7.4cm] (net) at (8.2,0) {\textbf{Connection layer}\\one worker per client, framing, session state};
+  \node[grn,minimum width=7.4cm] (auth) at (8.2,-1.4) {\textbf{Access control}\\login state and group role};
+  \node[blk,minimum width=7.4cm] (cmd) at (8.2,-2.8) {\textbf{Command processing}\\accounts, groups, files, path locks, notifications};
+  \node[blk,minimum width=3.4cm] (db) at (6.2,-4.3) {\textbf{Records}\\users, groups, log};
+  \node[blk,minimum width=3.4cm] (fs) at (10.2,-4.3) {\textbf{File storage}\\one tree per group};
+  \draw[->,thick] (net)--(auth); \draw[->,thick] (auth)--(cmd);
+  \draw[->,thick] (cmd.south -| db)--(db); \draw[->,thick] (cmd.south -| fs)--(fs);
+  \node[font=\sffamily\small\bfseries,color=ink] at (8.2,1.0) {Server};
+  \draw[ink,rounded corners] (3.95,1.4) rectangle (12.45,-5.15);
+  \draw[<->,very thick,ink] (2.4,-1.7)--(3.95,-1.7) node[midway,above,font=\sffamily\small\bfseries]{TCP};
+\end{tikzpicture}
+\caption[Main parts of the client and the server]{Main parts of the client and the server.}\label{fig:arch}
+\end{figure}
+
+A request passes through the server layers from top to bottom. The connection layer turns bytes into a
+message. Access control checks that the user is logged in and has the necessary role. Only then
+does command processing lock the affected path, carry out the operation, reply to the
+caller and notify other users. Because the checks come first, a rejected request never touches
+stored data.
+
+\section{Handling many clients}
+
+The server gives each connection its own thread, which reads and processes that client's messages in
+order. This \emph{thread-per-connection} model is simple to reason about, and a slow client
+delays nobody else. Its cost is one thread per connected user, which is acceptable for the group
+sizes we target.
+
+Downloads run on separate worker threads. Without this, a client that started a large
+download could not send anything else, including the request to cancel it. As several threads may
+then write to the same connection, writes are serialised so that frames never mix.
+
+\section{Storage}
+
+File contents are kept as ordinary files, in a separate directory tree for each group. Accounts,
+groups, memberships, requests, invitations, file details, notifications and the activity log
+are kept in CSV files~\cite{csv}. We chose CSV over a database to avoid an external dependency and to make the
+data easy to inspect during development and demonstration.
+
+The weakness of plain files is that a crash during a write can leave them half written. The server
+therefore writes a new version next to the old one and swaps them in a single step. The activity log is the exception: it is only ever appended to. At startup the
+server also removes unfinished uploads and compares its file records with the actual disk contents,
+correcting any difference.

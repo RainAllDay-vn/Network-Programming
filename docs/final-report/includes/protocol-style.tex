@@ -1,0 +1,23 @@
+% Layout of the protocol specification in Chapter 4.
+\newcommand{\f}[1]{\texttt{\detokenize{#1}}}
+\newcommand{\err}[1]{\msg{#1}}
+\newcommand{\codew}{5.0cm}
+\newcommand{\specsize}{\fontsize{9}{11}\selectfont}
+
+% JSON examples and byte layouts.
+\lstdefinestyle{proto}{style=reportcode,basicstyle=\ttfamily\fontsize{8}{9.8}\selectfont,numbers=none,
+  columns=fullflexible,keepspaces=true,aboveskip=5pt,belowskip=5pt,xleftmargin=4pt,xrightmargin=4pt}
+
+% One request: \request{NAME}{purpose}, then a reqspec table.
+\newcounter{cmdno}
+\newcommand{\request}[2]{\par\Needspace{8\baselineskip}\refstepcounter{cmdno}\vspace{5pt}%
+  {\bfseries\color{teal}R\arabic{cmdno}\enspace\msg{#1}}\label{req:#1}\enspace{\small #2}\par\nopagebreak}
+\newenvironment{reqspec}{\begingroup\specsize\renewcommand{\arraystretch}{1.08}%
+  \begin{tabular}{@{}>{\bfseries}L{1.45cm}L{\dimexpr\textwidth-1.45cm-2\tabcolsep\relax}@{}}\toprule}
+  {\bottomrule\end{tabular}\par\endgroup}
+\newcommand{\errcode}[1]{\textcolor{rust}{\texttt{\textbf{#1}}}}
+\newcommand{\errtext}[1]{{\fontsize{8}{9.6}\selectfont\ttfamily\frenchspacing #1}}
+
+% Long tables with a caption.
+\newenvironment{biglist}[1]{\begingroup\specsize\renewcommand{\arraystretch}{1.13}%
+  \setlength{\LTpre}{10pt}\setlength{\LTpost}{6pt}\begin{longtable}{#1}}{\end{longtable}\endgroup}

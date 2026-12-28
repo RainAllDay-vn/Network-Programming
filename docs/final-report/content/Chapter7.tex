@@ -1,0 +1,71 @@
+\chapter{Testing and Results}
+
+\section{Approach}
+
+We tested at three levels. \textbf{Unit tests} check individual parts, such as framing, locks,
+storage and permission rules. \textbf{Protocol tests} connect to a running server and send raw
+bytes, including split, oversized and malformed frames, without using our own client; this shows
+that the server follows the protocol and not merely the habits of our client.
+\textbf{End-to-end tests} run the real server together with real clients and go through complete user tasks.
+
+\section{Automated tests}
+
+Table~\ref{tab:tests} shows the results for the final version, run on Windows~11 with Java~21.
+
+\begin{table}[H]
+\centering\small
+\caption[Automated test results]{Automated test results.}\label{tab:tests}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Level & Tests & Passed & Skipped & Failed\\
+\midrule
+Unit tests, server & 151 & 148 & 1 & 2\\
+Unit tests, client & 102 & 101 & 1 & 0\\
+Unit tests, shared part & 24 & 24 & 0 & 0\\
+Protocol tests & 79 & 77 & 0 & 2\\
+End-to-end tests & 10 & 10 & 0 & 0\\
+\midrule
+\textbf{Total} & \textbf{366} & \textbf{360} & \textbf{2} & \textbf{4}\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+We examined the four failures and found their cause in the tests, not in the system:
+
+\begin{itemize}
+  \item Two unit tests assume Linux. One uses a file name that Windows does not allow, the other
+        simulates a missing Linux display.
+  \item Two protocol tests slow down a download artificially and repeat a refused operation right after the
+        last chunk arrives. The server still holds the lock during the final artificial delay and
+        correctly refuses again.
+\end{itemize}
+
+The two skipped tests apply only to a machine without a display.
+
+\section{Demonstration scenario}
+
+We also went through all required functions by hand on two machines in a local network: one ran the server,
+the other ran two clients, Alice as group admin and Bob as member. Table~\ref{tab:demo}
+summarises the scenario.
+
+\begin{table}[H]
+\centering\small
+\caption[Demonstration scenario and observed results]{Demonstration scenario and observed results.}\label{tab:demo}
+\begin{tabularx}{\textwidth}{@{}L{3.7cm}Y@{}}
+\toprule
+Area & Observed result\\
+\midrule
+Accounts and login & Both users registered and logged in; a duplicate username and a wrong password were rejected.\\
+Groups and membership & Join request and invitation both completed with immediate notification of the other side.\\
+Files and folders & Create, list, upload, download, rename, move, copy and delete worked, including whole folders.\\
+Access control & Bob could not open a group before joining it, nor delete a file as an ordinary member.\\
+Large files & A 64~MiB file was sent in 2\,048 chunks. Two clients downloaded it at the same time and both checksums matched.\\
+Interrupted download & After being cancelled, the download continued from the partial file and passed verification.\\
+Leaving and removal & Access ended immediately in both cases; the admin was not allowed to leave.\\
+Restart & Accounts, groups, files and stored events were still present after restarting the server.\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+We did not measure performance under heavy load, so this report makes no claim about the maximum number of
+simultaneous users or the transfer speed.

@@ -1,0 +1,49 @@
+\chapter{Implementation}
+
+\section{Technology}
+
+The system is written in Java~21 and uses the standard library for sockets, threads, hashing and
+the graphical interface (Swing). The only external library at run time is Jackson, for reading and writing JSON.
+Tests use JUnit and pytest.
+
+Client and server each offer a graphical and a terminal interface with the same functions.
+Both programs also log every message sent and received, which was useful for debugging and
+makes the protocol visible in a demonstration.
+
+\section{Client}
+
+The client window has a connection and login area at the top and three tabs. \emph{Groups} covers
+group management, requests and invitations. \emph{Files} (Figure~\ref{fig:files}) shows the current
+folder with its operations and transfer progress. \emph{Notifications} lists results and
+incoming events (Figure~\ref{fig:notif}). Network operations run in the background, so the
+window stays responsive during a transfer.
+
+\begin{figure}[htb]
+\centering
+\includegraphics[width=\textwidth]{images/client-files.png}
+\caption[Client, Files tab]{Client, Files tab: the root folder of a group.}\label{fig:files}
+\end{figure}
+
+\begin{figure}[htb]
+\centering
+\includegraphics[width=\textwidth]{images/client-notifications.png}
+\caption[Client, Notifications tab]{Client, Notifications tab: a member sees the group's activity.}\label{fig:notif}
+\end{figure}
+
+\section{Server console}
+
+The operator console shows connected users, active locks, running transfers
+(Figure~\ref{fig:transfers}) and the activity log (Figure~\ref{fig:audit}). It refreshes
+automatically.
+
+\begin{figure}[htb]
+\centering
+\includegraphics[width=\textwidth]{images/server-transfers.png}
+\caption[Server console, transfers]{Server console: a 64~MiB upload in progress.}\label{fig:transfers}
+\end{figure}
+
+\begin{figure}[htb]
+\centering
+\includegraphics[width=\textwidth]{images/server-audit.png}
+\caption[Server console, activity log]{Server console: the activity log, including a listing refused because of a lock and a delete denied because Bob is not the admin.}\label{fig:audit}
+\end{figure}

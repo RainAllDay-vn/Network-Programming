@@ -1,0 +1,643 @@
+% Requests R1 to R38: schema, events and every failure.
+
+\Needspace{14\baselineskip}
+\subsection{Session}
+\request{HELLO}{Agrees on the protocol version. It must be the first request on every connection.}
+\begin{reqspec}
+Allowed & Anyone, in any state\\
+Request & \texttt{protocolVersion} Int, required. Version the client speaks. Must be 2\\
+Reply & \texttt{protocolVersion} Int (version the server speaks: 2), \texttt{maxFrameBytes} Int (largest frame: 1\,048\,576), \texttt{maxChunkBytes} Int (most file bytes in one frame: 32\,768), \texttt{maxUploadBytes} Int (largest file accepted: 104\,857\,600 unless configured)\\
+Success & First \texttt{HELLO}, version 2: state becomes Negotiated. \texttt{HELLO} sent again later: same reply; the state and the login do not change.\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: \texttt{payload} missing or not an object; \texttt{protocolVersion} missing or not an integer\\
+ & \errcode{UNSUPPORTED\_\allowbreak{}VERSION}: another version. The connection stays open, so the client may try again\\
+\end{reqspec}
+
+\request{HEARTBEAT_PING}{Checks that the server is answering.}
+\begin{reqspec}
+Allowed & Anyone, in any state\\
+Request & \texttt{timestamp} Any, optional. Returned unchanged, so the client can measure the delay\\
+Reply & \texttt{pong} Bool, \texttt{timestamp} Any (copy of the value sent; left out if none was sent), \texttt{serverTime} Time\\
+\end{reqspec}
+
+\request{EVENT_SYNC}{Fetches stored events that the user missed, oldest first.}
+\begin{reqspec}
+Allowed & Logged-in user. Only events addressed to this user are returned\\
+Request & \texttt{afterEventId} Int, optional. $\ge 0$, default 0. Only events with a larger ID are returned\newline \texttt{limit} Int, optional. $> 0$, default 100. Values above 500 count as 500\\
+Reply & \texttt{events[]} (\texttt{eventId} Id, \texttt{event} Text, \texttt{payload} Object, \texttt{createdAt} Time), \texttt{latestEventId} Int (ID of the last event returned, or \texttt{afterEventId} if the list is empty), \texttt{hasMore} Bool (true if more events are waiting)\\
+Success & All missed events fit in one reply: \texttt{hasMore} is false. More events are waiting: \texttt{hasMore} is true; the client asks again from \texttt{latestEventId}. Nothing newer: empty list.\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: \texttt{afterEventId} negative or not an integer; \texttt{limit} zero, negative or not an integer\\
+ & Common: S1, S2\\
+\end{reqspec}
+
+\Needspace{9\baselineskip}
+{\specsize Example: \msg{HELLO}, successful and refused.\par}
+\Needspace{110pt}
+\begin{lstlisting}[style=proto]
+// Success
+client: {"kind":"REQUEST","reqId":"r2","cmd":"HELLO","payload":{"protocolVersion":2}}
+server: {"kind":"RESPONSE","reqId":"r2","payload":{"protocolVersion":2,"maxFrameBytes":1048576,
+          "maxChunkBytes":32768,"maxUploadBytes":104857600}}
+
+// Failure
+client: {"kind":"REQUEST","reqId":"r1","cmd":"HELLO","payload":{"protocolVersion":1}}
+server: {"kind":"RESPONSE","reqId":"r1","error":{"code":"UNSUPPORTED_VERSION",
+          "message":"Unsupported protocolVersion 1. Only v=2 is supported."}}
+\end{lstlisting}
+
+
+\Needspace{14\baselineskip}
+\subsection{Accounts}
+\request{AUTH_REGISTER}{Creates an account. It does not log the user in.}
+\begin{reqspec}
+Allowed & Anyone who is not logged in\\
+Request & \texttt{username} Text, required. 3--32 characters: letters, digits, \texttt{\_\allowbreak{}}, \texttt{.} or \texttt{-}. Unique, ignoring upper and lower case\newline \texttt{password} Text, required. At least 4 characters\newline \texttt{fullName} Text, required. 1--100 characters\\
+Reply & \texttt{userId} Id, \texttt{username} Text, \texttt{fullName} Text\\
+Success & Valid data, unused name: account created; the state stays Negotiated.\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: a field missing or not text; user name too short, too long or with other characters; password too short; full name empty or too long\\
+ & \errcode{USERNAME\_\allowbreak{}TAKEN}: user name in use\\
+ & Common: S1, S3, D\\
+\end{reqspec}
+
+\request{AUTH_LOGIN}{Logs in and binds the user to this connection.}
+\begin{reqspec}
+Allowed & Anyone who is not logged in\\
+Request & \texttt{username} Text, required. Not empty; upper and lower case are ignored\newline \texttt{password} Text, required. Not empty\\
+Reply & \texttt{userId} Id, \texttt{username} Text, \texttt{fullName} Text\\
+Success & Correct name and password: state becomes Authenticated. The user is already logged in on another connection: both connections stay logged in.\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: a field missing, empty or not text\\
+ & \errcode{INVALID\_\allowbreak{}CREDENTIALS}: unknown user, or wrong password. The answer does not say which\\
+ & Common: S1, S3\\
+\end{reqspec}
+
+\request{AUTH_LOGOUT}{Ends the login but keeps the connection.}
+\begin{reqspec}
+Allowed & Logged-in user\\
+Request & No fields\\
+Reply & \texttt{loggedOut} Bool\\
+Events & \texttt{TRANSFER\_\allowbreak{}FAILED} to this connection if a transfer was running\\
+Success & No transfer running: state becomes Negotiated. An upload or download is running on this connection: it is cancelled: \texttt{TRANSFER\_\allowbreak{}FAILED} (\texttt{TRANSFER\_\allowbreak{}ABORTED}) arrives first, then this reply. The user has other connections: they stay logged in.\\
+Failures & Common: S1, S2\\
+\end{reqspec}
+
+\request{AUTH_CHANGE_PASSWORD}{Replaces the user's password.}
+\begin{reqspec}
+Allowed & Logged-in user\\
+Request & \texttt{oldPassword} Text, required. Current password\newline \texttt{newPassword} Text, required. At least 4 characters\\
+Reply & \texttt{changed} Bool\\
+Success & Old password correct, new one valid: all existing logins continue.\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: a field missing or not text; new password too short\\
+ & \errcode{NOT\_\allowbreak{}FOUND}: the account is no longer in storage\,\dag\\
+ & \errcode{INVALID\_\allowbreak{}CREDENTIALS}: old password wrong\\
+ & Common: S1, S2, D\\
+\end{reqspec}
+
+\Needspace{9\baselineskip}
+{\specsize Example: \msg{AUTH_LOGIN}, successful and refused.\par}
+\Needspace{130pt}
+\begin{lstlisting}[style=proto]
+// Success
+client: {"kind":"REQUEST","reqId":"r9","cmd":"AUTH_LOGIN","payload":{"username":"alice",
+          "password":"secret123"}}
+server: {"kind":"RESPONSE","reqId":"r9","payload":{"userId":1,"username":"alice",
+          "fullName":"Alice Nguyen"}}
+
+// Failure
+client: {"kind":"REQUEST","reqId":"r8","cmd":"AUTH_LOGIN","payload":{"username":"alice",
+          "password":"wrong"}}
+server: {"kind":"RESPONSE","reqId":"r8","error":{"code":"INVALID_CREDENTIALS",
+          "message":"Invalid username or password."}}
+\end{lstlisting}
+
+
+\Needspace{14\baselineskip}
+\subsection{Groups}
+\request{GROUP_CREATE}{Creates a group. The creator becomes its admin.}
+\begin{reqspec}
+Allowed & Logged-in user\\
+Request & \texttt{groupName} Text, required. 3--64 characters. Unique, ignoring upper and lower case\newline \texttt{description} Text, optional. Up to 256 characters, default empty\\
+Reply & \texttt{groupId} Id, \texttt{groupName} Text, \texttt{description} Text, \texttt{adminUserId} Id, \texttt{adminUsername} Text, \texttt{role} Role (always \texttt{ADMIN})\\
+Success & Valid data, unused name: group and its empty root folder are created.\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: \texttt{groupName} missing or not text; \texttt{description} not text; name too short or too long; description too long\\
+ & \errcode{ALREADY\_\allowbreak{}EXISTS}: name in use\\
+ & Common: S1, S2, D\\
+\end{reqspec}
+
+\request{GROUP_UPDATE}{Changes the name, the description or both.}
+\begin{reqspec}
+Allowed & Admin\\
+Request & \texttt{groupId} Id, required\newline \texttt{groupName} Text, at least one of the two. 3--64 characters, unique\newline \texttt{description} Text, at least one of the two. Up to 256 characters\\
+Reply & \texttt{groupId} Id, \texttt{groupName} Text, \texttt{description} Text\\
+Events & \texttt{GROUP\_\allowbreak{}UPDATED} to all other members\\
+Success & Valid change: fields that were not sent keep their value.\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: neither field present; \texttt{groupName} not text; \texttt{description} not text; name too short or too long; description too long\\
+ & \errcode{ALREADY\_\allowbreak{}EXISTS}: name used by another group\\
+ & Common: S1, S2, G1, G2, G4, D\\
+\end{reqspec}
+
+\request{GROUP_DELETE}{Deletes the group with its files, memberships, join requests and invitations.}
+\begin{reqspec}
+Allowed & Admin\\
+Request & \texttt{groupId} Id, required\\
+Reply & \texttt{groupId} Id, \texttt{deleted} Bool\\
+Events & \texttt{GROUP\_\allowbreak{}DELETED} to all other members. People with a pending request or invitation are not told\\
+Success & Nothing is running in the group: everything is deleted.\\
+Failures & \errcode{LOCK\_\allowbreak{}CONFLICT}: a download or another file operation is running in the group; an upload to the group is open\\
+ & Common: S1, S2, G1, G2, G4, D\\
+\end{reqspec}
+
+\request{GROUP_LIST}{Lists groups.}
+\begin{reqspec}
+Allowed & Logged-in user\\
+Request & \texttt{filter} Text, optional. \texttt{ALL} (default): every group. \texttt{MY\_\allowbreak{}GROUPS}: groups the user belongs to\\
+Reply & \texttt{filter} Text, \texttt{groups[]} (\texttt{groupId} Id, \texttt{groupName} Text, \texttt{description} Text, \texttt{role} Role (the user's role: \texttt{ADMIN}, \texttt{MEMBER} or \texttt{NONE}), \texttt{adminUserId} Id, \texttt{adminUsername} Text)\\
+Success & \texttt{ALL}: also lists groups the user has not joined, with role \texttt{NONE}. \texttt{MY\_\allowbreak{}GROUPS}: only the user's groups.\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: \texttt{filter} not text; \texttt{filter} has another value\\
+ & Common: S1, S2\\
+\end{reqspec}
+
+\request{GROUP_MEMBERS}{Lists the members, the admin first.}
+\begin{reqspec}
+Allowed & Member\\
+Request & \texttt{groupId} Id, required\\
+Reply & \texttt{groupId} Id, \texttt{members[]} (\texttt{userId} Id, \texttt{username} Text, \texttt{fullName} Text, \texttt{role} Role (\texttt{ADMIN} or \texttt{MEMBER}), \texttt{joinedAt} Time)\\
+Failures & \errcode{FORBIDDEN\_\allowbreak{}NOT\_\allowbreak{}MEMBER}: the user loses the membership at the same moment\,\dag\\
+ & Common: S1, S2, G1, G2, G3\\
+\end{reqspec}
+
+\request{GROUP_LEAVE}{Leaves a group.}
+\begin{reqspec}
+Allowed & Member who is not the admin\\
+Request & \texttt{groupId} Id, required\\
+Reply & \texttt{groupId} Id, \texttt{left} Bool\\
+Events & \texttt{GROUP\_\allowbreak{}MEMBER\_\allowbreak{}LEFT} to the remaining members. \texttt{TRANSFER\_\allowbreak{}FAILED} to the user if a transfer was running in this group\\
+Success & Ordinary member: access ends at once. The user has a transfer running in this group: it is cancelled on all the user's connections: \texttt{TRANSFER\_\allowbreak{}FAILED} (\texttt{TRANSFER\_\allowbreak{}ABORTED}) arrives first, then this reply.\\
+Failures & \errcode{ADMIN\_\allowbreak{}CANNOT\_\allowbreak{}LEAVE}: the user is the admin, who must transfer the role or delete the group\\
+ & \errcode{FORBIDDEN\_\allowbreak{}NOT\_\allowbreak{}MEMBER}: the user is removed at the same moment\,\dag\\
+ & Common: S1, S2, G1, G2, G3, D\\
+\end{reqspec}
+
+\request{GROUP_KICK}{Removes a member.}
+\begin{reqspec}
+Allowed & Admin\\
+Request & \texttt{groupId} Id, required\newline \texttt{targetUserId} Id, required. The member to remove\\
+Reply & \texttt{groupId} Id, \texttt{userId} Id, \texttt{removed} Bool\\
+Events & \texttt{GROUP\_\allowbreak{}MEMBER\_\allowbreak{}REMOVED} to the removed user and to all remaining members, including the admin. \texttt{TRANSFER\_\allowbreak{}FAILED} to the removed user if a transfer was running in this group\\
+Success & The target is an ordinary member: access ends at once. The target has a transfer running in this group: it is cancelled; the target receives \texttt{TRANSFER\_\allowbreak{}FAILED} (\texttt{TRANSFER\_\allowbreak{}ABORTED}).\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: \texttt{targetUserId} missing or not a positive integer\\
+ & \errcode{CANNOT\_\allowbreak{}KICK\_\allowbreak{}ADMIN}: the target is the admin\\
+ & \errcode{NOT\_\allowbreak{}FOUND}: the target is not a member\\
+ & Common: S1, S2, G1, G2, G4, D\\
+\end{reqspec}
+
+\request{GROUP_TRANSFER_ADMIN}{Makes another member the admin.}
+\begin{reqspec}
+Allowed & Admin\\
+Request & \texttt{groupId} Id, required\newline \texttt{targetUserId} Id, required. The new admin; must be a member\\
+Reply & \texttt{groupId} Id, \texttt{previousAdminUserId} Id, \texttt{newAdminUserId} Id\\
+Events & \texttt{GROUP\_\allowbreak{}ADMIN\_\allowbreak{}TRANSFERRED} to all members, including the sender\\
+Success & The target is another member: the old admin becomes an ordinary member.\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: \texttt{targetUserId} missing or not a positive integer; the target is already the admin\\
+ & \errcode{NOT\_\allowbreak{}FOUND}: the target is not a member\\
+ & Common: S1, S2, G1, G2, G4, D\\
+\end{reqspec}
+
+\Needspace{9\baselineskip}
+{\specsize Example: \msg{GROUP_CREATE}, successful and refused.\par}
+\Needspace{120pt}
+\begin{lstlisting}[style=proto]
+// Success
+alice:  {"kind":"REQUEST","reqId":"r3","cmd":"GROUP_CREATE","payload":{"groupName":"Network Team",
+          "description":"Course project"}}
+server: {"kind":"RESPONSE","reqId":"r3","payload":{"groupId":1,"groupName":"Network Team",
+          "description":"Course project","adminUserId":1,"adminUsername":"alice","role":"ADMIN"}}
+
+// Failure
+alice:  {"kind":"REQUEST","reqId":"r4","cmd":"GROUP_CREATE","payload":{"groupName":"network team"}}
+server: {"kind":"RESPONSE","reqId":"r4","error":{"code":"ALREADY_EXISTS",
+          "message":"Group name already exists: network team"}}
+\end{lstlisting}
+
+
+\Needspace{14\baselineskip}
+\subsection{Join requests}
+A join request is \texttt{PENDING} until it becomes \texttt{ACCEPTED}, \texttt{REJECTED} or \texttt{CANCELLED}. These three are final, but the user may then send a new request.
+
+\request{GROUP_JOIN_REQ}{Asks to join a group.}
+\begin{reqspec}
+Allowed & Logged-in user who is not a member\\
+Request & \texttt{groupId} Id, required\newline \texttt{message} Text, optional. Up to 256 characters, default empty\\
+Reply & \texttt{joinRequestId} Id, \texttt{groupId} Id, \texttt{status} Status (always \texttt{PENDING})\\
+Events & \texttt{JOIN\_\allowbreak{}REQUESTED} to the admin\\
+Success & No pending request from this user: request stored. The user was rejected before, or has a pending invitation: allowed; request stored.\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: \texttt{message} not text; \texttt{message} too long\\
+ & \errcode{UNAUTHENTICATED}: the account is no longer in storage\,\dag\\
+ & \errcode{NOT\_\allowbreak{}FOUND}: the group does not exist\\
+ & \errcode{ALREADY\_\allowbreak{}MEMBER}: the user is already a member\\
+ & \errcode{JOIN\_\allowbreak{}REQUEST\_\allowbreak{}EXISTS}: a request is already pending\\
+ & Common: S1, S2, G1, D\\
+\end{reqspec}
+
+\request{GROUP_JOIN_MINE}{Lists the user's own join requests.}
+\begin{reqspec}
+Allowed & Logged-in user\\
+Request & \texttt{status} Text, optional. One of \texttt{ALL}, \texttt{PENDING}, \texttt{ACCEPTED}, \texttt{REJECTED}, \texttt{CANCELLED}. Default \texttt{ALL}\\
+Reply & \texttt{requests[]} (\texttt{joinRequestId} Id, \texttt{groupId} Id, \texttt{groupName} Text, \texttt{message} Text, \texttt{status} Status, \texttt{createdAt} Time, \texttt{reviewedAt} Time (null while pending))\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: \texttt{status} not text; \texttt{status} has another value\\
+ & Common: S1, S2\\
+\end{reqspec}
+
+\request{GROUP_JOIN_CANCEL}{Withdraws a pending join request.}
+\begin{reqspec}
+Allowed & The user who sent the request\\
+Request & \texttt{joinRequestId} Id, required\\
+Reply & \texttt{joinRequestId} Id, \texttt{groupId} Id, \texttt{status} Status (always \texttt{CANCELLED})\\
+Events & \texttt{JOIN\_\allowbreak{}CANCELLED} to the admin\\
+Success & The request is pending: status becomes \texttt{CANCELLED}.\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: \texttt{joinRequestId} missing or not a positive integer\\
+ & \errcode{NOT\_\allowbreak{}FOUND}: no such request, or its group was deleted\\
+ & \errcode{FORBIDDEN\_\allowbreak{}NOT\_\allowbreak{}OWNER}: the request belongs to somebody else\\
+ & \errcode{JOIN\_\allowbreak{}REQUEST\_\allowbreak{}ALREADY\_\allowbreak{}REVIEWED}: already accepted, rejected or cancelled\\
+ & Common: S1, S2, D\\
+\end{reqspec}
+
+\request{GROUP_JOIN_LIST}{Lists the requests to join a group.}
+\begin{reqspec}
+Allowed & Admin\\
+Request & \texttt{groupId} Id, required\newline \texttt{status} Text, optional. One of \texttt{ALL}, \texttt{PENDING}, \texttt{ACCEPTED}, \texttt{REJECTED}, \texttt{CANCELLED}. Default \texttt{PENDING}\\
+Reply & \texttt{groupId} Id, \texttt{requests[]} (\texttt{joinRequestId} Id, \texttt{userId} Id, \texttt{username} Text, \texttt{fullName} Text, \texttt{message} Text, \texttt{status} Status, \texttt{createdAt} Time, \texttt{reviewedAt} Time (null while pending))\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: \texttt{status} not text; \texttt{status} has another value\\
+ & Common: S1, S2, G1, G2, G4\\
+\end{reqspec}
+
+\request{GROUP_JOIN_REVIEW}{Accepts or rejects a join request.}
+\begin{reqspec}
+Allowed & Admin of the group the request belongs to\\
+Request & \texttt{joinRequestId} Id, required\newline \texttt{decision} Text, required. \texttt{ACCEPT} or \texttt{REJECT}\\
+Reply & \texttt{joinRequestId} Id, \texttt{groupId} Id, \texttt{userId} Id, \texttt{status} Status (\texttt{ACCEPTED} or \texttt{REJECTED})\\
+Events & \texttt{JOIN\_\allowbreak{}ACCEPTED} or \texttt{JOIN\_\allowbreak{}REJECTED} to the applicant. If accepted, also \texttt{GROUP\_\allowbreak{}MEMBER\_\allowbreak{}JOINED} to all other members, including the admin\\
+Success & \texttt{ACCEPT}: the applicant becomes a member. \texttt{REJECT}: the applicant may ask again. \texttt{ACCEPT}, but the applicant has already joined through an invitation: no second membership; the events are still sent.\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: \texttt{joinRequestId} missing or not a positive integer; \texttt{decision} missing, not text or another value\\
+ & \errcode{NOT\_\allowbreak{}FOUND}: no such request, or its group was deleted\\
+ & \errcode{FORBIDDEN\_\allowbreak{}NOT\_\allowbreak{}ADMIN}: the user is not the admin of that group\\
+ & \errcode{JOIN\_\allowbreak{}REQUEST\_\allowbreak{}ALREADY\_\allowbreak{}REVIEWED}: already accepted, rejected or cancelled\\
+ & Common: S1, S2, D\\
+\end{reqspec}
+
+\Needspace{9\baselineskip}
+{\specsize Example: \msg{GROUP_JOIN_REVIEW}, successful and refused.\par}
+\Needspace{130pt}
+\begin{lstlisting}[style=proto]
+// Success
+alice:  {"kind":"REQUEST","reqId":"r7","cmd":"GROUP_JOIN_REVIEW","payload":{"joinRequestId":3,
+          "decision":"ACCEPT"}}
+server: {"kind":"RESPONSE","reqId":"r7","payload":{"joinRequestId":3,"groupId":1,"userId":2,
+          "status":"ACCEPTED"}}
+
+// Failure
+alice:  {"kind":"REQUEST","reqId":"r8","cmd":"GROUP_JOIN_REVIEW","payload":{"joinRequestId":3,
+          "decision":"REJECT"}}
+server: {"kind":"RESPONSE","reqId":"r8","error":{"code":"JOIN_REQUEST_ALREADY_REVIEWED",
+          "message":"Join request 3 already reviewed (ACCEPTED)."}}
+\end{lstlisting}
+
+
+\Needspace{14\baselineskip}
+\subsection{Invitations}
+Invitations use the same four states as join requests.
+
+\request{GROUP_INVITE}{Invites a user.}
+\begin{reqspec}
+Allowed & Admin\\
+Request & \texttt{groupId} Id, required\newline \texttt{username} Text, required. The user to invite\newline \texttt{message} Text, optional. Up to 256 characters, default empty\\
+Reply & \texttt{inviteId} Id, \texttt{groupId} Id, \texttt{inviteeUserId} Id, \texttt{inviteeUsername} Text, \texttt{status} Status (always \texttt{PENDING})\\
+Events & \texttt{INVITE\_\allowbreak{}RECEIVED} to the invited user\\
+Success & The user exists and is not a member: invitation stored. The user declined before, or has a pending join request: allowed; invitation stored.\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: \texttt{username} missing or not text; \texttt{message} not text; \texttt{message} too long\\
+ & \errcode{NOT\_\allowbreak{}FOUND}: the group does not exist; no user with this name\\
+ & \errcode{FORBIDDEN\_\allowbreak{}NOT\_\allowbreak{}ADMIN}: the user is not the admin\\
+ & \errcode{ALREADY\_\allowbreak{}MEMBER}: the user is already a member\\
+ & \errcode{INVITE\_\allowbreak{}EXISTS}: an invitation is already pending\\
+ & Common: S1, S2, G1, D\\
+\end{reqspec}
+
+\request{GROUP_INVITE_MINE}{Lists the invitations the user has received.}
+\begin{reqspec}
+Allowed & Logged-in user\\
+Request & \texttt{status} Text, optional. One of \texttt{ALL}, \texttt{PENDING}, \texttt{ACCEPTED}, \texttt{REJECTED}, \texttt{CANCELLED}. Default \texttt{ALL}\\
+Reply & \texttt{invites[]} (\texttt{inviteId} Id, \texttt{groupId} Id, \texttt{groupName} Text, \texttt{message} Text, \texttt{status} Status, \texttt{createdAt} Time, \texttt{respondedAt} Time (null while pending))\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: \texttt{status} not text; \texttt{status} has another value\\
+ & Common: S1, S2\\
+\end{reqspec}
+
+\request{GROUP_INVITE_LIST}{Lists the invitations a group has sent.}
+\begin{reqspec}
+Allowed & Admin\\
+Request & \texttt{groupId} Id, required\newline \texttt{status} Text, optional. One of \texttt{ALL}, \texttt{PENDING}, \texttt{ACCEPTED}, \texttt{REJECTED}, \texttt{CANCELLED}. Default \texttt{PENDING}\\
+Reply & \texttt{groupId} Id, \texttt{invites[]} (\texttt{inviteId} Id, \texttt{inviteeUserId} Id, \texttt{username} Text, \texttt{fullName} Text, \texttt{message} Text, \texttt{status} Status, \texttt{createdAt} Time, \texttt{respondedAt} Time (null while pending))\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: \texttt{status} not text; \texttt{status} has another value\\
+ & Common: S1, S2, G1, G2, G4\\
+\end{reqspec}
+
+\request{GROUP_INVITE_RESPOND}{Accepts or declines an invitation.}
+\begin{reqspec}
+Allowed & The invited user\\
+Request & \texttt{inviteId} Id, required\newline \texttt{decision} Text, required. \texttt{ACCEPT} or \texttt{REJECT}\\
+Reply & \texttt{inviteId} Id, \texttt{groupId} Id, \texttt{userId} Id, \texttt{status} Status (\texttt{ACCEPTED} or \texttt{REJECTED})\\
+Events & \texttt{INVITE\_\allowbreak{}ACCEPTED} or \texttt{INVITE\_\allowbreak{}REJECTED} to the admin. If accepted, also \texttt{GROUP\_\allowbreak{}MEMBER\_\allowbreak{}JOINED} to all other members, including the admin\\
+Success & \texttt{ACCEPT}: the user becomes a member. \texttt{REJECT}: the admin may invite the user again. \texttt{ACCEPT}, but the user has already joined through a join request: no second membership; the events are still sent.\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: \texttt{inviteId} missing or not a positive integer; \texttt{decision} missing, not text or another value\\
+ & \errcode{NOT\_\allowbreak{}FOUND}: no such invitation, or its group was deleted\\
+ & \errcode{FORBIDDEN\_\allowbreak{}NOT\_\allowbreak{}INVITEE}: the invitation is for somebody else\\
+ & \errcode{INVITE\_\allowbreak{}ALREADY\_\allowbreak{}RESPONDED}: already accepted, declined or cancelled\\
+ & Common: S1, S2, D\\
+\end{reqspec}
+
+\request{GROUP_INVITE_CANCEL}{Withdraws a pending invitation.}
+\begin{reqspec}
+Allowed & Admin of the group that sent it\\
+Request & \texttt{inviteId} Id, required\\
+Reply & \texttt{inviteId} Id, \texttt{groupId} Id, \texttt{inviteeUserId} Id, \texttt{status} Status (always \texttt{CANCELLED})\\
+Events & \texttt{INVITE\_\allowbreak{}CANCELLED} to the invited user\\
+Success & The invitation is pending: status becomes \texttt{CANCELLED}.\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: \texttt{inviteId} missing or not a positive integer\\
+ & \errcode{NOT\_\allowbreak{}FOUND}: no such invitation, or its group was deleted\\
+ & \errcode{FORBIDDEN\_\allowbreak{}NOT\_\allowbreak{}ADMIN}: the user is not the admin of that group\\
+ & \errcode{INVITE\_\allowbreak{}ALREADY\_\allowbreak{}RESPONDED}: already accepted, declined or cancelled\\
+ & Common: S1, S2, D\\
+\end{reqspec}
+
+\Needspace{9\baselineskip}
+{\specsize Example: \msg{GROUP_INVITE}, successful and refused.\par}
+\Needspace{130pt}
+\begin{lstlisting}[style=proto]
+// Success
+alice:  {"kind":"REQUEST","reqId":"r9","cmd":"GROUP_INVITE","payload":{"groupId":1,
+          "username":"carol","message":"Please join us"}}
+server: {"kind":"RESPONSE","reqId":"r9","payload":{"inviteId":1,"groupId":1,"inviteeUserId":3,
+          "inviteeUsername":"carol","status":"PENDING"}}
+
+// Failure
+alice:  {"kind":"REQUEST","reqId":"r10","cmd":"GROUP_INVITE","payload":{"groupId":1,
+          "username":"bob"}}
+server: {"kind":"RESPONSE","reqId":"r10","error":{"code":"ALREADY_MEMBER",
+          "message":"User bob is already a member of group 1."}}
+\end{lstlisting}
+
+
+\Needspace{14\baselineskip}
+\subsection{Browsing}
+\request{DIR_LIST}{Lists a folder: folders first, then files, each by name.}
+\begin{reqspec}
+Allowed & Member\\
+Request & \texttt{groupId} Id, required\newline \texttt{path} Path, optional. The folder. Default \texttt{/}\\
+Reply & \texttt{groupId} Id, \texttt{path} Path, \texttt{entries[]} (\texttt{name} Text, \texttt{isDir} Bool, \texttt{size} Int (bytes; 0 for a folder), \texttt{sha256} Sha256 (empty for a folder), \texttt{author} Text, \texttt{modifiedAt} Time)\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: \texttt{path} not text\\
+ & \errcode{LOCK\_\allowbreak{}CONFLICT}: the folder, a parent or something inside it is being changed\\
+ & \errcode{NOT\_\allowbreak{}FOUND}: the folder does not exist\\
+ & \errcode{TYPE\_\allowbreak{}MISMATCH}: the path is a file\\
+ & No reply: the reply would exceed 1~MiB (thousands of entries); the connection is closed\\
+ & Common: S1, S2, G1, G2, G3, P, D\\
+\end{reqspec}
+
+\request{DIR_CREATE}{Creates a folder.}
+\begin{reqspec}
+Allowed & Member\\
+Request & \texttt{groupId} Id, required\newline \texttt{path} Path, required\newline \texttt{createParents} Bool, optional. Create missing parent folders too. Default false\\
+Reply & \texttt{groupId} Id, \texttt{path} Path, \texttt{author} Text, \texttt{modifiedAt} Time\\
+Events & \texttt{GROUP\_\allowbreak{}DIR\_\allowbreak{}CREATED} to all other members, one for each folder created\\
+Success & The parent folder exists: one folder created. Parents are missing and \texttt{createParents} is true: all missing folders are created.\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: \texttt{path} missing or not text; \texttt{createParents} not true or false\\
+ & \errcode{INVALID\_\allowbreak{}PATH}: the path is the root folder; a name in the path is blank or longer than 128 characters\\
+ & \errcode{LOCK\_\allowbreak{}CONFLICT}: the path is in use by another operation\\
+ & \errcode{TYPE\_\allowbreak{}MISMATCH}: a parent is a file\\
+ & \errcode{NOT\_\allowbreak{}FOUND}: a parent is missing and \texttt{createParents} is false\\
+ & \errcode{ALREADY\_\allowbreak{}EXISTS}: a file or folder with this name exists\\
+ & Common: S1, S2, G1, G2, G3, P, D\\
+\end{reqspec}
+
+\request{ENTRY_INFO}{Shows the details of one file or folder.}
+\begin{reqspec}
+Allowed & Member\\
+Request & \texttt{groupId} Id, required\newline \texttt{path} Path, required\\
+Reply & \texttt{groupId} Id, \texttt{path} Path, \texttt{isDir} Bool, \texttt{size} Int (bytes; 0 for a folder), \texttt{sha256} Sha256 (empty for a folder), \texttt{author} Text, \texttt{modifiedAt} Time\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: \texttt{path} missing or not text\\
+ & \errcode{LOCK\_\allowbreak{}CONFLICT}: the entry, a parent or something inside it is being changed\\
+ & \errcode{NOT\_\allowbreak{}FOUND}: the entry does not exist\\
+ & Common: S1, S2, G1, G2, G3, P, D\\
+\end{reqspec}
+
+\request{FILE_SEARCH}{Searches files and folders by path, type or author.}
+\begin{reqspec}
+Allowed & Logged-in user; searches one group, or all groups of the user\\
+Request & \texttt{groupId} Id, optional. Search only this group. Default: all the user's groups\newline \texttt{query} Text, optional. Part of the path; upper and lower case are ignored\newline \texttt{type} Text, optional. \texttt{ALL} (default), \texttt{FILE} or \texttt{DIR}\newline \texttt{author} Text, optional. Exact user name; upper and lower case are ignored\\
+Reply & \texttt{matches[]} (\texttt{groupId} Id, \texttt{groupName} Text, \texttt{path} Path, \texttt{isDir} Bool, \texttt{size} Int (bytes; 0 for a folder), \texttt{sha256} Sha256 (empty for a folder), \texttt{author} Text, \texttt{modifiedAt} Time)\\
+Success & Nothing matches, or the user has no groups: empty list.\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: \texttt{groupId} sent, but not a positive integer; \texttt{query} not text; \texttt{type} not text; \texttt{author} not text; \texttt{type} has another value; no criterion: no \texttt{query}, no \texttt{author}, and \texttt{type} is \texttt{ALL}\\
+ & \errcode{NOT\_\allowbreak{}FOUND}: \texttt{groupId} sent, but no such group\\
+ & \errcode{FORBIDDEN\_\allowbreak{}NOT\_\allowbreak{}MEMBER}: \texttt{groupId} sent, but the user is not a member\\
+ & Common: S1, S2\\
+\end{reqspec}
+
+\Needspace{9\baselineskip}
+{\specsize Example: \msg{DIR_LIST}, successful and refused.\par}
+\Needspace{140pt}
+\begin{lstlisting}[style=proto]
+// Success
+bob:    {"kind":"REQUEST","reqId":"r27","cmd":"DIR_LIST","payload":{"groupId":1,"path":"/docs"}}
+server: {"kind":"RESPONSE","reqId":"r27","payload":{"groupId":1,"path":"/docs",
+          "entries":[{"name":"week1","isDir":true,"size":0,"sha256":"","author":"bob",
+          "modifiedAt":1798478491400},{"name":"report.pdf","isDir":false,"size":5,
+          "sha256":"2cf24dba...938b9824","author":"bob","modifiedAt":1798478491454}]}}
+
+// Failure
+bob:    {"kind":"REQUEST","reqId":"r28","cmd":"DIR_LIST","payload":{"groupId":1,
+          "path":"/docs/../.."}}
+server: {"kind":"RESPONSE","reqId":"r28","error":{"code":"INVALID_PATH",
+          "message":"Path traversal segment is not allowed: .."}}
+\end{lstlisting}
+
+
+\Needspace{14\baselineskip}
+\subsection{Transfers}
+A connection can run one upload or one download at a time, never both. A transfer belongs to the connection that started it.
+
+\Needspace{9\baselineskip}
+{\specsize Example: \msg{FILE_UPLOAD_FINISH}, successful and refused.\par}
+\Needspace{140pt}
+\begin{lstlisting}[style=proto]
+// Success
+bob:    {"kind":"REQUEST","reqId":"r20","cmd":"FILE_UPLOAD_FINISH",
+          "payload":{"transferId":"3822b516-...","sha256":"2cf24dba...938b9824"}}
+server: {"kind":"RESPONSE","reqId":"r20","payload":{"groupId":1,"path":"/docs/report.pdf","size":5,
+          "sha256":"2cf24dba...938b9824","author":"bob","modifiedAt":1798478491454,
+          "overwritten":false}}
+
+// Failure
+bob:    {"kind":"REQUEST","reqId":"r23","cmd":"FILE_UPLOAD_FINISH",
+          "payload":{"transferId":"6743b3b3-...","sha256":"2cf24dba...938b9824"}}
+server: {"kind":"RESPONSE","reqId":"r23","error":{"code":"SIZE_MISMATCH",
+          "message":"Expected 5 bytes, received 3."}}
+\end{lstlisting}
+
+\request{FILE_UPLOAD_INIT}{Announces an upload.}
+\begin{reqspec}
+Allowed & Member; admin if \texttt{overwrite} is true\\
+Request & \texttt{groupId} Id, required\newline \texttt{path} Path, required. Destination, including the file name\newline \texttt{fileSize} Int, required. $\ge 0$, not above \texttt{maxUploadBytes}\newline \texttt{overwrite} Bool, optional. Replace an existing file. Default false\\
+Reply & \texttt{transferId} Uuid (number of the transfer, used in every following message), \texttt{chunkSize} Int (file bytes per frame: 32\,768)\\
+Success & The destination is free: the client may send file data. \texttt{overwrite} is true, whether or not the file exists: the old file stays until the upload is finished.\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: \texttt{overwrite} not true or false; \texttt{path} missing or not text; \texttt{fileSize} missing, negative or not an integer\\
+ & \errcode{FORBIDDEN\_\allowbreak{}NOT\_\allowbreak{}ADMIN}: \texttt{overwrite} is true, but the user is not the admin\\
+ & \errcode{TRANSFER\_\allowbreak{}IN\_\allowbreak{}PROGRESS}: a download is running on this connection; an upload is already open on this connection\\
+ & \errcode{FILE\_\allowbreak{}TOO\_\allowbreak{}LARGE}: file larger than the limit\\
+ & \errcode{INVALID\_\allowbreak{}PATH}: the path is the root folder; a name in the path is blank or longer than 128 characters\\
+ & \errcode{NOT\_\allowbreak{}FOUND}: the destination folder does not exist\\
+ & \errcode{TYPE\_\allowbreak{}MISMATCH}: the destination folder is a file; the destination is a folder\\
+ & \errcode{ALREADY\_\allowbreak{}EXISTS}: the file exists and \texttt{overwrite} is false\\
+ & Common: S1, S2, G1, G2, G3, P, D\\
+\end{reqspec}
+
+\request{FILE_UPLOAD_FINISH}{Asks the server to verify and publish the uploaded file.}
+\begin{reqspec}
+Allowed & The connection that started the upload\\
+Request & \texttt{transferId} Uuid, required. From \texttt{FILE\_\allowbreak{}UPLOAD\_\allowbreak{}INIT}\newline \texttt{sha256} Sha256, required. Checksum of the whole file\\
+Reply & \texttt{groupId} Id, \texttt{path} Path, \texttt{size} Int, \texttt{sha256} Sha256, \texttt{author} Text, \texttt{modifiedAt} Time, \texttt{overwritten} Bool (true if an existing file was replaced)\\
+Events & \texttt{GROUP\_\allowbreak{}FILE\_\allowbreak{}ADDED} to all other members\\
+Success & All bytes received, checksum equal, new file: file visible to the group; \texttt{overwritten} is false. As above, and an existing file is replaced: \texttt{overwritten} is true.\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: \texttt{transferId} missing or malformed; \texttt{sha256} missing or not text; \texttt{sha256} is not 64 hexadecimal digits\\
+ & \errcode{INVALID\_\allowbreak{}TRANSFER}: no such upload on this connection: unknown, finished, aborted, timed out or somebody else's\\
+ & \errcode{SIZE\_\allowbreak{}MISMATCH}: fewer bytes received than announced\\
+ & \errcode{HASH\_\allowbreak{}MISMATCH}: checksum differs\\
+ & \errcode{LOCK\_\allowbreak{}CONFLICT}: the destination is in use, for example being downloaded. The upload stays open, so the same request can be sent again\\
+ & \errcode{FORBIDDEN\_\allowbreak{}NOT\_\allowbreak{}MEMBER}: the user lost the membership at the same moment\,\dag\\
+ & \errcode{FORBIDDEN\_\allowbreak{}NOT\_\allowbreak{}ADMIN}: overwriting, but the user is no longer the admin\\
+ & \errcode{NOT\_\allowbreak{}FOUND}: the destination folder was deleted during the upload\\
+ & \errcode{TYPE\_\allowbreak{}MISMATCH}: the destination folder was replaced by a file; a folder with the destination's name was created meanwhile\\
+ & \errcode{ALREADY\_\allowbreak{}EXISTS}: somebody else created the file meanwhile\\
+ & Common: S1, S2, D\\
+\end{reqspec}
+{\specsize After every failure except \texttt{BAD\_\allowbreak{}REQUEST}, \texttt{LOCK\_\allowbreak{}CONFLICT} and \texttt{INVALID\_\allowbreak{}TRANSFER}, the server closes the upload and deletes its data. The client must start again with \texttt{FILE\_\allowbreak{}UPLOAD\_\allowbreak{}INIT}.
+\par}
+
+\request{FILE_UPLOAD_ABORT}{Cancels an upload.}
+\begin{reqspec}
+Allowed & The connection that started the upload\\
+Request & \texttt{transferId} Uuid, required\\
+Reply & \texttt{transferId} Uuid, \texttt{aborted} Bool\\
+Success & The upload is open: received data is deleted.\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: \texttt{transferId} missing or malformed\\
+ & \errcode{INVALID\_\allowbreak{}TRANSFER}: no such upload on this connection\\
+ & Common: S1, S2\\
+\end{reqspec}
+
+\request{FILE_DOWNLOAD_INIT}{Starts or resumes a download.}
+\begin{reqspec}
+Allowed & Member\\
+Request & \texttt{groupId} Id, required\newline \texttt{path} Path, required\newline \texttt{offset} Int, optional. First byte wanted, $\ge 0$, default 0. Not above the file size\\
+Reply & \texttt{transferId} Uuid, \texttt{fileSize} Int, \texttt{sha256} Sha256 (checksum of the whole file), \texttt{offset} Int\\
+Events & \texttt{TRANSFER\_\allowbreak{}FAILED} if the download fails later (Section~\ref{sec:data})\\
+Success & \texttt{offset} is 0: the whole file follows as file data. \texttt{offset} is between 0 and the file size: the rest of the file follows. Empty file, or \texttt{offset} equals the file size: no file data follows.\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: \texttt{path} missing or not text\\
+ & \errcode{INVALID\_\allowbreak{}OFFSET}: \texttt{offset} negative or not an integer; \texttt{offset} is beyond the end of the file\\
+ & \errcode{TRANSFER\_\allowbreak{}IN\_\allowbreak{}PROGRESS}: a download is already running on this connection; an upload is open on this connection\\
+ & \errcode{LOCK\_\allowbreak{}CONFLICT}: the file or a parent folder is being changed\\
+ & \errcode{NOT\_\allowbreak{}FOUND}: the file does not exist; the file disappears from the disk at the same moment\,\dag\\
+ & \errcode{TYPE\_\allowbreak{}MISMATCH}: the path is a folder\\
+ & Common: S1, S2, G1, G2, G3, P, D\\
+\end{reqspec}
+
+\request{FILE_DOWNLOAD_ABORT}{Stops a download.}
+\begin{reqspec}
+Allowed & The connection that started the download\\
+Request & \texttt{transferId} Uuid, required\\
+Reply & \texttt{transferId} Uuid, \texttt{aborted} Bool\\
+Success & The download is running: no file data follows this reply; the lock on the file is released.\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: \texttt{transferId} missing or malformed\\
+ & \errcode{INVALID\_\allowbreak{}TRANSFER}: no such download on this connection, or it has already ended\\
+ & Common: S1, S2\\
+\end{reqspec}
+
+
+\Needspace{14\baselineskip}
+\subsection{Files and folders}
+These four requests work on files and folders alike. A folder is always handled with everything in it.
+
+\request{ENTRY_RENAME}{Changes a name; the entry stays in its folder.}
+\begin{reqspec}
+Allowed & Admin\\
+Request & \texttt{groupId} Id, required\newline \texttt{path} Path, required\newline \texttt{newName} Text, required. 1--128 characters, without \texttt{/} or backslash, not \texttt{.} or \texttt{..}\newline \texttt{expectedType} Text, optional. \texttt{ANY} (default), \texttt{FILE} or \texttt{DIR}. Protects against renaming the wrong kind of entry\\
+Reply & \texttt{groupId} Id, \texttt{oldPath} Path, \texttt{newPath} Path, \texttt{isDir} Bool, \texttt{modifiedAt} Time\\
+Events & \texttt{GROUP\_\allowbreak{}ENTRY\_\allowbreak{}RENAMED} to all other members\\
+Success & The entry exists and the new name is free: entry renamed; a folder keeps its contents.\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: \texttt{path} or \texttt{newName} missing or not text; \texttt{expectedType} not text; \texttt{expectedType} has another value\\
+ & \errcode{INVALID\_\allowbreak{}PATH}: the path is the root folder; \texttt{newName} blank or too long; \texttt{newName} is \texttt{.} or \texttt{..}, or contains \texttt{/} or a backslash\\
+ & \errcode{LOCK\_\allowbreak{}CONFLICT}: the entry, something inside it, or the new path is in use\\
+ & \errcode{NOT\_\allowbreak{}FOUND}: the entry does not exist\\
+ & \errcode{TYPE\_\allowbreak{}MISMATCH}: a file was expected, but the entry is a folder; a folder was expected, but the entry is a file\\
+ & \errcode{ALREADY\_\allowbreak{}EXISTS}: the new name is taken, or equals the old name\\
+ & Common: S1, S2, G1, G2, G4, P, D\\
+\end{reqspec}
+
+\request{ENTRY_MOVE}{Moves an entry; its name may change too.}
+\begin{reqspec}
+Allowed & Admin\\
+Request & \texttt{groupId} Id, required\newline \texttt{path} Path, required\newline \texttt{destPath} Path, required. Complete new path, including the name\\
+Reply & \texttt{groupId} Id, \texttt{oldPath} Path, \texttt{newPath} Path, \texttt{isDir} Bool, \texttt{modifiedAt} Time\\
+Events & \texttt{GROUP\_\allowbreak{}ENTRY\_\allowbreak{}MOVED} to all other members\\
+Success & The entry exists and the destination is free: entry moved; a folder keeps its contents.\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: \texttt{path} or \texttt{destPath} missing or not text\\
+ & \errcode{INVALID\_\allowbreak{}PATH}: either path is the root folder; the destination is inside the entry itself; a name in \texttt{destPath} is blank or longer than 128 characters\\
+ & \errcode{LOCK\_\allowbreak{}CONFLICT}: the source, something inside it, or the destination is in use\\
+ & \errcode{NOT\_\allowbreak{}FOUND}: the entry does not exist; the destination folder does not exist\\
+ & \errcode{TYPE\_\allowbreak{}MISMATCH}: the destination folder is a file\\
+ & \errcode{ALREADY\_\allowbreak{}EXISTS}: the destination exists, equals the source, or is a folder that contains the source\\
+ & Common: S1, S2, G1, G2, G4, P, D\\
+\end{reqspec}
+
+\request{ENTRY_COPY}{Copies an entry.}
+\begin{reqspec}
+Allowed & Admin\\
+Request & \texttt{groupId} Id, required\newline \texttt{path} Path, required\newline \texttt{destPath} Path, required. Complete path of the copy, including the name\\
+Reply & \texttt{groupId} Id, \texttt{srcPath} Path, \texttt{destPath} Path, \texttt{isDir} Bool, \texttt{size} Int (bytes; 0 for a folder), \texttt{sha256} Sha256 (empty for a folder), \texttt{modifiedAt} Time\\
+Events & \texttt{GROUP\_\allowbreak{}ENTRY\_\allowbreak{}COPIED} to all other members\\
+Success & The entry exists and the destination is free: the user becomes the author of the copy.\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: \texttt{path} or \texttt{destPath} missing or not text\\
+ & \errcode{INVALID\_\allowbreak{}PATH}: either path is the root folder; the destination is inside the entry itself; a name in \texttt{destPath} is blank or longer than 128 characters\\
+ & \errcode{LOCK\_\allowbreak{}CONFLICT}: the source, something inside it, or the destination is in use. This includes a source that is only being downloaded\\
+ & \errcode{NOT\_\allowbreak{}FOUND}: the entry does not exist; the destination folder does not exist\\
+ & \errcode{TYPE\_\allowbreak{}MISMATCH}: the destination folder is a file\\
+ & \errcode{ALREADY\_\allowbreak{}EXISTS}: the destination exists, equals the source, or is a folder that contains the source\\
+ & Common: S1, S2, G1, G2, G4, P, D\\
+\end{reqspec}
+
+\request{ENTRY_DELETE}{Deletes an entry permanently.}
+\begin{reqspec}
+Allowed & Admin\\
+Request & \texttt{groupId} Id, required\newline \texttt{path} Path, required\newline \texttt{recursive} Bool, optional. Allow deleting a folder that has contents. Default false\\
+Reply & \texttt{groupId} Id, \texttt{path} Path, \texttt{isDir} Bool, \texttt{deleted} Bool, \texttt{removedEntries} Int (number of entries removed, including the folder itself)\\
+Events & \texttt{GROUP\_\allowbreak{}ENTRY\_\allowbreak{}DELETED} to all other members\\
+Success & A file or an empty folder: deleted. A folder with contents, and \texttt{recursive} is true: deleted with everything in it.\\
+Failures & \errcode{BAD\_\allowbreak{}REQUEST}: \texttt{path} missing or not text; \texttt{recursive} not true or false\\
+ & \errcode{INVALID\_\allowbreak{}PATH}: the path is the root folder\\
+ & \errcode{LOCK\_\allowbreak{}CONFLICT}: the entry or something inside it is in use\\
+ & \errcode{NOT\_\allowbreak{}FOUND}: the entry does not exist\\
+ & \errcode{DIR\_\allowbreak{}NOT\_\allowbreak{}EMPTY}: a folder with contents, and \texttt{recursive} is false\\
+ & Common: S1, S2, G1, G2, G4, P, D\\
+\end{reqspec}
+
+\Needspace{9\baselineskip}
+{\specsize Example: \msg{ENTRY_DELETE}, successful and refused.\par}
+\Needspace{130pt}
+\begin{lstlisting}[style=proto]
+// Success
+alice:  {"kind":"REQUEST","reqId":"r26","cmd":"ENTRY_DELETE","payload":{"groupId":1,"path":"/docs",
+          "recursive":true}}
+server: {"kind":"RESPONSE","reqId":"r26","payload":{"groupId":1,"path":"/docs","isDir":true,
+          "deleted":true,"removedEntries":3}}
+
+// Failure
+alice:  {"kind":"REQUEST","reqId":"r20","cmd":"ENTRY_DELETE","payload":{"groupId":1,
+          "path":"/big.bin"}}
+server: {"kind":"RESPONSE","reqId":"r20","error":{"code":"LOCK_CONFLICT",
+          "message":"Target path is busy with another active operation."}}
+\end{lstlisting}
+
