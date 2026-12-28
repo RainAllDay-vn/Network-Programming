@@ -120,6 +120,26 @@ class ServerMainCliTest {
     }
 
     @Test
+    void physicalAdapterSortsBeforeVirtualAdapter() throws Exception {
+        var wsl = new ServerMain.AddressCandidate(
+                InetAddress.getByName("172.25.224.1"), "ethernet_32776", true);
+        var wifi = new ServerMain.AddressCandidate(
+                InetAddress.getByName("192.168.102.246"), "wireless_32768", false);
+        assertEquals(List.of(wifi, wsl),
+                java.util.stream.Stream.of(wsl, wifi).sorted(ServerMain.CANDIDATE_ORDER).toList());
+    }
+
+    @Test
+    void isVirtualAdapterRecognisesHostOnlyAdapters() {
+        assertTrue(ServerMain.isVirtualAdapter("ethernet_32776", "Hyper-V Virtual Ethernet Adapter"));
+        assertTrue(ServerMain.isVirtualAdapter("docker0", "docker0"));
+        assertFalse(ServerMain.isVirtualAdapter("wireless_32768", "Intel(R) Wi-Fi 6E AX211 160MHz"));
+        assertFalse(ServerMain.isVirtualAdapter("wlan1", "Microsoft Wi-Fi Direct Virtual Adapter"),
+                "the Windows mobile hotspot adapter is reachable by other machines");
+        assertFalse(ServerMain.isVirtualAdapter("en0", null));
+    }
+
+    @Test
     void printListenInfoAlwaysShowsListeningLineAndHandlesEmptyCandidates() {
         PrintStream originalOut = System.out;
         ByteArrayOutputStream captured = new ByteArrayOutputStream();

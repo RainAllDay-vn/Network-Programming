@@ -1,5 +1,7 @@
 package com.fileshare.client.gui;
 
+import com.fileshare.common.GuiFonts;
+
 import java.awt.EventQueue;
 import java.awt.GraphicsEnvironment;
 
@@ -22,6 +24,7 @@ public final class GuiLauncher {
         }
         EventQueue.invokeLater(() -> {
             try {
+                GuiFonts.apply();
                 ClientController controller = new ClientController();
                 new ClientGui(controller, host, port).setVisible(true);
             } catch (RuntimeException e) {

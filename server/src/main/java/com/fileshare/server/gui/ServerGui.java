@@ -1,5 +1,6 @@
 package com.fileshare.server.gui;
 
+import com.fileshare.common.GuiFonts;
 import com.fileshare.server.concurrency.PathLockManager;
 import com.fileshare.server.net.TcpServer;
 import com.fileshare.server.storage.UploadStagingManager;
@@ -195,7 +196,7 @@ public final class ServerGui {
         tabs.addTab("Status", statusTextLabel);
         consoleArea = new JTextArea();
         consoleArea.setEditable(false);
-        consoleArea.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
+        consoleArea.setFont(GuiFonts.scaled(new Font(Font.MONOSPACED, Font.PLAIN, 12)));
         tabs.addTab("Console", new JScrollPane(consoleArea));
         JTextArea helpArea = new JTextArea(HELP_TEXT);
         helpArea.setEditable(false);
@@ -207,7 +208,7 @@ public final class ServerGui {
         statusBar.add(messageLabel, BorderLayout.CENTER);
         frame.add(statusBar, BorderLayout.SOUTH);
 
-        frame.setPreferredSize(new Dimension(980, 640));
+        frame.setPreferredSize(GuiFonts.scaled(new Dimension(980, 640)));
         frame.pack();
     }
 
@@ -223,6 +224,7 @@ public final class ServerGui {
     private static JTable table(DefaultTableModel model) {
         JTable t = new JTable(model);
         t.setAutoCreateRowSorter(true);
+        GuiFonts.fitRowHeight(t);
         return t;
     }
 

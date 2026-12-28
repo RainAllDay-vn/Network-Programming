@@ -1,5 +1,6 @@
 package com.fileshare.server;
 
+import com.fileshare.common.GuiFonts;
 import com.fileshare.server.concurrency.PathLockManager;
 import com.fileshare.server.gui.ServerGui;
 import com.fileshare.server.net.SessionRegistry;
@@ -26,6 +27,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.Enumeration;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 
 /**
@@ -42,9 +44,23 @@ public final class ServerMain {
 
     /**
      * One connectable local address plus the network interface it was found on.
+     * {@code virtualAdapter} marks host-only adapters (WSL/Hyper-V, VM, container, VPN)
+     * that other machines on the LAN usually cannot reach.
      */
-    public record AddressCandidate(InetAddress address, String interfaceName) {
+    public record AddressCandidate(InetAddress address, String interfaceName, boolean virtualAdapter) {
     }
+
+    /** Lower-case markers of virtual adapters, matched against interface and display names. */
+    private static final List<String> VIRTUAL_ADAPTER_MARKERS = List.of(
+            "hyper-v", "vethernet", "wsl", "virtualbox", "vboxnet", "vmware", "vmnet",
+            "docker", "veth", "virbr", "tap-windows", "openvpn", "wireguard");
+
+    /** Physical adapters first, then site-local, then IPv4, then by address text. */
+    static final Comparator<AddressCandidate> CANDIDATE_ORDER = Comparator
+            .comparing(AddressCandidate::virtualAdapter)
+            .thenComparing(c -> !isPreferred(c.address()))
+            .thenComparing(c -> !(c.address() instanceof Inet4Address))
+            .thenComparing(c -> c.address().getHostAddress());
 
     /**
      * Prints the effective listening endpoint and the IP addresses that clients on
@@ -83,7 +99,8 @@ public final class ServerMain {
     /**
      * Collects non-loopback, up-and-running interface addresses that a remote client
      * could target, excluding link-local, any-local and multicast addresses.
-     * Site-local (RFC 1918 LAN) IPv4 addresses sort first; results are deterministic.
+     * Physical adapters sort before virtual ones, then site-local (RFC 1918 LAN) IPv4
+     * addresses sort first; results are deterministic.
      */
     public static List<AddressCandidate> usableLanAddresses() {
         List<AddressCandidate> candidates = new ArrayList<>();
@@ -94,23 +111,26 @@ public final class ServerMain {
                     if (!nif.isUp() || nif.isLoopback()) {
                         continue;
                     }
+                    boolean virtualAdapter = isVirtualAdapter(nif.getName(), nif.getDisplayName());
                     for (InetAddress addr : Collections.list(nif.getInetAddresses())) {
                         if (addr.isLoopbackAddress() || addr.isAnyLocalAddress()
                                 || addr.isMulticastAddress() || addr.isLinkLocalAddress()) {
                             continue;
                         }
-                        candidates.add(new AddressCandidate(addr, nif.getName()));
+                        candidates.add(new AddressCandidate(addr, nif.getName(), virtualAdapter));
                     }
                 }
             }
         } catch (SocketException ignored) {
             // Return whatever was collected before the failure.
         }
-        candidates.sort(Comparator
-                .comparing((AddressCandidate c) -> !isPreferred(c.address()))
-                .thenComparing(c -> !(c.address() instanceof Inet4Address))
-                .thenComparing(c -> c.address().getHostAddress()));
+        candidates.sort(CANDIDATE_ORDER);
         return candidates;
+    }
+
+    static boolean isVirtualAdapter(String name, String displayName) {
+        String text = (name + " " + displayName).toLowerCase(Locale.ROOT);
+        return VIRTUAL_ADAPTER_MARKERS.stream().anyMatch(text::contains);
     }
 
     private static boolean isPreferred(InetAddress address) {
@@ -253,6 +273,7 @@ public final class ServerMain {
         ServerGui[] holder = new ServerGui[1];
         try {
             javax.swing.SwingUtilities.invokeAndWait(() -> {
+                GuiFonts.apply();
                 ServerGui gui = new ServerGui(
                         server,
                         storageRoot,

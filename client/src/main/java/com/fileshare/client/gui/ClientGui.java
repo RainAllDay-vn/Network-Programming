@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fileshare.client.net.Envelope;
 import com.fileshare.client.tui.ClientState;
 import com.fileshare.client.transfer.TransferManager;
+import com.fileshare.common.GuiFonts;
 
 import javax.swing.AbstractAction;
 import javax.swing.Action;
@@ -255,6 +256,7 @@ public final class ClientGui extends JFrame {
     private JComponent buildGroupsTab() {
         groupsTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         groupsTable.setAutoCreateRowSorter(true);
+        GuiFonts.fitRowHeight(groupsTable);
         JScrollPane tableScroll = new JScrollPane(groupsTable);
         tableScroll.setPreferredSize(new Dimension(760, 300));
 
@@ -301,6 +303,7 @@ public final class ClientGui extends JFrame {
     private JComponent buildFilesTab() {
         dirTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         dirTable.setAutoCreateRowSorter(true);
+        GuiFonts.fitRowHeight(dirTable);
         JScrollPane tableScroll = new JScrollPane(dirTable);
         tableScroll.setPreferredSize(new Dimension(700, 320));
 
@@ -1570,8 +1573,9 @@ public final class ClientGui extends JFrame {
         trimNotifications();
         JTable table = new JTable(model);
         table.setAutoCreateRowSorter(true);
+        GuiFonts.fitRowHeight(table);
         JScrollPane scroll = new JScrollPane(table);
-        scroll.setPreferredSize(new Dimension(720, 320));
+        scroll.setPreferredSize(GuiFonts.scaled(new Dimension(720, 320)));
         JDialog dialog = new JDialog(this, title + " (" + count + ")", Dialog.ModalityType.MODELESS);
         dialog.setDefaultCloseOperation(DISPOSE_ON_CLOSE);
         dialog.add(scroll, BorderLayout.CENTER);
