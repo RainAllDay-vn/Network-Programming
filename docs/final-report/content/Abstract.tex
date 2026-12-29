@@ -1,21 +1,25 @@
 \chapter*{Abstract}
 \markboth{Abstract}{Abstract}
 
-Small teams often share files through chat applications or open network folders. Files get scattered,
-anyone with access can overwrite someone else's work, and a transfer that breaks halfway may leave a
-damaged file behind.
+Teams that work on shared files need one place to keep them, control over who may change them, and
+transfers that do not damage them. Chat applications and open network folders offer little of this.
+This report presents the design, implementation and testing of a \textbf{Group File Sharing System}, a
+client--server application written in Java. Each group has its own folder tree on a central server.
+Members can browse it, upload new files and download existing ones, while a group admin decides who joins and is the
+only person who can change or remove existing content.
 
-This report presents a file sharing system organised around groups. Each group has its own folders on
-a central server. Members browse, upload and download, while one group admin decides who joins and is
-the only person who can change or remove existing files. Client and server communicate through an
-application protocol that we designed directly on TCP sockets. A single connection carries commands,
-replies, notifications and file data.
+The core of the project is an application protocol designed directly on TCP sockets. Every message is
+sent as a frame that states its own length. Commands, replies and notifications are written in JSON,
+file contents are sent as raw bytes, and all of them share a single connection. The protocol consists of 38
+requests, 21 events and 34 error codes. The report specifies the format of each message and the ways in
+which each request can fail.
 
-The system provides all 18 functions required by the course. Files are sent in small chunks and
-verified with a checksum, interrupted downloads can be resumed, and operations that conflict with each
-other are refused. Of 366 automated tests, 360 passed, two were skipped and four failed for reasons that
-lie in the tests themselves. The main limitation is that connections are not encrypted, so the system is
-meant for trusted networks.
+The server handles many clients at the same time and checks every user's rights itself. It locks files that are in
+use, so that conflicting operations are refused instead of corrupting data. Files travel in 32~KiB
+chunks and are verified with a SHA-256 checksum. An incomplete upload is never visible to other
+members, and an interrupted download can continue from where it stopped.
 
-\medskip
-\textbf{Keywords}\quad Network programming, TCP sockets, application protocol, file sharing.
+The system provides all 18 functions required by the course, which we also confirmed by hand on two
+machines in a local network. Of 366 automated tests, 360 passed, two were skipped, and four failed
+because of assumptions in the tests rather than faults in the system. The main limitation is that
+connections are not encrypted, so the system is intended for trusted networks.

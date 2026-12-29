@@ -22,7 +22,7 @@ works. Chapter 4 is also the complete protocol specification, because the teache
 | `reports.tex` | Main file; only loads the others |
 | `includes/course-info.tex`, `teacher-info.tex`, `document-header.tex` | Cover details |
 | `includes/report-style.tex` | Colours, headings, header and footer, diagram styles |
-| `content/Abstract.tex`, `content/Chapter1.tex` to `Chapter9.tex` | The text |
+| `content/Abstract.tex`, `content/Chapter1.tex` to `Chapter8.tex` | The text |
 | `content/Chapter4-Requests.tex` | The 38 requests (R1 to R38): schema, events, failures; loaded by Chapter 4 |
 | `includes/protocol-style.tex` | Table and numbering commands for Chapter 4 |
 | `Refs/references.bib` | References |
@@ -59,7 +59,7 @@ design, which the course asks for explicitly, not part of the source code.
 
 ## Structure
 
-Abstract with keywords, then one chapter each:
+Abstract (no keywords), then one chapter each:
 
 1. **Introduction**: problem, objectives, scope, without section headings
 2. **Requirements**: users and roles, the 18 course requirements and how each is met
@@ -72,7 +72,6 @@ Abstract with keywords, then one chapter each:
 6. **Implementation**: technology and user interface, with screenshots
 7. **Testing and results**
 8. **Conclusion and future work**: achievements, limitations, future work
-9. **Team member contributions**: supplied by the team
 
 ## Facts to keep right
 
